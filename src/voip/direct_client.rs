@@ -222,7 +222,7 @@ impl DirectCallHost for Client {
         use wacore::socket::noise_socket::NoiseSocket;
         let plaintext = self.marshal_checked_node(node)?;
         let socket = self.get_noise_socket()?;
-        self.call_state().ensure_epoch(reservation.epoch)?;
+        self.call_state().ensure_epoch(reservation.epoch())?;
         if reservation.is_required() {
             // The writer owns a required leave even if the caller's deadline expires.
             // If the queue itself is full, keep the same admission future alive.

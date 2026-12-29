@@ -73,6 +73,65 @@ impl GroupOfferAttempt {
     }
 }
 
+/// Replay the controls one offer's admission drained, only onto that offer's own generation: a
+/// same-id replacement registered meanwhile must not commit (or see) controls buffered for it.
+pub(super) async fn replay_initial_group_controls(
+    host: &Arc<dyn DirectCallHost>,
+    attempt: &mut GroupOfferAttempt,
+) -> Vec<IncomingCall> {
+    let registry = host.call_registry();
+    let generation = attempt.generation;
+    let mut applied = Vec::new();
+    // Each control leaves the attempt only once applied, so a cancelled replay can hand the rest
+    // back to the next delivery.
+    while let Some((call, _)) = attempt.controls.front() {
+        let call_id = call.action.call_id();
+        let Some((current, lock)) = registry.current_group_transition(call_id) else {
+            break;
+        };
+        if current != generation {
+            break;
+        }
+        let _guard = lock.lock().await;
+        if !registry.is_current(call_id, generation) {
+            break;
+        }
+        if let CallAction::EncRekey { rekey } = &call.action {
+            let answer =
+                prepare_rekey_answer(&**host, call, rekey, generation, &routed_call_sender(call))
+                    .await;
+            // After decryption only this exact answer is owed. Returning the
+            // ciphertext to the queue could turn a retry into a success receipt.
+            attempt.controls.pop_front();
+            if let Some(answer) = answer {
+                let host = Arc::clone(host);
+                let epoch = attempt.epoch;
+                let send = Box::pin(async move {
+                    if let Err(error) = host.send_node_in_epoch(answer, epoch).await {
+                        warn!("call: failed to answer buffered rekey: {error}");
+                    }
+                });
+                let mut pending =
+                    scopeguard::guard(send, |send| attempt.runtime.spawn_detached(send));
+                pending.as_mut().await;
+                drop(scopeguard::ScopeGuard::into_inner(pending));
+            }
+            continue;
+        }
+        let committed = apply_group_control(host, call, generation).await;
+        if let Some((call, _)) = attempt.controls.pop_front()
+            && committed
+        {
+            applied.push(call);
+        }
+    }
+    // Whatever is left belongs to a generation that is no longer this call id's. Its rekeys are
+    // still owed a receipt.
+    attempt.discard_remaining();
+    attempt.answer_discarded(host).await;
+    applied
+}
+
 impl Drop for GroupOfferAttempt {
     fn drop(&mut self) {
         let host = self.host.upgrade();

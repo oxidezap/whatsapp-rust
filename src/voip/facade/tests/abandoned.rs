@@ -258,6 +258,43 @@ async fn full_leave_budget_retains_the_abandoned_generation_until_a_slot_is_free
 }
 
 #[tokio::test(start_paused = true)]
+async fn removing_a_generation_wakes_its_capacity_blocked_answer() {
+    let (client, sends) = make_sending_client().await;
+    let registry = client.call_registry();
+    for i in 0..256 {
+        registry.reserve_group_leave(&format!("BUSY-{i}")).unwrap();
+    }
+    for local in [false, true] {
+        let mut session = mk_session();
+        let id = session.call_id.clone();
+        let creator = session.call_creator.clone();
+        let target = Jid::new(&id, Server::Call);
+        session.peer_jid = target.clone();
+        let generation = registry.insert(session);
+        let owner = if local {
+            Abandoned::LocalAnswer(generation)
+        } else {
+            Abandoned::Answer(generation)
+        };
+        let mut cleanup = std::pin::pin!(terminate_abandoned(
+            &*client,
+            &id,
+            &target,
+            &creator,
+            client.call_state().epoch(),
+            owner
+        ));
+        assert!(futures::poll!(cleanup.as_mut()).is_pending());
+        assert!(registry.remove_if_current(&id, generation));
+        tokio::time::timeout(Duration::from_secs(1), cleanup)
+            .await
+            .unwrap();
+        assert!(client.answer_transition_lock(&id).try_lock_arc().is_some());
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn new_invitation_supersedes_a_capacity_blocked_lobby_leave() {
     check_blocked_lobby(Replacement::Registered).await;
 }

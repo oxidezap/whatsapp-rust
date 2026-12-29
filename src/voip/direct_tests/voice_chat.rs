@@ -153,6 +153,75 @@ async fn lobby_retry_waits_for_the_previous_terminate() {
     assert_eq!(sent_actions(&host), ["lobby"]);
 }
 
+#[test]
+fn a_queued_leave_keeps_the_original_epoch_across_reconnects() {
+    let host = Host::new();
+    let registry = host.call_registry();
+    let id = "GROUP-CALL";
+    let reservation = direct::GroupLeave {
+        token: registry.reserve_group_leave(id).unwrap(),
+        registry,
+        id: id.into(),
+        epoch: host.state.epoch(),
+        delivery: direct::LeaveDelivery::Required,
+    };
+    assert!(host.state.ensure_epoch(reservation.epoch()).is_ok());
+    direct::disconnect(&*host);
+    assert!(host.state.ensure_epoch(reservation.epoch()).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn lobby_deadline_includes_a_stalled_transition() {
+    let host = Host::new();
+    ingest(&host, voice_offer(false, true)).await;
+    let _lane = host.lock_answer_transition("GROUP-CALL").await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(11),
+        direct::join_voice_chat(host.clone(), "GROUP-CALL", &peer(), None, pcm()),
+    )
+    .await;
+    assert!(matches!(result, Ok(Err(CallError::ResponseTimeout))));
+    assert!(sent_actions(&host).is_empty());
+}
+
+#[tokio::test]
+async fn a_rejected_link_ack_cannot_queue_a_second_leave() {
+    use wacore::types::group_call::CallLinkMedia;
+    let host = Host::new();
+    let registry = host.call_registry();
+    let token = registry.reserve_group_leave("GROUP-CALL").unwrap();
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let joining = tokio::spawn(async move {
+        crate::voip::call_link::join_registration(
+            &dyn_host,
+            "TEST-CALL-LINK",
+            CallLinkMedia::Audio,
+            wacore::voip_control::MediaAudioFormat::MLOW_16KHZ_60MS,
+        )
+        .await
+    });
+    answer_next_call_request(&host, "link_join", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_join")
+            .attr("id", id)
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "GROUP-CALL")
+                .attr("call-creator", peer())
+                .attr("transaction-id", "5")
+                .attr("media", "audio")
+                .attr("connected-limit", "8")
+                .build()])
+            .build()
+    })
+    .await;
+    assert!(joining.await.unwrap().is_err());
+    tokio::task::yield_now().await;
+    let _lane = host.lock_answer_transition("GROUP-CALL").await;
+    assert_eq!(sent_actions(&host), ["link_join"]);
+    assert!(registry.settle_terminal_ringing_offer("GROUP-CALL", token));
+}
+
 #[tokio::test]
 async fn invitation_blocked_by_lobby_replay_needs_redelivery() {
     let host = Host::new();
@@ -300,80 +369,7 @@ async fn voice_chat_join_needs_an_announcement_that_survives_the_lobby_request()
     host.assert_empty();
 }
 
-#[tokio::test]
-async fn cancelled_delivery_answers_rekeys_only_on_the_original_connection() {
-    for (disconnect, expired, during_cleanup) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, true, false),
-        (false, false, true),
-    ] {
-        let host = Host::new();
-        let registry = host.call_registry();
-        let rekey = NodeBuilder::new("call")
-            .attr("from", peer().with_device(1))
-            .attr("id", "CANCELLED-REKEY")
-            .children([NodeBuilder::new("enc_rekey")
-                .attr("call-id", "GROUP-CALL")
-                .attr("call-creator", peer())
-                .attr("transaction-id", "2")
-                .children([
-                    NodeBuilder::new("encopt").attr("keygen", "2").build(),
-                    NodeBuilder::new("enc")
-                        .attr("type", "msg")
-                        .attr("v", "2")
-                        .bytes(vec![0x33; 48])
-                        .build(),
-                ])
-                .build()])
-            .build();
-        let rekey = parse_call_stanza(&rekey.as_node_ref()).unwrap().unwrap();
-        if expired {
-            registry.restore_initial_group_controls(vec![(rekey, wacore::time::Instant::ZERO)]);
-        } else {
-            assert!(registry.buffer_initial_group_control(rekey));
-        }
-        let (release, gate) = oneshot::channel();
-        *host.next_write.lock().unwrap() = Some(gate);
-        let offer = voice_offer(true, false);
-        let node = offer.as_node_ref();
-        let mut invite = Box::pin(direct::ingest_call(host.clone(), &node));
-        assert!(futures::poll!(invite.as_mut()).is_pending());
-        let generation = registry.generation_of("GROUP-CALL").unwrap();
-        assert!(!registry.has_pending_initial_rekeys());
-        assert!(registry.remove_if_current("GROUP-CALL", generation));
-        if disconnect {
-            direct::disconnect(&*host);
-        }
-        let (started, observed) = oneshot::channel();
-        if during_cleanup {
-            let owner = host.clone();
-            *host.during_connection_check.lock().unwrap() = Some(Box::new(move || {
-                direct::disconnect(&*owner);
-                started.send(()).unwrap();
-            }));
-        }
-        drop(invite);
-        let _ = release.send(());
-        if during_cleanup {
-            tokio::time::timeout(std::time::Duration::from_secs(2), observed)
-                .await
-                .unwrap()
-                .unwrap();
-        } else {
-            tokio::task::yield_now().await;
-        }
-        let answers = host
-            .sent
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|node| node.tag == "receipt" && node.get_optional_child("enc_rekey").is_some())
-            .count();
-        assert_eq!(answers, usize::from(!disconnect && !during_cleanup));
-    }
-}
+mod replay;
 
 #[tokio::test]
 async fn an_unrelated_transition_cannot_suppress_a_new_invitation() {

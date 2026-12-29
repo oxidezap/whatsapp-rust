@@ -50,7 +50,7 @@ use waproto::whatsapp as wa;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::direct::{CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys};
-use super::direct_control::{Abandoned, terminate_abandoned};
+use super::direct_control::{Abandoned, leave_group_locked, terminate_abandoned};
 use crate::client::{CallError, Client};
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use crate::voip::audio::WA_FRAME_SAMPLES;
@@ -3518,21 +3518,6 @@ impl GroupRekeyTeardown {
     }
 }
 
-/// A stalled leave must release the transition lane at the request deadline.
-async fn leave_group_call_bounded(client: &dyn DirectCallHost, call_id: &str, call_creator: &Jid) {
-    let target = Jid::new(call_id, Server::Call);
-    if wacore::runtime::timeout(
-        &*client.runtime(),
-        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
-        send_answer_terminate(client, call_id, &target, call_creator),
-    )
-    .await
-    .is_err()
-    {
-        warn!("voip: terminate for abandoned group setup {call_id} did not complete");
-    }
-}
-
 fn claim_group_rekey_generation(
     client: &dyn DirectCallHost,
     call_id: &str,
@@ -3566,6 +3551,7 @@ impl Drop for GroupRekeyTeardown {
         let call_creator = self.call_creator.clone();
         let generation = self.generation;
         let transition = client.call_state().transition(&call_id);
+        let epoch = client.call_state().epoch();
         let runtime = client.runtime();
         if let Some(transition) = transition.try_lock_arc() {
             if !claim_group_rekey_generation(&*client, &call_id, generation) {
@@ -3573,19 +3559,18 @@ impl Drop for GroupRekeyTeardown {
             }
             runtime
                 .spawn(Box::pin(async move {
-                    let _transition = transition;
-                    leave_group_call_bounded(&*client, &call_id, &call_creator).await;
+                    leave_group_locked(&*client, &call_id, &call_creator, epoch, transition).await;
                 }))
                 .detach();
             return;
         }
         runtime
             .spawn(Box::pin(async move {
-                let _transition = transition.lock_arc().await;
+                let lane = transition.lock_arc().await;
                 if !claim_group_rekey_generation(&*client, &call_id, generation) {
                     return;
                 }
-                leave_group_call_bounded(&*client, &call_id, &call_creator).await;
+                leave_group_locked(&*client, &call_id, &call_creator, epoch, lane).await;
             }))
             .detach();
     }
@@ -3640,7 +3625,7 @@ impl Drop for GroupOfferTeardown {
                 // Claim this exact setup while holding the call-id transition lane through the
                 // terminal send. A replacement either wins first (and suppresses this stale
                 // terminate) or waits until the old call-scoped terminate is on the wire.
-                let _transition = client.lock_answer_transition(&call_id).await;
+                let lane = client.lock_answer_transition(&call_id).await;
                 let Some(phase) = registry.remove_if_current_with_phase(&call_id, generation)
                 else {
                     return;
@@ -3650,7 +3635,7 @@ impl Drop for GroupOfferTeardown {
                 {
                     return;
                 }
-                leave_group_call_bounded(&*client, &call_id, &call_creator).await;
+                leave_group_locked(&*client, &call_id, &call_creator, epoch, lane).await;
             }))
             .detach();
     }

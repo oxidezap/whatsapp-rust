@@ -240,6 +240,7 @@ pub(super) fn answer_terminate(
 }
 
 pub(super) enum Abandoned<'a> {
+    Unregistered,
     Answer(u64),
     LocalAnswer(u64),
     Lobby(&'a Arc<super::direct::announcements::Announcement>),
@@ -253,8 +254,40 @@ pub(super) async fn terminate_abandoned(
     epoch: u64,
     owner: Abandoned<'_>,
 ) {
-    use wacore::voip_control::registry::GroupLeaveAdmission;
     let lane = host.lock_answer_transition(call_id).await;
+    terminate_abandoned_locked(host, call_id, peer, creator, epoch, owner, lane).await;
+}
+
+pub(super) async fn leave_group_locked(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    creator: &Jid,
+    epoch: u64,
+    lane: async_lock::MutexGuardArc<()>,
+) {
+    let target = Jid::new(call_id, wacore_binary::Server::Call);
+    terminate_abandoned_locked(
+        host,
+        call_id,
+        &target,
+        creator,
+        epoch,
+        Abandoned::Unregistered,
+        lane,
+    )
+    .await;
+}
+
+async fn terminate_abandoned_locked(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    creator: &Jid,
+    epoch: u64,
+    owner: Abandoned<'_>,
+    lane: async_lock::MutexGuardArc<()>,
+) {
+    use wacore::voip_control::registry::GroupLeaveAdmission;
     let state = host.call_state();
     let registry = host.call_registry();
     let token = loop {
@@ -262,6 +295,7 @@ pub(super) async fn terminate_abandoned(
             return;
         }
         let generation = match owner {
+            Abandoned::Unregistered => None,
             Abandoned::Answer(generation) | Abandoned::LocalAnswer(generation)
                 if peer.server != wacore_binary::Server::Call =>
             {
@@ -286,21 +320,33 @@ pub(super) async fn terminate_abandoned(
             GroupLeaveAdmission::Reserved(token) => break token,
             GroupLeaveAdmission::Superseded => return,
             GroupLeaveAdmission::Wait(space) => {
-                if let Abandoned::Lobby(entry) = owner {
-                    // The announcement and the registry have separate locks. Subscribe
-                    // before rechecking so a remote end cannot strand this call's lane.
-                    let ended = entry.ended.listen();
-                    if !state
-                        .voice_chats
-                        .get(call_id, creator, epoch)
-                        .is_some_and(|current| Arc::ptr_eq(&current, entry))
-                    {
-                        return;
+                let changed = match owner {
+                    Abandoned::Answer(generation) | Abandoned::LocalAnswer(generation) => {
+                        let Some(changed) = registry.listen_group_update(call_id, generation)
+                        else {
+                            return;
+                        };
+                        changed
                     }
-                    futures::future::select(space, ended).await;
-                } else {
-                    space.await;
-                }
+                    Abandoned::Lobby(entry) => {
+                        // The announcement and the registry have separate locks. Subscribe
+                        // before rechecking so a remote end cannot strand this call's lane.
+                        let ended = entry.ended.listen();
+                        if !state
+                            .voice_chats
+                            .get(call_id, creator, epoch)
+                            .is_some_and(|current| Arc::ptr_eq(&current, entry))
+                        {
+                            return;
+                        }
+                        ended
+                    }
+                    Abandoned::Unregistered => {
+                        space.await;
+                        continue;
+                    }
+                };
+                futures::future::select(space, changed).await;
             }
         }
     };
@@ -311,7 +357,9 @@ pub(super) async fn terminate_abandoned(
         epoch,
         delivery: match owner {
             Abandoned::LocalAnswer(_) => super::direct::LeaveDelivery::LocalOnlyOnCancel,
-            Abandoned::Answer(_) | Abandoned::Lobby(_) => super::direct::LeaveDelivery::Required,
+            Abandoned::Answer(_) | Abandoned::Lobby(_) | Abandoned::Unregistered => {
+                super::direct::LeaveDelivery::Required
+            }
         },
     };
     let node = answer_terminate(host, call_id, peer, creator);

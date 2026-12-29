@@ -91,8 +91,9 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
     }
     /// Hosts that queue frames beyond the lifetime of the send future must move
     /// the reservation into the writer and release it after writing or discarding the frame.
+    /// Capture the transport before checking `self.call_state().ensure_epoch(reservation.epoch())`.
     async fn send_group_leave(&self, node: Node, reservation: GroupLeave) -> Result<(), CallError> {
-        let send = self.send_node_in_epoch(node, reservation.epoch);
+        let send = self.send_node_in_epoch(node, reservation.epoch());
         let result = if reservation.is_required() {
             send.await
         } else {
@@ -187,6 +188,12 @@ pub struct GroupLeave {
 }
 
 impl GroupLeave {
+    /// Connection epoch that owns this leave, even if the host has since reconnected.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Queue-backed hosts must retain required leaves after the caller stops waiting.
     pub fn is_required(&self) -> bool {
         self.delivery == LeaveDelivery::Required
@@ -405,7 +412,13 @@ pub async fn query_lobby(
     if !host.is_connected() {
         return Err(CallError::Connect("host is disconnected".into()));
     }
-    super::facade::send_lobby_request(host, call_id, call_creator, None).await
+    wacore::runtime::timeout(
+        &*host.runtime(),
+        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+        super::facade::send_lobby_request(host, call_id, call_creator, None),
+    )
+    .await
+    .map_err(|_| CallError::ResponseTimeout)?
 }
 
 /// Experimental join without a ringing invitation. The lobby exchange needs a client fixture.

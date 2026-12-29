@@ -994,7 +994,7 @@ impl GroupOfferAttempt {
                 break;
             }
             replayed = true;
-            controls.extend(replay_initial_group_controls(host, self).await);
+            controls.extend(finish_offer::replay_initial_group_controls(host, self).await);
             self.end_replay();
             if !host
                 .call_registry()
@@ -1172,41 +1172,40 @@ fn apply_waiting_room_update(
     }
 }
 
-/// Replay the controls one offer's admission drained, only onto that offer's own generation: a
-/// same-id replacement registered meanwhile must not commit (or see) controls buffered for it.
-async fn replay_initial_group_controls(
-    host: &Arc<dyn DirectCallHost>,
-    attempt: &mut GroupOfferAttempt,
-) -> Vec<IncomingCall> {
-    let registry = host.call_registry();
-    let generation = attempt.generation;
-    let mut applied = Vec::new();
-    // Each control leaves the attempt only once applied, so a cancelled replay can hand the rest
-    // back to the next delivery.
-    while let Some((call, _)) = attempt.controls.front() {
-        let call_id = call.action.call_id();
-        let Some((current, lock)) = registry.current_group_transition(call_id) else {
-            break;
-        };
-        if current != generation {
-            break;
-        }
-        let _guard = lock.lock().await;
-        if !registry.is_current(call_id, generation) {
-            break;
-        }
-        let committed = apply_group_control(host, call, generation).await;
-        if let Some((call, _)) = attempt.controls.pop_front()
-            && committed
-        {
-            applied.push(call);
+async fn prepare_rekey_answer(
+    host: &dyn DirectCallHost,
+    call: &IncomingCall,
+    rekey: &GroupCallEncRekey,
+    generation: u64,
+    sender: &Jid,
+) -> Option<wacore_binary::Node> {
+    if !host.call_registry().group_sender_authorized_if_current(
+        &rekey.call_id,
+        generation,
+        &rekey.call_creator,
+        sender,
+    ) {
+        warn!(
+            "call: rejected group epoch from unauthorized sender for {}",
+            rekey.call_id
+        );
+        return Some(wacore::stanza::group_call::build_enc_rekey_receipt(
+            &call.from,
+            &call.stanza_id,
+            rekey,
+        ));
+    }
+    let (decrypted, answer) = decrypt_group_epoch_with_answer(host, call, rekey, sender).await;
+    match decrypted {
+        Ok(raw_epoch) => commit_decrypted_group_epoch(host, rekey, generation, &raw_epoch),
+        Err(error) => {
+            warn!(
+                "call: rejected encrypted group epoch for {}: {error}",
+                rekey.call_id
+            );
         }
     }
-    // Whatever is left belongs to a generation that is no longer this call id's. Its rekeys are
-    // still owed a receipt.
-    attempt.discard_remaining();
-    attempt.answer_discarded(host).await;
-    applied
+    answer
 }
 
 /// `roster` when every connected device in it has a PID, so a fan-out reaches all of them.
@@ -1490,32 +1489,7 @@ pub(crate) async fn apply_group_control(
             }
         }
         CallAction::EncRekey { rekey } => {
-            if !registry.group_sender_authorized_if_current(
-                &rekey.call_id,
-                generation,
-                &rekey.call_creator,
-                &sender,
-            ) {
-                warn!(
-                    "call: rejected group epoch from unauthorized sender for {}",
-                    rekey.call_id
-                );
-                answer_undecrypted_enc_rekey(&**host, call).await;
-                return false;
-            }
-            let (decrypted, answer) =
-                decrypt_group_epoch_with_answer(&**host, call, rekey, &sender).await;
-            match decrypted {
-                Ok(raw_epoch) => {
-                    commit_decrypted_group_epoch(&**host, rekey, generation, &raw_epoch)
-                }
-                Err(error) => {
-                    warn!(
-                        "call: rejected encrypted group epoch for {}: {error}",
-                        rekey.call_id
-                    );
-                }
-            }
+            let answer = prepare_rekey_answer(&**host, call, rekey, generation, &sender).await;
             send_enc_rekey_answer(&**host, rekey, answer).await;
             false
         }
