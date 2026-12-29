@@ -5619,6 +5619,7 @@ impl Client {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod delivery_routes;
     use super::*;
     use crate::store::persistence_manager::PersistenceManager;
     use crate::test_utils::MockHttpClient;
@@ -15803,20 +15804,6 @@ pub(crate) mod tests {
             .expect("a later retry count must find the retransmitted message");
         assert!(alternate.is_none());
         assert_eq!(cached.conversation.as_deref(), Some("retry me"));
-    }
-
-    #[test]
-    fn resolve_retry_chat_info_broadcast_uses_participant_device() {
-        let broadcast = "1234567890@broadcast";
-        let participant = "12025550101:9@s.whatsapp.net";
-        let node = NodeBuilder::new("receipt")
-            .attr("participant", participant)
-            .build();
-        let receipt = make_test_receipt(broadcast);
-        let info = resolve_retry_chat_info(&receipt, &node.as_node_ref(), None, None);
-
-        assert!(info.chat.is_broadcast_list());
-        assert_eq!(info.requester, participant.parse::<Jid>().unwrap());
     }
 
     /// The key-bundle policy is driven only by explicit force, stateless routing,
