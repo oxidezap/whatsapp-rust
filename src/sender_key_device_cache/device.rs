@@ -27,6 +27,32 @@ impl DeviceWarmState {
     }
 }
 
+impl SenderKeyDeviceMap {
+    #[inline]
+    pub(super) fn bucket_device_and_primary_warm(
+        bucket: Option<&StoredDevices>,
+        jid: &Jid,
+    ) -> bool {
+        let states = match bucket {
+            None => return false,
+            Some(StoredDevices::One(state)) => {
+                return jid.device == 0
+                    && state.device_id == 0
+                    && state.server == jid.server.user_server()
+                    && state.warm();
+            }
+            Some(StoredDevices::Many(states)) => states,
+        };
+        let primary = states
+            .iter()
+            .take_while(|state| state.device_id == 0)
+            .find(|state| state.server == jid.server.user_server());
+        primary.is_some_and(DeviceWarmState::warm)
+            && (jid.device == 0
+                || device_state(states, jid, jid.device).is_some_and(DeviceWarmState::warm))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
