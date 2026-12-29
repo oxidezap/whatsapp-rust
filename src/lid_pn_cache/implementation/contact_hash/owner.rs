@@ -33,7 +33,8 @@ impl LidPnCache {
                     return self
                         .retained_retirement(phone, Some(&entry.lid), entry.created_at)
                         .await
-                        .ok()?
+                        .ok()
+                        .flatten()
                         .or(Some(entry));
                 }
             }

@@ -241,17 +241,21 @@ impl Client {
         }
         scope
             .run(self, async {
-                let alias = if jid.is_lid() {
-                    match self.device_list_identity_alias(&jid).await {
-                        Some(alias) => Some(alias),
-                        None => self
-                            .lid_pn_cache
-                            .recovered_device_phone(&jid.user)
-                            .await
-                            .map(|phone| Jid::pn(phone.as_ref())),
-                    }
+                let (alias, recovered) = if jid.is_lid() {
+                    let alias = self.device_list_identity_alias(&jid).await;
+                    let recovered = self
+                        .lid_pn_cache
+                        .recovered_device_phone(&jid.user)
+                        .await
+                        .filter(|phone| {
+                            alias
+                                .as_ref()
+                                .is_none_or(|jid| jid.user.as_str() != phone.as_ref())
+                        })
+                        .map(|phone| Jid::pn(phone.as_ref()));
+                    (alias, recovered)
                 } else {
-                    None
+                    (None, None)
                 };
                 let guard = self.device_topology.lock_registry().await;
                 if !scope.is_current(self) || self.device_sync_account_and_revision() != binding {
@@ -259,7 +263,9 @@ impl Client {
                 }
                 // Stamp the notification before enqueueing so a group lookup
                 // that started earlier cannot publish a miss over it.
-                let subjects = std::iter::once(&jid).chain(alias.as_ref());
+                let subjects = std::iter::once(&jid)
+                    .chain(alias.as_ref())
+                    .chain(recovered.as_ref());
                 for contact in subjects.clone() {
                     self.forget_group_identity_miss(contact);
                 }

@@ -1,5 +1,157 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn host_retirement_slow_write_survives_restart() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(PHONE));
+    host.slow_retirements.store(true, Ordering::Release);
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(FIRST));
+    let restarted = host.open().await;
+    assert!(
+        restarted
+            .lid_pn_cache
+            .get_current_lid(PHONE)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn host_retirement_uses_the_latest_matching_rank_after_partial_writes() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    for rank in [1, 3] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                PHONE,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+        if rank == 3 {
+            host.store
+                .fail_set_for_keys
+                .lock()
+                .unwrap()
+                .push(format!("retired:{PHONE}:{FIRST}"));
+        }
+        host.fail_read(Some(PHONE));
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                OTHER,
+                rank + 1,
+                LearningSource::Usync,
+            ))
+            .await;
+        host.fail_read(None);
+    }
+    host.delete("lid_pn_by_pn", PHONE).await.unwrap();
+    host.delete("lid_pn_by_lid", FIRST).await.unwrap();
+    let restarted = host.open().await;
+    assert!(
+        restarted
+            .lid_pn_cache
+            .phone_alias_retired(&row(FIRST, PHONE, 3))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !restarted
+            .lid_pn_cache
+            .phone_alias_retired(&row(FIRST, PHONE, 5))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn host_retirement_lookup_failure_preserves_readable_forward_session() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.delete("lid_pn_by_lid", FIRST).await.unwrap();
+    host.fail_read(Some("retired:12025550101:100000000000101"));
+    assert_eq!(
+        client.resolve_encryption_jid(&Jid::pn(PHONE)).await,
+        Jid::lid(FIRST)
+    );
+}
+
+#[tokio::test]
+async fn recovered_host_phone_invalidates_both_itself_and_a_conflicting_peer_hint() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, 1))
+        .await
+        .unwrap();
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::PeerLidMessage,
+        ))
+        .await;
+    let shutdown = client.connection_shutdown_signal();
+    let scope = crate::client::NotificationScope::new(
+        client.connection_generation.load(Ordering::Acquire),
+        &shutdown,
+    );
+    let before = client.device_topology.current();
+    client.schedule_device_phone_hash_recovery(
+        scope,
+        PHONE.into(),
+        true,
+        client.device_sync_account_and_revision(),
+    );
+    crate::test_utils::poll_until("recovered host contact", || {
+        client
+            .pending_device_sync
+            .contains_for_test(&Jid::lid(FIRST))
+    })
+    .await;
+    for user in [PHONE, FIRST, OTHER] {
+        let members = crate::client::member_index::MemberIndex::from_users([user]);
+        assert!(
+            !client.device_topology.unchanged_for(before, &members),
+            "{user}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn host_retirement_preserves_each_former_owner_across_restart() {
     let host = Arc::new(HostMappings::default());

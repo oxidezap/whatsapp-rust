@@ -3,6 +3,7 @@ use std::time::Duration;
 use wacore::runtime::{Runtime, timeout};
 
 const MARKER_BUDGET: Duration = Duration::from_millis(250);
+const REPAIR_BUDGET: Duration = Duration::from_secs(1);
 
 fn marker_key(phone: &str, lid: Option<&str>) -> String {
     match lid {
@@ -22,7 +23,7 @@ impl LidPnCache {
         }
     }
 
-    async fn marker_io<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+    async fn marker_io<T>(&self, budget: Duration, work: impl Future<Output = T>) -> Option<T> {
         use futures::FutureExt;
         let runtime = self
             .mapping_aux
@@ -31,7 +32,7 @@ impl LidPnCache {
             .as_ref()
             .and_then(|aux| aux.host_runtime.clone());
         match runtime {
-            Some(runtime) => timeout(&*runtime, MARKER_BUDGET, work).await.ok(),
+            Some(runtime) => timeout(&*runtime, budget, work).await.ok(),
             None => work.now_or_never(),
         }
     }
@@ -40,15 +41,51 @@ impl LidPnCache {
     // former owner also needs an independent exclusion if that row survives.
     pub(super) async fn save_retirement(&self, row: Arc<CachedMapping>) {
         let phone = &row.phone_number;
-        let pair = marker_key(phone, Some(&row.lid));
-        let any = marker_key(phone, None);
-        self.marker_io(async {
-            futures::join!(
-                self.pn_to_entry.try_insert(pair.into(), row.clone()),
-                self.pn_to_entry.try_insert(any.into(), row),
-            )
-        })
-        .await;
+        futures::join!(
+            self.write_marker(marker_key(phone, Some(&row.lid)).into(), &row),
+            self.write_marker(marker_key(phone, None).into(), &row),
+        );
+    }
+
+    async fn write_marker(&self, key: Arc<str>, row: &Arc<CachedMapping>) {
+        let write = || self.pn_to_entry.try_insert(key.clone(), row.clone());
+        if matches!(self.marker_io(MARKER_BUDGET, write()).await, Some(Ok(()))) {
+            return;
+        }
+        // A host may have accepted a timed-out write. Recheck before one
+        // bounded retry and never roll a newer retirement back.
+        let saved = self
+            .marker_io(REPAIR_BUDGET, async {
+                if let Ok(Some(stored)) = self.pn_to_entry.get_checked(key.as_ref()).await
+                    && stored.is_retired_phone_observation()
+                    && stored.phone_number == row.phone_number
+                    && stored.created_at >= row.created_at
+                    && (stored.lid == row.lid || stored.created_at > row.created_at)
+                {
+                    return true;
+                }
+                write().await.is_ok()
+            })
+            .await;
+        if saved != Some(true) {
+            log::warn!("Host cache could not confirm a phone retirement");
+        }
+    }
+
+    async fn read_marker(
+        &self,
+        phone: &str,
+        lid: Option<&str>,
+    ) -> CacheResult<Option<Arc<CachedMapping>>> {
+        let key = marker_key(phone, lid);
+        self.marker_io(MARKER_BUDGET, self.pn_to_entry.get_checked(key.as_str()))
+            .await
+            .ok_or_else(|| {
+                wacore::store::cache::CacheError::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "phone retirement lookup timed out",
+                ))
+            })?
     }
 
     pub(super) fn retained_retirement<'a>(
@@ -68,35 +105,32 @@ impl LidPnCache {
                     && lid.is_none_or(|lid| row.lid.as_ref() == lid)
                     && row.created_at >= minimum
             };
-            if let Some(row) = self.device_phone_entry(phone).await.filter(applies) {
-                return Ok(Some(row));
-            }
+            let local = self.device_phone_entry(phone).await.filter(applies);
             if !self.pn_to_entry.is_custom() {
-                return Ok(None);
+                return Ok(local);
             }
-            self.marker_io(async {
-                if lid.is_some()
-                    && let Some(row) = self
-                        .pn_to_entry
-                        .get_checked(marker_key(phone, lid).as_str())
-                        .await?
-                        .filter(applies)
-                {
-                    return Ok(Some(row));
-                }
-                Ok(self
-                    .pn_to_entry
-                    .get_checked(marker_key(phone, None).as_str())
-                    .await?
-                    .filter(applies))
-            })
-            .await
-            .ok_or_else(|| {
-                wacore::store::cache::CacheError::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "phone retirement lookup timed out",
-                ))
-            })?
+            // A partial write can leave either host record newer. Read both
+            // within one deadline and retain the strongest matching exclusion.
+            let (pair, any) = futures::join!(
+                async {
+                    match lid {
+                        Some(_) => self.read_marker(phone, lid).await,
+                        None => Ok(None),
+                    }
+                },
+                self.read_marker(phone, None),
+            );
+            let newest = local
+                .into_iter()
+                .chain(pair.as_ref().ok().and_then(|r| r.clone()))
+                .chain(any.as_ref().ok().and_then(|r| r.clone()))
+                .filter(applies)
+                .max_by_key(|row| row.created_at);
+            if newest.is_none() {
+                pair?;
+                any?;
+            }
+            Ok(newest)
         }))
     }
 }

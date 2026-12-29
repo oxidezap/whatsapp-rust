@@ -46,6 +46,7 @@ struct HostMappings {
     store: FailingCacheStore,
     unreadable: std::sync::Mutex<Option<&'static str>>,
     stall_retirements: std::sync::atomic::AtomicBool,
+    slow_retirements: std::sync::atomic::AtomicBool,
 }
 
 impl HostMappings {
@@ -80,6 +81,9 @@ impl CacheStore for HostMappings {
     ) -> CacheResult<()> {
         if key.starts_with("retired:") && self.stall_retirements.load(Ordering::Acquire) {
             std::future::pending::<()>().await;
+        }
+        if key.starts_with("retired:") && self.slow_retirements.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         self.store.set(namespace, key, bytes, ttl).await
     }
