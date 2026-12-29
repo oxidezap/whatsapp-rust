@@ -41,43 +41,163 @@ async fn bounded() -> Arc<Client> {
     configured(CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 16))).await
 }
 
-struct ForwardOnly;
+#[derive(Default)]
+struct HostMappings {
+    store: FailingCacheStore,
+    unreadable: std::sync::Mutex<Option<&'static str>>,
+}
+
+impl HostMappings {
+    fn fail_read(&self, key: Option<&'static str>) {
+        *self.unreadable.lock().unwrap() = key;
+    }
+
+    async fn open(self: &Arc<Self>) -> Arc<Client> {
+        configured(
+            CacheConfig::default()
+                .with_cache_stores(CacheStores::default().with_lid_pn_cache(self.clone())),
+        )
+        .await
+    }
+}
 
 #[async_trait::async_trait]
-impl CacheStore for ForwardOnly {
+impl CacheStore for HostMappings {
     async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
-        match (namespace, key) {
-            ("lid_pn_by_lid", FIRST) => Err(std::io::Error::other("reverse read failed").into()),
-            ("lid_pn_by_pn", PHONE) => Ok(Some(
-                serde_json::to_vec(&LidPnEntry::with_timestamp(
-                    FIRST,
-                    PHONE,
-                    1,
-                    LearningSource::Usync,
-                ))
-                .unwrap(),
-            )),
-            _ => Ok(None),
+        if *self.unreadable.lock().unwrap() == Some(key) {
+            return Err(std::io::Error::other("host read failed").into());
         }
+        self.store.get(namespace, key).await
     }
-    async fn set(&self, _: &str, _: &str, _: &[u8], _: Option<Duration>) -> CacheResult<()> {
-        Ok(())
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        bytes: &[u8],
+        ttl: Option<Duration>,
+    ) -> CacheResult<()> {
+        self.store.set(namespace, key, bytes, ttl).await
     }
-    async fn delete(&self, _: &str, _: &str) -> CacheResult<()> {
-        Ok(())
+
+    async fn delete(&self, namespace: &str, key: &str) -> CacheResult<()> {
+        self.store.delete(namespace, key).await
     }
-    async fn clear(&self, _: &str) -> CacheResult<()> {
-        Ok(())
+
+    async fn clear(&self, namespace: &str) -> CacheResult<()> {
+        self.store.clear(namespace).await
     }
 }
 
 #[tokio::test]
+async fn host_move_survives_alternating_read_failures_and_restart() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(PHONE));
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(FIRST));
+    let phone = Jid::pn(PHONE).with_device(3);
+    for client in [client, host.open().await] {
+        assert_eq!(client.resolve_encryption_jid(&phone).await, phone);
+        assert_eq!(
+            client
+                .lid_pn_cache
+                .retired_phone_owner(PHONE)
+                .await
+                .as_deref(),
+            Some(FIRST)
+        );
+        assert_eq!(
+            client.lid_pn_cache.get_current_lid(OTHER).await.as_deref(),
+            Some(FIRST)
+        );
+    }
+    host.fail_read(None);
+    let client = host.open().await;
+    for (lid, rank) in [(NEXT, 3), (FIRST, 4)] {
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                PHONE,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+        host.fail_read(Some(lid));
+        assert_eq!(
+            client.lid_pn_cache.get_current_lid(PHONE).await.as_deref(),
+            Some(lid)
+        );
+        host.fail_read(None);
+    }
+}
+
+#[tokio::test]
+async fn failed_retirement_cannot_install_a_device_route_over_an_unknown_owner() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    for (lid, rank) in [(FIRST, 1), (NEXT, 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                PHONE,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    cache.evict_contact_hash_for_tests(PHONE).await;
+    host.fail_read(Some(PHONE));
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            3,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(NEXT));
+    assert_eq!(cache.get_current_lid(PHONE).await.as_deref(), Some(NEXT));
+    assert!(
+        cache
+            .lid_for_contact_hash(contact_notification_hash(PHONE))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn host_reverse_failure_preserves_the_forward_session_address() {
-    let client = configured(
-        CacheConfig::default()
-            .with_cache_stores(CacheStores::default().with_lid_pn_cache(Arc::new(ForwardOnly))),
-    )
-    .await;
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(FIRST));
     for device in [0, 3] {
         let phone = Jid::pn(PHONE).with_device(device);
         assert_eq!(

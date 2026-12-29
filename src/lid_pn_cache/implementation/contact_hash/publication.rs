@@ -65,7 +65,7 @@ impl LidPnCache {
 
     // An idle or bounded direction can disappear before the device hash.
     // Only an exact phone match is evidence, never the hash itself.
-    async fn device_phone_entry(&self, phone: &str) -> Option<Arc<CachedMapping>> {
+    pub(super) async fn device_phone_entry(&self, phone: &str) -> Option<Arc<CachedMapping>> {
         if self.is_unbounded_local() {
             return None;
         }
@@ -83,7 +83,37 @@ impl LidPnCache {
         let previous = match self.pn_to_entry.get_checked(phone).await {
             Ok(Some(row)) => Some(row),
             Ok(None) => self.device_phone_entry(phone).await,
-            Err(_) => return,
+            Err(_) => {
+                // We cannot replace an unreadable row that might belong to another
+                // LID. Keep the exclusion under a separate key with the same TTL.
+                let _change = self.mapping_writes.changing([phone]);
+                let previous = self
+                    .device_phone_entry(phone)
+                    .await
+                    .filter(|row| row.lid == current.lid && row.created_at <= current.created_at);
+                let retired = Arc::new(CachedMapping::new(
+                    LidPnEntry::with_timestamp(
+                        current.lid.clone(),
+                        phone,
+                        current.created_at,
+                        current.learning_source,
+                    ),
+                    super::super::FLAG_RETIRED_PHONE_OBSERVATION,
+                    None,
+                    previous.as_deref(),
+                ));
+                if previous.is_some() {
+                    self.remember_hydrated_phone(&retired).await;
+                }
+                let _ = self
+                    .pn_to_entry
+                    .try_insert(Self::retirement_key(phone).into(), retired)
+                    .await;
+                if let Some(topology) = self.topology.get() {
+                    topology.record([phone]);
+                }
+                return;
+            }
         };
         if let Some(previous) = previous
             && previous.lid == current.lid

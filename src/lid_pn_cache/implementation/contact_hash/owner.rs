@@ -10,6 +10,27 @@ enum ReversePhoneEvidence {
 }
 
 impl LidPnCache {
+    pub(super) fn retirement_key(phone: &str) -> String {
+        format!("retired:{phone}")
+    }
+
+    async fn retained_retirement(&self, entry: &CachedMapping) -> Option<Arc<CachedMapping>> {
+        let phone = entry.phone_number.as_ref();
+        let applies = |row: &Arc<CachedMapping>| {
+            row.is_retired_phone_observation()
+                && row.lid == entry.lid
+                && row.phone_number == entry.phone_number
+                && row.created_at >= entry.created_at
+        };
+        if let Some(row) = self.device_phone_entry(phone).await.filter(applies) {
+            return Some(row);
+        }
+        self.pn_to_entry
+            .get(Self::retirement_key(phone).as_str())
+            .await
+            .filter(applies)
+    }
+
     pub(in super::super) fn phone_entry<'a>(
         &'a self,
         phone: &'a str,
@@ -20,16 +41,18 @@ impl LidPnCache {
         }
         Either::Right(Box::pin(async move {
             let entry = self.pn_to_entry.get(phone).await?;
-            // A failed retirement write can leave this host row behind. Only
-            // a confirmed correction can displace it, never an unavailable reverse.
-            if !entry.is_retired_phone_observation()
-                && matches!(
-                    self.reverse_phone_evidence(&entry.lid, phone, entry.created_at)
-                        .await,
-                    Ok(ReversePhoneEvidence::Retired)
-                )
+            if entry.is_retired_phone_observation() {
+                return Some(entry);
+            }
+            match self
+                .reverse_phone_evidence(&entry.lid, phone, entry.created_at)
+                .await
             {
-                entry.retire_phone_observation();
+                Ok(ReversePhoneEvidence::Matching) => {}
+                Ok(ReversePhoneEvidence::Retired) => entry.retire_phone_observation(),
+                Ok(ReversePhoneEvidence::Conflicting | ReversePhoneEvidence::Missing) | Err(_) => {
+                    return self.retained_retirement(&entry).await.or(Some(entry));
+                }
             }
             Some(entry)
         }))
