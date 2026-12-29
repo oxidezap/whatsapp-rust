@@ -297,10 +297,17 @@ async fn test_missing_key_request_rebuilds_primary_session() -> anyhow::Result<(
     let _ = env_logger::builder().is_test(true).try_init();
 
     let account = e2e_tests::unique_push_name("e2e_as_key_recovery");
-    let mut client_b = TestClient::connect_as("e2e_as_key_recovery_b", &account).await?;
+    let client_b = TestClient::connect_as("e2e_as_key_recovery_b", &account).await?;
     let mut client_a = TestClient::connect_as("e2e_as_key_recovery_a", &account).await?;
-    client_b.wait_for_app_state_sync().await?;
-    client_a.wait_for_app_state_sync().await?;
+
+    // Both clients have a pre-seeded push name while the regular
+    // collections still need this key. Only the patch below should trigger recovery.
+    use whatsapp_rust::bench_support::connected_idle::wait_for_startup_tasks;
+    tokio::try_join!(
+        wait_for_startup_tasks(&client_a.client),
+        wait_for_startup_tasks(&client_b.client),
+    )
+    .map_err(anyhow::Error::from_boxed)?;
 
     let key_id = client_a
         .backend
