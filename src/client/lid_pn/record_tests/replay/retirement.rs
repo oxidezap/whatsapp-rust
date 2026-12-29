@@ -41,6 +41,54 @@ async fn host_retirement_preserves_each_former_owner_across_restart() {
 }
 
 #[tokio::test]
+async fn host_retirement_blocks_only_the_old_pair_after_both_directions_expire() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(PHONE));
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(None);
+    host.delete("lid_pn_by_pn", PHONE).await.unwrap();
+    host.delete("lid_pn_by_lid", FIRST).await.unwrap();
+    let restarted = host.open().await;
+    let cache = &restarted.lid_pn_cache;
+    assert!(
+        cache
+            .lid_for_contact_hash(contact_notification_hash(PHONE))
+            .await
+            .is_none()
+    );
+    for (owner, rank, allowed) in [
+        (FIRST, 1, false),
+        (FIRST, 2, false),
+        (NEXT, 1, true),
+        (FIRST, 3, true),
+    ] {
+        let stored = row(owner, PHONE, rank);
+        assert_eq!(cache.phone_alias_retired(&stored).await.unwrap(), !allowed);
+        assert_eq!(
+            cache.can_restore_phone_owner(&stored).await.unwrap(),
+            allowed
+        );
+    }
+}
+
+#[tokio::test]
 async fn host_retirement_prevents_discovery_after_the_forward_row_expires() {
     let host = Arc::new(HostMappings::default());
     let client = host.open().await;
