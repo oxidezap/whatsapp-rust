@@ -557,20 +557,20 @@ pub(crate) fn group_device_is_local(
     device: &GroupCallDevice,
     local_device: &Jid,
 ) -> bool {
-    use wacore_binary::JidExt;
+    use crate::types::jid::same_account_user;
 
-    let owns_local_user = participant.jid.is_same_user_as(local_device)
+    let owns_local_user = same_account_user(&participant.jid, local_device)
         || participant
             .pn
             .as_ref()
-            .is_some_and(|pn| pn.is_same_user_as(local_device));
+            .is_some_and(|pn| same_account_user(pn, local_device));
     owns_local_user
         && device.jid.device == local_device.device
-        && (device.jid.is_same_user_as(&participant.jid)
+        && (same_account_user(&device.jid, &participant.jid)
             || participant
                 .pn
                 .as_ref()
-                .is_some_and(|pn| device.jid.is_same_user_as(pn)))
+                .is_some_and(|pn| same_account_user(&device.jid, pn)))
 }
 
 /// Whether a roster's relay block is usable for media: a valid warp tag width, a non-empty key and
