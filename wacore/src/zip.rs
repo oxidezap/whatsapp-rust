@@ -9,11 +9,7 @@ const VERSION: u16 = 20;
 const UTF8_NAME_FLAG: u16 = 1 << 11;
 
 fn name_flags(name: &[u8]) -> u16 {
-    if name.is_ascii() {
-        0
-    } else {
-        UTF8_NAME_FLAG
-    }
+    if name.is_ascii() { 0 } else { UTF8_NAME_FLAG }
 }
 
 fn put_u16(buf: &mut Vec<u8>, v: u16) {
