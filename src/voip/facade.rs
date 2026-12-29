@@ -3524,14 +3524,12 @@ fn claim_group_rekey_generation(
     generation: Option<u64>,
 ) -> bool {
     generation.is_none_or(|generation| {
-        let pending = take_pending_if_current(
-            &client.call_state().pending_outgoing_calls,
-            call_id,
-            generation,
-        );
+        let outgoing = &client.call_state().pending_outgoing_calls;
+        let pending = take_pending_if_current(outgoing, call_id, generation);
         let removed = client
             .call_registry()
-            .remove_if_current(call_id, generation);
+            .remove_for_group_leave(call_id, generation)
+            .is_some();
         if let Some(pending) = pending {
             pending.ended.notify();
         }
@@ -3626,8 +3624,7 @@ impl Drop for GroupOfferTeardown {
                 // terminal send. A replacement either wins first (and suppresses this stale
                 // terminate) or waits until the old call-scoped terminate is on the wire.
                 let lane = client.lock_answer_transition(&call_id).await;
-                let Some(phase) = registry.remove_if_current_with_phase(&call_id, generation)
-                else {
+                let Some(phase) = registry.remove_for_group_leave(&call_id, generation) else {
                     return;
                 };
                 if (terminate_only_if_admitted && phase == CallPhase::WaitingRoom)

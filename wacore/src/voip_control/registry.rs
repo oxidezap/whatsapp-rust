@@ -662,6 +662,13 @@ enum Registration {
     CallLink,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    End,
+    Reject,
+    Leave,
+}
+
 /// Thread-safe map of active calls keyed by call-id.
 pub struct CallRegistry {
     inner: Mutex<HashMap<String, CallEntry>>,
@@ -1979,21 +1986,8 @@ impl CallRegistry {
 
     /// Remove exactly the ringing generation carried by a dispatched offer.
     pub fn reject_ringing_if_current(&self, call_id: &str, generation: u64) -> bool {
-        let removed = {
-            let mut ringing = self.ringing_calls();
-            let mut map = self.active_calls();
-            if map.get(call_id).is_some_and(|entry| {
-                entry.generation == generation && entry.session.phase() == CallPhase::Ringing
-            }) {
-                ringing.remove(call_id);
-                map.remove(call_id)
-            } else {
-                None
-            }
-        };
-        let rejected = removed.is_some();
-        drop(removed);
-        rejected
+        self.remove_generation(call_id, generation, Removal::Reject)
+            .is_some()
     }
 
     fn new_entry(
@@ -3667,17 +3661,7 @@ impl CallRegistry {
         call_id: &str,
         generation: u64,
     ) -> Option<CallPhase> {
-        let removed = {
-            let mut ringing = self.ringing_calls();
-            let mut map = self.active_calls();
-            map.get(call_id).filter(|e| e.generation == generation)?;
-            if ringing.get(call_id) == Some(&RingingOfferState::LobbyJoining(generation)) {
-                ringing.remove(call_id);
-            }
-            map.remove(call_id)
-        };
-        // Drop the media session and run its terminal hook off-lock.
-        removed.map(|entry| entry.session.phase())
+        self.remove_generation(call_id, generation, Removal::End)
     }
 
     /// Abort every call's media task and clear the registry. Returns the number cleared.

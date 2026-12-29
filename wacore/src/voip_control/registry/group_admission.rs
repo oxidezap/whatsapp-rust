@@ -39,6 +39,43 @@ fn replay_pending(entry: &CallEntry, pending: &VecDeque<PendingInitialGroupContr
 }
 
 impl CallRegistry {
+    /// Claim a local group teardown and its own ringing marker before terminal hooks run.
+    pub fn remove_for_group_leave(&self, call_id: &str, generation: u64) -> Option<CallPhase> {
+        self.remove_generation(call_id, generation, Removal::Leave)
+    }
+
+    pub(super) fn remove_generation(
+        &self,
+        call_id: &str,
+        generation: u64,
+        removal: Removal,
+    ) -> Option<CallPhase> {
+        let removed = {
+            let mut ringing = self.ringing_calls();
+            let mut map = self.active_calls();
+            let entry = map
+                .get(call_id)
+                .filter(|entry| entry.generation == generation)?;
+            if removal == Removal::Reject && entry.session.phase() != CallPhase::Ringing {
+                return None;
+            }
+            // Remote termination still needs the marker for missed-call accounting.
+            // A replacement may already have its own offer under the same ID.
+            let owned = match ringing.get(call_id) {
+                Some(RingingOfferState::LobbyJoining(token)) => *token == generation,
+                Some(RingingOfferState::Ringing(token)) => {
+                    *token == generation && removal != Removal::End
+                }
+                _ => false,
+            };
+            if owned {
+                ringing.remove(call_id);
+            }
+            map.remove(call_id)
+        };
+        removed.map(|entry| entry.session.phase())
+    }
+
     /// Register a group call only after validating any initial authoritative snapshot.
     ///
     /// Waiting-room call links may not have a roster yet, so an absent snapshot remains valid.

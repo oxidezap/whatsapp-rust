@@ -79,8 +79,7 @@ impl Drop for CallLinkRegistrationGuard {
                 // lane, not the host-overridable one, so registration and terminal ingress
                 // serialize against this cleanup.
                 let lane = client.call_state().transition(&call_id).lock_arc().await;
-                let Some(phase) = registry.remove_if_current_with_phase(&call_id, generation)
-                else {
+                let Some(phase) = registry.remove_for_group_leave(&call_id, generation) else {
                     return;
                 };
                 if phase == CallPhase::WaitingRoom {
@@ -223,6 +222,11 @@ pub(crate) async fn join_registration(
     let mut join = execute_call_link_join_request(client, &token, media, capability, epoch).await?;
     if join.call_id.is_empty() {
         return Err(CallError::EmptyCallId);
+    }
+    // An ACK that overlaps a reserved leave cannot prove admission after that
+    // write. Waiting for its lane would also block every other link request.
+    if client.call_registry().group_leave_pending(&join.call_id) {
+        return Err(CallError::CallEndedDuringSetup);
     }
     let mut admitted_cleanup = AdmittedJoinCleanup::new(client, &join, epoch);
     if join.media != media {
@@ -579,9 +583,6 @@ fn leave_on_late_admission(
             let Some(client) = client.upgrade() else {
                 return;
             };
-            // Behind any join still in flight (a newer join for the same link included), then
-            // under the call-id lane: a generation that exists by then is not this request's.
-            let pending_join_lane = client.call_state().pending_call_link_join_lane.lock().await;
             let lane = client
                 .call_state()
                 .transition(&join.call_id)
@@ -595,7 +596,6 @@ fn leave_on_late_admission(
             {
                 return;
             }
-            drop(pending_join_lane);
             leave_group_locked(&*client, &join.call_id, &join.call_creator, epoch, lane).await;
         }))
         .detach();
