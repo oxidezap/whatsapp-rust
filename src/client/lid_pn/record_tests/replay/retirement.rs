@@ -247,6 +247,54 @@ async fn host_retirement_incomplete_history_cannot_restore_an_intermediate_rank(
 }
 
 #[tokio::test]
+async fn reconfirmation_outranks_the_requested_pair_after_reverse_eviction() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    let add = async |lid: &'static str, phone: &'static str, rank| {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+    };
+    add(FIRST, PHONE, 1).await;
+    add(NEXT, PHONE, 2).await;
+    host.fail_read(Some(PHONE));
+    add(FIRST, OTHER, 4).await;
+    host.fail_read(None);
+    cache.evict_reverse_for_tests(FIRST).await;
+    let reopened = host.open().await;
+    assert_eq!(
+        reopened
+            .lid_pn_cache
+            .get_current_lid(PHONE)
+            .await
+            .as_deref(),
+        Some(NEXT)
+    );
+    let rank = reopened
+        .rank_fresh_phone_owner(FIRST, PHONE, 3)
+        .await
+        .unwrap();
+    assert_eq!(rank, 5);
+    let cache = &reopened.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            rank,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.evict_reverse_for_tests(FIRST).await;
+    assert_eq!(cache.get_current_lid(PHONE).await.as_deref(), Some(FIRST));
+}
+
+#[tokio::test]
 async fn requested_retirement_survives_a_different_forward_owner() {
     let host = Arc::new(HostMappings::default());
     let client = host.open().await;

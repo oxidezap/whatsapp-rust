@@ -9,26 +9,8 @@ impl LidPnCache {
         phone: &str,
         lid: &str,
     ) -> StoreResult<(Option<LidPnEntry>, Option<(Arc<str>, i64)>)> {
-        Ok(
-            match self
-                .phone_entry_checked(phone)
-                .await
-                .map_err(alias_cache_read_error)?
-            {
-                Some(entry) if entry.is_retired_phone_observation() => {
-                    (None, Some((entry.lid.clone(), entry.created_at)))
-                }
-                Some(entry) => (Some(entry.to_entry()), None),
-                None => (
-                    None,
-                    self.retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
-                        .await
-                        .map_err(alias_cache_read_error)?
-                        .as_deref()
-                        .and_then(retirement),
-                ),
-            },
-        )
+        let (active, retired) = self.phone_evidence(phone, Some(lid)).await?;
+        Ok((active.map(|entry| entry.to_entry()), retired))
     }
 
     #[inline(never)]
@@ -85,19 +67,33 @@ impl LidPnCache {
         phone: &str,
         lid: Option<&str>,
     ) -> StoreResult<Option<(Arc<str>, i64)>> {
-        let entry = match self
+        Ok(self.phone_evidence(phone, lid).await?.1)
+    }
+
+    async fn phone_evidence(
+        &self,
+        phone: &str,
+        lid: Option<&str>,
+    ) -> StoreResult<(Option<Arc<CachedMapping>>, Option<(Arc<str>, i64)>)> {
+        let entry = self
             .phone_entry_checked(phone)
             .await
-            .map_err(alias_cache_read_error)?
-            .filter(|row| lid.is_none_or(|lid| row.lid.as_ref() == lid))
-        {
-            Some(row) => Some(row),
-            None => self
+            .map_err(alias_cache_read_error)?;
+        // Another LID can own this number while the requested pair still
+        // has a higher retirement rank. A fresh claim must outrank both.
+        let retired = match entry.as_deref() {
+            Some(row) if lid.is_none_or(|id| row.lid.as_ref() == id) => retirement(row),
+            _ => self
                 .retained_retirement(phone, RetirementQuery::Ownership(lid))
                 .await
-                .map_err(alias_cache_read_error)?,
+                .map_err(alias_cache_read_error)?
+                .as_deref()
+                .and_then(retirement),
         };
-        Ok(entry.as_deref().and_then(retirement))
+        Ok((
+            entry.filter(|row| !row.is_retired_phone_observation()),
+            retired,
+        ))
     }
 
     // An idle or bounded direction can disappear before the device hash.
