@@ -1,1 +1,1 @@
-ghcr.io/whiskeysockets-devtools/bartender@sha256:091d3aa86e0f0dfa5f8d9e02211e267352ff9690a33685b88240606a97606d0d
+ghcr.io/whiskeysockets-devtools/bartender@sha256:052f54ca19d71870b74acae7374b02d29e7e908df3cf648a9c161f221d141aaf
