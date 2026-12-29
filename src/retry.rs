@@ -3442,10 +3442,14 @@ impl Client {
             .lookup_retry_record(&info.chat, &message_id, false)
             .await
         else {
-            // An evicted history bundle must never trigger sender-key repair.
+            // The cache cannot say whether this ID was a pairwise
+            // history bundle, so consult the ID registry: bundles
+            // must never trigger sender-key repair, while unknown
+            // IDs fail closed toward the ordinary repair path.
             let is_history_bundle = self.history_payload_kind(&info.chat, &message_id)
                 == Some(HistoryPayloadKind::Bundle);
-            // No resend follows a miss, so no rate budget is spent.
+            // No resend follows a miss, so no rate budget is spent; the
+            // bundle install and fresh-SKDM mark are the only repair left.
             if lookup.install_missing_keys() {
                 let jid = self
                     .resolve_retransmission_encryption_jid(route, &info.requester)
@@ -3458,7 +3462,9 @@ impl Client {
                     return Ok(());
                 }
                 if lookup.repair_missing_sender_key(is_history_bundle) {
-                    self.mark_requester_for_fresh_skdm(&info, &jid, None).await;
+                    let roster = sender_key::cached_roster(self, &info.chat).await;
+                    self.mark_requester_for_fresh_skdm(&info, &jid, roster.as_deref())
+                        .await;
                 }
             }
             log::debug!(
@@ -4271,8 +4277,9 @@ impl Client {
                 &sender_key::targets(
                     self,
                     &chat,
+                    &wire_requester,
                     &encryption_jid,
-                    own_mode.or_else(|| group_info.as_ref().map(|info| info.addressing_mode)),
+                    group_info.as_deref(),
                 )
                 .await,
                 history.then_some(retry_generation),
@@ -4823,13 +4830,7 @@ impl Client {
         match self
             .mark_forget_sender_key(
                 &group_jid,
-                &sender_key::targets(
-                    self,
-                    &info.chat,
-                    resolved_jid,
-                    roster.map(|r| r.addressing_mode),
-                )
-                .await,
+                &sender_key::targets(self, &info.chat, &info.requester, resolved_jid, roster).await,
             )
             .await
         {
@@ -12514,7 +12515,7 @@ pub(crate) mod tests {
 
     /// L1 recent-message cache enabled, matching the shape the retry path is
     /// tuned for (the default is DB-only).
-    async fn retry_repair_client(name: &str) -> Arc<Client> {
+    pub(super) async fn retry_repair_client(name: &str) -> Arc<Client> {
         let mut config = crate::cache_config::CacheConfig::default();
         config.recent_messages.capacity = 1_000;
         crate::test_utils::create_test_client_with_config(name, Arc::new(MockHttpClient), config)

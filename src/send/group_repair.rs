@@ -881,8 +881,9 @@ mod tests {
             phash: None,
             raw_id: Some(1),
         };
+        let lookup = client.resolve_lookup_keys("15550000001").await;
         client
-            .clear_device_record("15550000001", "s.whatsapp.net", &record)
+            .clear_device_record("15550000001", &lookup, &record)
             .await;
         assert!(!sent.unchanged_for(&client, "15550000001").await);
         assert!(!sent.unchanged_for(&client, "100000000000001").await);

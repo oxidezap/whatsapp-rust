@@ -91,7 +91,7 @@ async fn cache_miss_uses_the_group_delivery_namespace() {
 }
 
 #[tokio::test]
-async fn exact_lid_retry_ignores_a_stale_roster_phone() {
+async fn exact_lid_retry_cools_both_the_stale_and_current_phone_rows() {
     let client = retry_repair_client("stale_delivery_route").await;
     let group = Jid::group("120363000000000006");
     let key = group.to_string();
@@ -142,7 +142,7 @@ async fn exact_lid_retry_ignores_a_stale_roster_phone() {
             .await
             .unwrap();
         let map = SenderKeyDeviceMap::from_db_rows(&rows);
-        assert_eq!(map.key_status(&old), Some(true));
+        assert_eq!(map.key_status(&old), Some(false));
         assert_eq!(map.key_status(&current), Some(false));
     }
 }
