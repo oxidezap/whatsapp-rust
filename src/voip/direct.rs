@@ -19,7 +19,7 @@ use crate::handlers::call::pending_offers::StaleOfferClaims;
 
 pub(super) mod announcements;
 
-const ANSWER_TRANSITION_LANES: usize = 16;
+type AnswerTransitions = Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>;
 
 /// Encryption results retain the full rung device set even when some devices cannot be encrypted.
 pub struct DirectCallKeys {
@@ -84,6 +84,30 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
     ) -> Result<Option<wacore::types::byte_roles::TcToken>, CallError>;
     async fn issue_token(&self, peer: &Jid);
     async fn send_node(&self, node: Node) -> Result<(), CallError>;
+    /// Hosts with replaceable connections must capture their transport before the epoch check.
+    async fn send_node_in_epoch(&self, node: Node, epoch: u64) -> Result<(), CallError> {
+        self.call_state().ensure_epoch(epoch)?;
+        self.send_node(node).await
+    }
+    /// Hosts that queue frames beyond the lifetime of the send future must move
+    /// the reservation into the writer and release it after writing or discarding the frame.
+    /// Capture the transport before checking `self.call_state().ensure_epoch(reservation.epoch())`.
+    async fn send_group_leave(&self, node: Node, reservation: GroupLeave) -> Result<(), CallError> {
+        let send = self.send_node_in_epoch(node, reservation.epoch());
+        let result = if reservation.is_required() {
+            send.await
+        } else {
+            wacore::runtime::timeout(
+                &*self.runtime(),
+                super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+                send,
+            )
+            .await
+            .map_err(|_| CallError::ResponseTimeout)?
+        };
+        drop(reservation);
+        result
+    }
     /// Register synchronously, before `send_node`, and unregister when the returned future drops.
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError>;
     /// The group-call capabilities of this host, when it has them. A host that returns `None`
@@ -147,6 +171,42 @@ pub trait GroupCallHost: DirectCallHost {
     ) -> Result<DirectCallKeys, CallError>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeaveDelivery {
+    Required,
+    LocalOnlyOnCancel,
+}
+
+/// Exclusive ownership of the call ID until the group leave settles.
+#[must_use]
+pub struct GroupLeave {
+    pub(super) registry: Arc<CallRegistry>,
+    pub(super) id: String,
+    pub(super) token: u64,
+    pub(super) epoch: u64,
+    pub(super) delivery: LeaveDelivery,
+}
+
+impl GroupLeave {
+    /// Connection epoch that owns this leave, even if the host has since reconnected.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Queue-backed hosts must retain required leaves after the caller stops waiting.
+    pub fn is_required(&self) -> bool {
+        self.delivery == LeaveDelivery::Required
+    }
+}
+
+impl Drop for GroupLeave {
+    fn drop(&mut self) {
+        self.registry
+            .settle_terminal_ringing_offer(&self.id, self.token);
+    }
+}
+
 pub type CallAckFuture = BoxFuture<'static, Result<Node, CallError>>;
 
 /// Session state shared by call builders and inbound signaling on one host.
@@ -155,7 +215,7 @@ pub struct DirectCallState {
     pub(crate) voice_chats: announcements::Announcements,
     pub(crate) call_registry: Arc<CallRegistry>,
     pub(crate) pending_outgoing_calls: Arc<Mutex<HashMap<String, super::facade::PendingOutgoing>>>,
-    pub(crate) answer_transition_locks: OnceLock<[Arc<AsyncMutex<()>>; ANSWER_TRANSITION_LANES]>,
+    pub(crate) answer_transition_locks: OnceLock<Box<AnswerTransitions>>,
     /// Admission snapshots that can race a call-link join ACK before its call id is registered.
     /// Kept beside the registry so `wacore` never has to authorize a call it does not know.
     pub(crate) pending_call_link_joins: Arc<Mutex<super::call_link_pending::PendingCallLinkJoins>>,
@@ -196,7 +256,7 @@ impl DirectCallState {
         self.epoch.load(portable_atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn ensure_epoch(&self, epoch: u64) -> Result<(), CallError> {
+    pub fn ensure_epoch(&self, epoch: u64) -> Result<(), CallError> {
         if self.epoch() == epoch {
             Ok(())
         } else {
@@ -211,13 +271,19 @@ impl DirectCallState {
     }
 
     pub(crate) fn transition(&self, id: &str) -> Arc<AsyncMutex<()>> {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        id.hash(&mut hash);
-        let locks = self
+        // A lane can span an entire transport write. Only the same call may wait for it.
+        let mut locks = self
             .answer_transition_locks
-            .get_or_init(|| std::array::from_fn(|_| Arc::new(AsyncMutex::new(()))));
-        locks[hash.finish() as usize % locks.len()].clone()
+            .get_or_init(Box::default)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 }
 
@@ -346,7 +412,13 @@ pub async fn query_lobby(
     if !host.is_connected() {
         return Err(CallError::Connect("host is disconnected".into()));
     }
-    super::facade::send_lobby_request(host, call_id, call_creator, None).await
+    wacore::runtime::timeout(
+        &*host.runtime(),
+        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+        super::facade::send_lobby_request(host, call_id, call_creator, None),
+    )
+    .await
+    .map_err(|_| CallError::ResponseTimeout)?
 }
 
 /// Experimental join without a ringing invitation. The lobby exchange needs a client fixture.

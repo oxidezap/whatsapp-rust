@@ -215,7 +215,7 @@ impl SenderKeyDeviceMap {
         move |jid| {
             let user = jid.user.as_str();
             let bucket = match previous {
-                Some((last, bucket)) if last == user => bucket,
+                Some((last, bucket)) if jid.device != 0 && last == user => bucket,
                 _ => {
                     let bucket = self.devices.get(user);
                     previous = Some((user, bucket));
@@ -224,18 +224,6 @@ impl SenderKeyDeviceMap {
             };
             Self::bucket_device_and_primary_warm(bucket, jid)
         }
-    }
-
-    fn bucket_device_and_primary_warm(bucket: Option<&StoredDevices>, jid: &Jid) -> bool {
-        let Some(bucket) = bucket else { return false };
-        let states = bucket.as_slice();
-        let primary = states
-            .iter()
-            .take_while(|state| state.device_id == 0)
-            .find(|state| state.server == jid.server.user_server());
-        primary.is_some_and(DeviceWarmState::warm)
-            && (jid.device == 0
-                || device_state(states, jid, jid.device).is_some_and(DeviceWarmState::warm))
     }
 
     /// Estimated bytes retained beyond this struct, including the hash table,

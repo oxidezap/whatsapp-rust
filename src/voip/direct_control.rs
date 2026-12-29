@@ -224,6 +224,165 @@ impl Drop for TerminalSendGuard<'_> {
     }
 }
 
+pub(super) fn answer_terminate(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    creator: &Jid,
+) -> wacore_binary::Node {
+    build_terminate(&TerminateParams {
+        call_id,
+        to: peer,
+        id: Some(&host.generate_request_id()),
+        call_creator: creator,
+        reason: None,
+    })
+}
+
+pub(super) enum Abandoned<'a> {
+    Unregistered,
+    Answer(u64),
+    LocalAnswer(u64),
+    Lobby(&'a Arc<super::direct::announcements::Announcement>),
+}
+
+pub(super) async fn terminate_abandoned(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    creator: &Jid,
+    epoch: u64,
+    owner: Abandoned<'_>,
+) {
+    let lane = host.lock_answer_transition(call_id).await;
+    terminate_abandoned_locked(host, call_id, peer, creator, epoch, owner, lane).await;
+}
+
+pub(super) async fn leave_group_locked(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    creator: &Jid,
+    epoch: u64,
+    lane: async_lock::MutexGuardArc<()>,
+) {
+    let target = Jid::new(call_id, wacore_binary::Server::Call);
+    terminate_abandoned_locked(
+        host,
+        call_id,
+        &target,
+        creator,
+        epoch,
+        Abandoned::Unregistered,
+        lane,
+    )
+    .await;
+}
+
+async fn terminate_abandoned_locked(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    creator: &Jid,
+    epoch: u64,
+    owner: Abandoned<'_>,
+    lane: async_lock::MutexGuardArc<()>,
+) {
+    use wacore::voip_control::registry::GroupLeaveAdmission;
+    let state = host.call_state();
+    let registry = host.call_registry();
+    let token = loop {
+        if state.ensure_epoch(epoch).is_err() {
+            return;
+        }
+        let generation = match owner {
+            Abandoned::Unregistered => None,
+            Abandoned::Answer(generation) | Abandoned::LocalAnswer(generation)
+                if peer.server != wacore_binary::Server::Call =>
+            {
+                if registry.remove_if_current(call_id, generation) {
+                    super::facade::send_answer_terminate(host, call_id, peer, creator).await;
+                }
+                return;
+            }
+            Abandoned::Answer(generation) | Abandoned::LocalAnswer(generation) => Some(generation),
+            Abandoned::Lobby(entry) => {
+                if !state
+                    .voice_chats
+                    .get(call_id, creator, epoch)
+                    .is_some_and(|current| Arc::ptr_eq(&current, entry))
+                {
+                    return;
+                }
+                None
+            }
+        };
+        match registry.claim_group_leave(call_id, generation) {
+            GroupLeaveAdmission::Reserved(token) => break token,
+            GroupLeaveAdmission::Superseded => return,
+            GroupLeaveAdmission::Wait(space) => {
+                let changed = match owner {
+                    Abandoned::Answer(generation) | Abandoned::LocalAnswer(generation) => {
+                        let Some(changed) = registry.listen_group_update(call_id, generation)
+                        else {
+                            return;
+                        };
+                        changed
+                    }
+                    Abandoned::Lobby(entry) => {
+                        // The announcement and the registry have separate locks. Subscribe
+                        // before rechecking so a remote end cannot strand this call's lane.
+                        let ended = entry.ended.listen();
+                        if !state
+                            .voice_chats
+                            .get(call_id, creator, epoch)
+                            .is_some_and(|current| Arc::ptr_eq(&current, entry))
+                        {
+                            return;
+                        }
+                        ended
+                    }
+                    Abandoned::Unregistered => {
+                        space.await;
+                        continue;
+                    }
+                };
+                futures::future::select(space, changed).await;
+            }
+        }
+    };
+    let reservation = super::direct::GroupLeave {
+        registry,
+        id: call_id.to_owned(),
+        token,
+        epoch,
+        delivery: match owner {
+            Abandoned::LocalAnswer(_) => super::direct::LeaveDelivery::LocalOnlyOnCancel,
+            Abandoned::Answer(_) | Abandoned::Lobby(_) | Abandoned::Unregistered => {
+                super::direct::LeaveDelivery::Required
+            }
+        },
+    };
+    let node = answer_terminate(host, call_id, peer, creator);
+    if !reservation.is_required() {
+        drop(lane);
+        if let Err(error) = host.send_group_leave(node, reservation).await {
+            log::warn!("group leave failed: {error}");
+        }
+        return;
+    }
+    match wacore::runtime::timeout(
+        &*host.runtime(),
+        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+        host.send_group_leave(node, reservation),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::warn!("group leave failed: {error}"),
+        Err(_) => log::warn!("group leave timed out"),
+    }
+}
+
 async fn finish_direct_offer(
     host: &dyn DirectCallHost,
     call_id: &str,

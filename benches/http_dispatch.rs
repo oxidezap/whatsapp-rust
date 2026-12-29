@@ -8,11 +8,9 @@
 //! There is deliberately no ureq capability row: the bundled adapter's
 //! answers ignore `self`, so the compiler may fold them for any concrete
 //! receiver and that row would measure loop overhead, not dispatch. The
-//! execute benches drive one buffered request
-//! per iteration through a Tokio runtime: an erased mock for the parity
-//! check, and the real ureq adapter against an unsupported method for the
-//! typed arm, where the request is refused before any socket opens so the
-//! only costs on the clock are dispatch, the future, and `spawn_blocking`.
+//! erased mock measures buffered dispatch on Tokio. The ureq cases compare
+//! typed and erased dispatch for the same 64 unsupported requests. Each
+//! rejection must finish on the first poll, before any worker or socket.
 //!
 //! On a real CDN exchange both arms spend their time in TLS and sockets, so
 //! these numbers bound the dispatch delta rather than predict end-to-end
@@ -133,36 +131,44 @@ fn execute_any_erased(bencher: divan::Bencher) {
 }
 
 #[cfg(feature = "ureq-client")]
-fn unsupported_request() -> HttpRequest {
-    let mut request = HttpRequest::get("https://cdn.invalid/a");
-    request.method = "PUT".to_string();
-    request
+fn bench_refusal<F>(bencher: divan::Bencher, execute: impl Fn(HttpRequest) -> F)
+where
+    F: Future<Output = Result<whatsapp_rust::http::HttpResponse, whatsapp_rust::http::HttpError>>,
+{
+    use futures::FutureExt;
+    const REQUESTS: usize = 64;
+    bencher
+        .counter(ItemsCount::new(REQUESTS))
+        .with_inputs(|| {
+            std::array::from_fn::<_, REQUESTS, _>(|_| {
+                let mut request = HttpRequest::get("https://cdn.invalid/a");
+                request.method = "PUT".into();
+                request
+            })
+        })
+        .bench_local_values(|requests| {
+            for request in requests {
+                let result = execute(black_box(request)).now_or_never();
+                assert!(matches!(
+                    black_box(result),
+                    Some(Err(whatsapp_rust::http::HttpError::Adapter(_)))
+                ));
+            }
+        });
 }
 
 #[cfg(feature = "ureq-client")]
 #[divan::bench(sample_count = 8, sample_size = 1)]
 fn execute_dyn_ureq_refused_before_network(bencher: divan::Bencher) {
     let http: Arc<dyn HttpClient> = Arc::new(whatsapp_rust::http::UreqHttpClient::new());
-    bencher.counter(ItemsCount::new(64usize)).bench_local(|| {
-        runtime().block_on(async {
-            for _ in 0..64 {
-                let _ = black_box(http.execute(unsupported_request()).await);
-            }
-        })
-    });
+    bench_refusal(bencher, |request| black_box(&http).execute(request));
 }
 
 #[cfg(feature = "ureq-client")]
 #[divan::bench(sample_count = 8, sample_size = 1)]
 fn execute_any_ureq_refused_before_network(bencher: divan::Bencher) {
     let http = AnyHttpClient::ureq(whatsapp_rust::http::UreqHttpClient::new());
-    bencher.counter(ItemsCount::new(64usize)).bench_local(|| {
-        runtime().block_on(async {
-            for _ in 0..64 {
-                let _ = black_box(http.execute(unsupported_request()).await);
-            }
-        })
-    });
+    bench_refusal(bencher, |request| black_box(&http).execute(request));
 }
 
 fn main() {

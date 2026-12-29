@@ -254,6 +254,7 @@ mod tests {
             () = crate::test_utils::poll_until("one retained announcement", || bus.captured_pending() == 1) => {}
         }
         assert_eq!(bus.captured_pending(), 1);
+        client.pending_call_offers.terminate("CALL");
         tokio::time::timeout(std::time::Duration::from_secs(5), replay())
             .await
             .expect("duplicate must not queue a second event");
@@ -280,6 +281,9 @@ mod tests {
         assert!(alerts.is_empty());
         drop(parked);
         assert_eq!(client.pending_call_offers.len(), 0);
+        replay().await;
+        assert!(events.is_empty() && alerts.is_empty());
+        assert_eq!(ack_count(), 3);
     }
 
     #[tokio::test]

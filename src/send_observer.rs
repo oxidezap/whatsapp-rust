@@ -26,6 +26,8 @@ pub(crate) enum InternalSendObserver {
     HistoryRetry(Box<HistoryRetryObserver>),
     Repair(RepairPublication),
     HistoryDeadline(HistoryDeadlineObserver),
+    #[cfg(feature = "voip-control")]
+    GroupLeave(crate::voip::LeaveObserver),
     Group {
         routing: crate::features::SendRouting,
         inner: Option<Box<Self>>,
@@ -42,6 +44,8 @@ macro_rules! dispatch {
             Self::HistoryRetry(observer) => observer.$method(),
             Self::Repair(observer) => observer.$method(),
             Self::HistoryDeadline(observer) => observer.$method(),
+            #[cfg(feature = "voip-control")]
+            Self::GroupLeave(observer) => observer.$method(),
             Self::Group { inner, .. } => inner
                 .as_ref()
                 .map(|observer| observer.$method())

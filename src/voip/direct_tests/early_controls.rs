@@ -137,3 +137,48 @@ async fn replaying_a_video_roster_abandons_the_audio_lobby_once() {
     assert_eq!(sent_actions(&host), ["lobby", "terminate"]);
     host.assert_empty();
 }
+
+#[tokio::test]
+async fn retry_preserves_the_committed_update_without_presenting_the_invite() {
+    let host = Host::new();
+    let registry = host.call_registry();
+    let update = pid_gap_update("FIRST-UPDATE", 8, Some("3"), false, false);
+    assert!(
+        registry.buffer_initial_group_control(
+            parse_call_stanza(&update.as_node_ref()).unwrap().unwrap()
+        )
+    );
+    let offer = voice_offer_for(PID_GAP_CALL, Some(true), false);
+    let parsed = parse_call_stanza(&offer.as_node_ref()).unwrap().unwrap();
+    let mut session =
+        wacore::voip_control::CallSession::new_incoming(PID_GAP_CALL, parsed.from, peer());
+    session.group = parsed.group.map(|snapshot| *snapshot);
+    let generation = registry
+        .admit_lobby_join(session)
+        .unwrap()
+        .unwrap()
+        .generation;
+    assert!(registry.begin_ringing_group_offer_replay(PID_GAP_CALL, generation));
+    let first = direct::ingest_call(host.clone(), &offer.as_node_ref())
+        .await
+        .unwrap();
+    assert!(first.call.is_none());
+    assert!(matches!(first.ack, direct::AckOwnership::Engine));
+    assert_eq!(
+        registry
+            .group_state(PID_GAP_CALL)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .transaction_id,
+        8
+    );
+    assert_eq!(first.controls.len(), 1);
+    assert_eq!(first.controls[0].stanza_id, "FIRST-UPDATE");
+    registry.end_ringing_group_offer_replay(PID_GAP_CALL, generation);
+    let retry = direct::ingest_call(host.clone(), &offer.as_node_ref())
+        .await
+        .unwrap();
+    assert!(retry.call.is_some());
+    assert!(retry.controls.is_empty());
+}
