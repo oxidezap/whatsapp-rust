@@ -445,7 +445,7 @@ fn require_history_device_coverage(requested: &[Jid], devices: &[Jid]) -> Result
 pub(crate) fn includes_sender(participants: &[Jid], sender: &Jid) -> bool {
     participants
         .iter()
-        .any(|participant| participant.is_same_user_as(sender))
+        .any(|participant| wacore::types::jid::same_account_user(participant, sender))
 }
 
 /// Returns a `GroupRoutingInfo` whose participant list is guaranteed to contain our own
@@ -8118,7 +8118,60 @@ mod tests {
         let out = ensure_self_in_group(without_self.clone(), &own);
         assert!(!Arc::ptr_eq(&without_self, &out));
         assert_eq!(out.participants.len(), 2);
-        assert!(out.participants.iter().any(|p| p.is_same_user_as(&own)));
+        assert!(
+            out.participants
+                .iter()
+                .any(|p| wacore::types::jid::same_account_user(p, &own))
+        );
+    }
+
+    #[test]
+    fn ensure_self_in_group_does_not_match_other_namespace_with_same_digits() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        // LID sender whose digits collide with a PN participant must still be appended.
+        let colliding_pn: Jid = "15550000022@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "15550000022:33@lid".parse().unwrap();
+        let lid_group = Arc::new(GroupRoutingInfo::new(
+            vec![colliding_pn.clone()],
+            AddressingMode::Lid,
+        ));
+        let out = ensure_self_in_group(lid_group.clone(), &own_lid);
+        assert!(!Arc::ptr_eq(&lid_group, &out));
+        assert_eq!(
+            out.participants,
+            vec![colliding_pn.clone(), own_lid.to_non_ad()]
+        );
+
+        // PN sender whose digits collide with a LID participant must still be appended.
+        let colliding_lid: Jid = "15550000022@lid".parse().unwrap();
+        let own_pn: Jid = "15550000022:33@s.whatsapp.net".parse().unwrap();
+        let pn_group = Arc::new(GroupRoutingInfo::new(
+            vec![colliding_lid.clone()],
+            AddressingMode::Pn,
+        ));
+        let out = ensure_self_in_group(pn_group.clone(), &own_pn);
+        assert!(!Arc::ptr_eq(&pn_group, &out));
+        assert_eq!(out.participants, vec![colliding_lid, own_pn.to_non_ad()]);
+    }
+
+    #[test]
+    fn ensure_self_in_group_matches_hosted_sender_in_same_namespace() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let pn_member: Jid = "15550000022@s.whatsapp.net".parse().unwrap();
+        let own_hosted_pn: Jid = "15550000022:99@hosted".parse().unwrap();
+        let pn_group = Arc::new(GroupRoutingInfo::new(vec![pn_member], AddressingMode::Pn));
+        let out = ensure_self_in_group(pn_group.clone(), &own_hosted_pn);
+        assert!(Arc::ptr_eq(&pn_group, &out));
+
+        let lid_member: Jid = "15550000022@lid".parse().unwrap();
+        let own_hosted_lid: Jid = "15550000022:99@hosted.lid".parse().unwrap();
+        let lid_group = Arc::new(GroupRoutingInfo::new(vec![lid_member], AddressingMode::Lid));
+        let out = ensure_self_in_group(lid_group.clone(), &own_hosted_lid);
+        assert!(Arc::ptr_eq(&lid_group, &out));
     }
 
     /// The resync exists to run once per divergence, not once per message: a
