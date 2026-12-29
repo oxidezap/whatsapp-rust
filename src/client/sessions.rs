@@ -1395,21 +1395,6 @@ impl Client {
         Ok(())
     }
 
-    /// Whether `message_encrypt` for `jid` would emit a pkmsg (no session, or a
-    /// session with an un-acked pre-key still pending). Reuses the send path's
-    /// pre-flight so the voip offer treats a session-present-but-unacked device as
-    /// pkmsg too, not as plain msg.
-    #[cfg(feature = "voip-control")]
-    pub(crate) async fn would_emit_pkmsg(
-        &self,
-        jid: &Jid,
-    ) -> Result<bool, wacore::send::SessionPreflightError> {
-        let device_store = self.persistence_manager.clone();
-        let mut adapter = self.signal_adapter_from(device_store);
-        let signal_addr = jid.to_protocol_address();
-        wacore::send::pkmsg_would_be_emitted(&mut adapter.session_store, &signal_addr).await
-    }
-
     /// Check if a session exists for the given JID.
     pub(crate) async fn check_session_exists(
         &self,

@@ -19,9 +19,7 @@ use wacore::stanza::call::{
     CAPABILITY_OFFER, CAPABILITY_PREACCEPT, CAPABILITY_STANDARD_OPUS_OFFER,
     CAPABILITY_STANDARD_OPUS_VIDEO_OFFER, CAPABILITY_VIDEO_OFFER, standard_opus_voip_settings,
 };
-use wacore::stanza::call::{
-    OfferParams, TerminateParams, VideoStateParams, build_offer, build_terminate, build_video_state,
-};
+use wacore::stanza::call::{OfferParams, VideoStateParams, build_offer, build_video_state};
 use wacore::stanza::group_call::{
     GroupInviteOfferParams, InitialGroupOfferParams, VoiceChatOffer, build_group_invite_offer,
     build_initial_group_offer, build_lobby, build_voice_chat_offer, build_voice_chat_wave,
@@ -52,6 +50,7 @@ use waproto::whatsapp as wa;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::direct::{CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys};
+use super::direct_control::{Abandoned, leave_group_locked, terminate_abandoned};
 use crate::client::{CallError, Client};
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use crate::voip::audio::WA_FRAME_SAMPLES;
@@ -812,7 +811,7 @@ async fn start_group_accept(
         }
         RegisteredCall::from_existing_host(&*host, call_id, generation)?
     } else {
-        RegisteredCall::new_inner(&*host, session, false).await
+        RegisteredCall::new_inner(&*host, session, false).await?
     };
     let mut teardown = AnswerTeardown::for_host(&host, &registration);
     teardown.local_only_on_cancel = local_only_on_cancel;
@@ -1377,7 +1376,7 @@ async fn start_group_call(
     // Register before the offer reaches the wire. A creator-authenticated group update can
     // overtake the ACK on the independent call-stanza path, and must have a generation where
     // its roster and first epoch can be retained.
-    let mut registration = RegisteredCall::new_inner(&*host, session, true).await;
+    let mut registration = RegisteredCall::new_inner(&*host, session, true).await?;
     // A reconnect since startup began: dropping `registration` removes the local entry and the
     // ack waiter, and nothing (offer or terminate) goes on the new connection's wire.
     host.call_state().ensure_epoch(epoch)?;
@@ -2467,6 +2466,9 @@ async fn place_call_prepared(
     session.ring_devices = ring_devices;
     let _ = session.transition_to(CallPhase::Calling);
     let generation = registry.insert(session);
+    if !registry.is_current(&call_id, generation) {
+        return Err(CallError::CallEndedDuringSetup);
+    }
     let mut startup = OutgoingStartTeardown {
         registry: registry.clone(),
         pending: client.call_state().pending_outgoing_calls.clone(),
@@ -3325,14 +3327,14 @@ struct RegisteredCall {
 impl RegisteredCall {
     #[cfg(test)]
     async fn new(client: &Client, session: wacore::voip_control::CallSession) -> Self {
-        Self::new_inner(client, session, false).await
+        Self::new_inner(client, session, false).await.unwrap()
     }
 
     async fn new_inner(
         client: &dyn DirectCallHost,
         session: wacore::voip_control::CallSession,
         force_group: bool,
-    ) -> Self {
+    ) -> Result<Self, CallError> {
         let registry = client.call_registry();
         let call_id = session.call_id.clone();
         let peer_jid = session.peer_jid.clone();
@@ -3350,7 +3352,16 @@ impl RegisteredCall {
         } else {
             registry.insert(session)
         };
-        Self::with_generation(registry, call_id, peer_jid, call_creator, generation)
+        if !registry.is_current(&call_id, generation) {
+            return Err(CallError::CallEndedDuringSetup);
+        }
+        Ok(Self::with_generation(
+            registry,
+            call_id,
+            peer_jid,
+            call_creator,
+            generation,
+        ))
     }
 
     async fn new_direct(
@@ -3359,7 +3370,7 @@ impl RegisteredCall {
         offer: Option<u64>,
     ) -> Result<Self, CallError> {
         let Some(token) = offer else {
-            return Ok(Self::new_inner(client, session, false).await);
+            return Self::new_inner(client, session, false).await;
         };
         let registry = client.call_registry();
         let call_id = session.call_id.clone();
@@ -3461,8 +3472,6 @@ struct AnswerTeardown {
     call_creator: Jid,
     generation: u64,
     armed: bool,
-    claimed: bool,
-    transition: Option<async_lock::MutexGuardArc<()>>,
     local_only_on_cancel: bool,
     #[cfg(test)]
     cleanup_completed: Option<async_channel::Sender<()>>,
@@ -3509,23 +3518,6 @@ impl GroupRekeyTeardown {
     }
 }
 
-/// Send the call-scoped terminate that abandons a group setup. Callers hold the call-id lane
-/// across it so a replacement cannot register in between; the deadline keeps a stalled write from
-/// holding that lane.
-async fn leave_group_call_bounded(client: &dyn DirectCallHost, call_id: &str, call_creator: &Jid) {
-    let target = Jid::new(call_id, Server::Call);
-    if wacore::runtime::timeout(
-        &*client.runtime(),
-        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
-        send_answer_terminate(client, call_id, &target, call_creator),
-    )
-    .await
-    .is_err()
-    {
-        warn!("voip: terminate for abandoned group setup {call_id} did not complete");
-    }
-}
-
 fn claim_group_rekey_generation(
     client: &dyn DirectCallHost,
     call_id: &str,
@@ -3559,6 +3551,7 @@ impl Drop for GroupRekeyTeardown {
         let call_creator = self.call_creator.clone();
         let generation = self.generation;
         let transition = client.call_state().transition(&call_id);
+        let epoch = client.call_state().epoch();
         let runtime = client.runtime();
         if let Some(transition) = transition.try_lock_arc() {
             if !claim_group_rekey_generation(&*client, &call_id, generation) {
@@ -3566,19 +3559,18 @@ impl Drop for GroupRekeyTeardown {
             }
             runtime
                 .spawn(Box::pin(async move {
-                    let _transition = transition;
-                    leave_group_call_bounded(&*client, &call_id, &call_creator).await;
+                    leave_group_locked(&*client, &call_id, &call_creator, epoch, transition).await;
                 }))
                 .detach();
             return;
         }
         runtime
             .spawn(Box::pin(async move {
-                let _transition = transition.lock_arc().await;
+                let lane = transition.lock_arc().await;
                 if !claim_group_rekey_generation(&*client, &call_id, generation) {
                     return;
                 }
-                leave_group_call_bounded(&*client, &call_id, &call_creator).await;
+                leave_group_locked(&*client, &call_id, &call_creator, epoch, lane).await;
             }))
             .detach();
     }
@@ -3633,7 +3625,7 @@ impl Drop for GroupOfferTeardown {
                 // Claim this exact setup while holding the call-id transition lane through the
                 // terminal send. A replacement either wins first (and suppresses this stale
                 // terminate) or waits until the old call-scoped terminate is on the wire.
-                let _transition = client.lock_answer_transition(&call_id).await;
+                let lane = client.lock_answer_transition(&call_id).await;
                 let Some(phase) = registry.remove_if_current_with_phase(&call_id, generation)
                 else {
                     return;
@@ -3643,7 +3635,7 @@ impl Drop for GroupOfferTeardown {
                 {
                     return;
                 }
-                leave_group_call_bounded(&*client, &call_id, &call_creator).await;
+                leave_group_locked(&*client, &call_id, &call_creator, epoch, lane).await;
             }))
             .detach();
     }
@@ -3662,8 +3654,6 @@ impl AnswerTeardown {
             call_creator: registration.call_creator.clone(),
             generation: registration.generation,
             armed: false,
-            claimed: false,
-            transition: None,
             local_only_on_cancel: false,
             #[cfg(test)]
             cleanup_completed: None,
@@ -3681,8 +3671,6 @@ impl AnswerTeardown {
             call_creator: registration.call_creator.clone(),
             generation: registration.generation,
             armed: false,
-            claimed: false,
-            transition: None,
             local_only_on_cancel: false,
             #[cfg(test)]
             cleanup_completed: None,
@@ -3695,92 +3683,14 @@ impl AnswerTeardown {
 
     fn disarm(&mut self) {
         self.armed = false;
-        self.claimed = false;
-        self.transition = None;
         #[cfg(test)]
         if let Some(completed) = self.cleanup_completed.take() {
             let _ = completed.try_send(());
         }
     }
-
-    async fn terminate(&mut self, client: &dyn DirectCallHost) {
-        if !self.armed {
-            return;
-        }
-        // Store the owned guard in `self`: if this future is cancelled during the terminal write,
-        // Drop can move the still-held lane into its detached retry without reopening the race.
-        self.transition = Some(client.lock_answer_transition(&self.call_id).await);
-        if client.call_state().epoch() != self.epoch {
-            self.disarm();
-            return;
-        }
-        if self
-            .registry
-            .remove_if_current(&self.call_id, self.generation)
-        {
-            self.claimed = true;
-            send_answer_terminate(client, &self.call_id, &self.peer_jid, &self.call_creator).await;
-        }
-        self.disarm();
-    }
 }
 
-impl Drop for AnswerTeardown {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if self.local_only_on_cancel {
-            cancel_start_registration(&self.registry, &self.call_id, self.generation);
-            self.disarm();
-            return;
-        }
-        let client: Option<Arc<dyn DirectCallHost>> = self
-            .host
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .or_else(|| {
-                self.client
-                    .upgrade()
-                    .map(|client| client as Arc<dyn DirectCallHost>)
-            });
-        let Some(client) = client else {
-            return;
-        };
-        if client.call_state().epoch() != self.epoch {
-            return;
-        }
-        let epoch = self.epoch;
-        let call_id = self.call_id.clone();
-        let peer_jid = self.peer_jid.clone();
-        let call_creator = self.call_creator.clone();
-        let registry = self.registry.clone();
-        let generation = self.generation;
-        let claimed = self.claimed;
-        let transition = self.transition.take();
-        #[cfg(test)]
-        let completed = self.cleanup_completed.take();
-        let runtime = client.runtime();
-        runtime
-            .spawn(Box::pin(async move {
-                let _transition = match transition {
-                    Some(transition) => transition,
-                    None => client.lock_answer_transition(&call_id).await,
-                };
-                if client.call_state().epoch() != epoch {
-                    return;
-                }
-                if claimed || registry.remove_if_current(&call_id, generation) {
-                    send_answer_terminate(&*client, &call_id, &peer_jid, &call_creator).await;
-                }
-                #[cfg(test)]
-                if let Some(completed) = completed {
-                    let _ = completed.try_send(());
-                }
-            }))
-            .detach();
-    }
-}
+mod answer_teardown;
 
 /// Send `peer_jid` a bare `<terminate>` for `call_id`, logging (not returning) a send failure.
 pub async fn send_answer_terminate(
@@ -3789,14 +3699,7 @@ pub async fn send_answer_terminate(
     peer_jid: &Jid,
     call_creator: &Jid,
 ) {
-    let id = client.generate_request_id();
-    let stanza = build_terminate(&TerminateParams {
-        call_id,
-        to: peer_jid,
-        id: Some(&id),
-        call_creator,
-        reason: None,
-    });
+    let stanza = super::direct_control::answer_terminate(client, call_id, peer_jid, call_creator);
     if let Err(error) = client.send_node(stanza).await {
         warn!("voip: failed to terminate peer after answer failed call_id={call_id}: {error}");
     }
@@ -5848,7 +5751,10 @@ mod event_ownership_tests {
 
 #[cfg(all(test, feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
 mod tests {
+    mod abandoned;
+
     use super::*;
+    use abandoned::register_relayless_group_offer;
     use async_trait::async_trait;
     #[cfg(test)]
     use bytes::Bytes;
@@ -7234,36 +7140,6 @@ mod tests {
         }
     }
 
-    fn register_relayless_group_offer(client: &Client) -> IncomingCall {
-        let mut incoming = incoming_offer(false);
-        incoming.group = Some(Box::new(
-            GroupCallUpdate::builder()
-                .call_id(incoming.action.call_id().to_string())
-                .call_creator(caller())
-                .transaction_id(1)
-                .media("audio".to_string())
-                .connected_limit(32)
-                .joinable(true)
-                .av_upgradable(true)
-                .rekey_requested(false)
-                .participants(Vec::new())
-                .build(),
-        ));
-        let mut session = wacore::voip_control::CallSession::new_incoming(
-            incoming.action.call_id(),
-            incoming.from.clone(),
-            incoming.action.call_creator().clone(),
-        );
-        session.group = incoming.group.as_deref().cloned();
-        let generation = client
-            .call_registry()
-            .insert_ringing_group_if_inactive(session)
-            .unwrap()
-            .unwrap();
-        incoming.set_ringing_generation(generation);
-        incoming
-    }
-
     #[tokio::test(start_paused = true)]
     async fn local_only_relayless_group_setup_errors_still_terminate() {
         for timeout in [true, false] {
@@ -7397,14 +7273,17 @@ mod tests {
                 .is_some()
         );
         tokio::task::yield_now().await;
-        // The writer still owns the original terminate. Once released, a later send acts as a
-        // queue barrier: cancellation must not have scheduled a second terminal write behind it.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(client.call_registry().group_leave_pending(&call_id));
+        assert!(!client.call_registry().try_mark_incoming_ringing(&call_id));
+        // A later send is a queue barrier for the writer-owned terminate.
         release.send(()).await.unwrap();
         client
             .send_node(wacore_binary::builder::NodeBuilder::new("presence").build())
             .await
             .unwrap();
         assert_eq!(transport.attempts.load(Ordering::SeqCst), 4);
+        assert!(!client.call_registry().group_leave_pending(&call_id));
     }
 
     #[tokio::test]

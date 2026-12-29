@@ -9,6 +9,7 @@ pub(crate) struct Announcement {
     creator: Jid,
     pub(crate) group: Jid,
     joining: Arc<AsyncMutex<()>>,
+    pub(crate) ended: event_listener::Event,
 }
 
 /// A group audio lobby alone is not proof of a voice chat. Keep a bounded set of
@@ -184,6 +185,7 @@ impl Announcements {
             creator: call_creator.clone(),
             group: group.clone(),
             joining: Arc::new(AsyncMutex::new(())),
+            ended: event_listener::Event::new(),
         }));
         true
     }
@@ -207,12 +209,18 @@ impl Announcements {
                         && call.action.call_creator().to_non_ad() == creator.to_non_ad()))
         };
         let mut entries = self.entries();
-        entries
+        let ended = entries
             .live
-            .retain(|item| keep(item.epoch, &item.id, &item.creator));
+            .iter()
+            .position(|item| !keep(item.epoch, &item.id, &item.creator))
+            .and_then(|index| entries.live.remove(index));
         entries
             .pending
             .retain(|item| keep(item.epoch, &item.id, &item.creator));
+        drop(entries);
+        if let Some(item) = ended {
+            item.ended.notify(usize::MAX);
+        }
     }
 
     pub(super) fn clear(&self) {
@@ -259,28 +267,14 @@ impl Drop for PendingLobby {
         host.runtime()
             .spawn(Box::pin(async move {
                 let _slot = slot;
-                let state = host.call_state();
-                let _lane = state.transition(&entry.id).lock_arc().await;
-                if state.ensure_epoch(entry.epoch).is_err()
-                    || host.call_registry().generation_of(&entry.id).is_some()
-                    || !state
-                        .voice_chats
-                        .get(&entry.id, &entry.creator, entry.epoch)
-                        .is_some_and(|current| Arc::ptr_eq(&current, &entry))
-                {
-                    return;
-                }
                 let target = Jid::new(entry.id.as_str(), wacore_binary::Server::Call);
-                let leave = crate::voip::facade::send_answer_terminate(
+                crate::voip::direct_control::terminate_abandoned(
                     &*host,
                     &entry.id,
                     &target,
                     &entry.creator,
-                );
-                let _ = wacore::runtime::timeout(
-                    &*host.runtime(),
-                    crate::voip::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
-                    leave,
+                    entry.epoch,
+                    crate::voip::direct_control::Abandoned::Lobby(&entry),
                 )
                 .await;
             }))

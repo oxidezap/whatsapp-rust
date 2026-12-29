@@ -389,14 +389,8 @@ pub(crate) async fn ingest_stanza_observed(
     if !is_offer {
         on_accepted(&call);
     }
-    // Track an incoming offer as ringing so only an UNANSWERED <terminate> later
-    // surfaces a missed call; an answered, outgoing, or duplicate terminate must not.
-    // Mirrors WA Web's _ringingCalls. The offline branch above already surfaced its
-    // own missed-offline, so it is intentionally not marked here. Mark BEFORE the
-    // identity-learning and offer-ack awaits: <call> stanzas are processed
-    // concurrently, so a fast <terminate> racing the await must see the
-    // ringing flag (else its missed-call is lost and we'd set a stale flag
-    // after the call already ended).
+    // Register before the receipt and identity awaits. A concurrent terminate must see
+    // the ringing marker, and an offline offer has already emitted its missed notice.
     let mut pending_direct_offer = None;
     let mut duplicate_active_group_offer = false;
     let mut group_offer_attempt: Option<GroupOfferAttempt> = None;
@@ -415,40 +409,41 @@ pub(crate) async fn ingest_stanza_observed(
                 .video_orientation
                 .map(|orientation| (routed_call_sender(&call), orientation));
             session.group = Some(group.clone());
-            duplicate_active_group_offer = match host
-                .call_registry()
-                .admit_ringing_group_offer(session)
-            {
-                Ok(Some(admission)) => {
-                    let generation = admission.generation;
-                    call.set_ringing_generation(generation);
-                    // Owns this delivery's claim on the ringing generation from here on: a
-                    // delivery that never presents the offer (cancelled, or the host went away)
-                    // releases it unless another delivery did or still may.
-                    let mut attempt = GroupOfferAttempt::new(&host, &call, generation);
-                    // A redelivery joining a delivery still in flight leaves that delivery's
-                    // host bookkeeping alone: replacing it would let the delivery that
-                    // finishes replay be dropped as stale, and no delivery present the offer.
-                    if !admission.joined_in_flight {
-                        on_accepted(&call);
+            duplicate_active_group_offer =
+                match host.call_registry().admit_ringing_group_offer(session) {
+                    Ok(Some(admission)) => {
+                        let generation = admission.generation;
+                        call.set_ringing_generation(generation);
+                        // Owns this delivery's claim on the ringing generation from here on: a
+                        // delivery that never presents the offer (cancelled, or the host went away)
+                        // releases it unless another delivery did or still may.
+                        let mut attempt = GroupOfferAttempt::new(&host, &call, generation, epoch);
+                        // A redelivery joining a delivery still in flight leaves that delivery's
+                        // host bookkeeping alone: replacing it would let the delivery that
+                        // finishes replay be dropped as stale, and no delivery present the offer.
+                        if !admission.joined_in_flight {
+                            on_accepted(&call);
+                        }
+                        // Marked before draining, so a concurrent redelivery of the same generation
+                        // never sees an empty buffer and an idle replay at once.
+                        attempt.drain_for_replay();
+                        attempt.answer_discarded(&host).await;
+                        group_offer_attempt = Some(attempt);
+                        false
                     }
-                    // Marked before draining, so a concurrent redelivery of the same generation
-                    // never sees an empty buffer and an idle replay at once.
-                    attempt.drain_for_replay();
-                    answer_discarded_initial_rekeys(&*host, std::mem::take(&mut attempt.discarded))
-                        .await;
-                    group_offer_attempt = Some(attempt);
-                    false
-                }
-                Ok(None) => true,
-                Err(reason) => {
-                    warn!(
-                        "call: rejected invalid initial group snapshot for {}: {reason:?}",
-                        call.action.call_id()
-                    );
-                    true
-                }
-            };
+                    Ok(None) => true,
+                    Err(GroupStateApply::UnknownCall) => {
+                        out.ack = AckOwnership::Engine;
+                        return out;
+                    }
+                    Err(reason) => {
+                        warn!(
+                            "call: rejected invalid initial group snapshot for {}: {reason:?}",
+                            call.action.call_id()
+                        );
+                        true
+                    }
+                };
         } else {
             // A redelivery for a call that is already registered active must not ring
             // again. Admission decides this synchronously under the registry locks,
@@ -921,31 +916,22 @@ pub(crate) async fn ingest_stanza_observed(
         }
         out.call = Some(call);
     }
-    let mut replayed = false;
     if let Some(attempt) = group_offer_attempt.as_mut() {
-        replayed = attempt.replay_pending(&host, &mut out.controls).await;
-    }
-    // A group offer rings only while its own generation does: `is_ringing` above reads the
-    // call-id marker, which a same-id replacement may own by now. Replay can also end the call it
-    // just registered (a buffered rekey whose fan-out fails tears the generation down), or the
-    // host can go away during it. Neither the offer nor its controls may then reach the app. While
-    // another delivery of the same generation is still replaying, that delivery presents the
-    // offer once its replay settles; this one stays quiet.
-    let offer_survived = out.call.as_ref().is_none_or(|offer| {
-        offer.group.is_none()
-            || offer.ringing_generation().is_some_and(|generation| {
-                host.call_registry().ringing_group_offer_presentable(
-                    offer.action.call_id(),
-                    offer.action.call_creator(),
-                    generation,
-                )
-            })
-    });
-    if !offer_survived || (replayed && check_connection && !live()) {
-        out.call = None;
-        out.controls.clear();
-    }
-    if let Some(attempt) = group_offer_attempt.as_mut() {
+        use wacore::voip_control::registry::GroupOfferPresentation;
+        let replayed = attempt.replay_pending(&host, &mut out.controls).await;
+        let presentation = attempt.registry.group_offer_presentation(
+            &attempt.call_id,
+            &attempt.call_creator,
+            attempt.generation,
+        );
+        if presentation == GroupOfferPresentation::Ended || (replayed && !live()) {
+            out.call = None;
+            out.controls.clear();
+        } else if presentation == GroupOfferPresentation::Retry {
+            // The lobby cannot present the invite. Committed controls won't replay.
+            out.ack = AckOwnership::Engine;
+            out.call = None;
+        }
         attempt.presented = out.call.is_some();
     }
     out
@@ -959,13 +945,14 @@ pub(super) struct GroupOfferAttempt {
     call_id: String,
     call_creator: Jid,
     generation: u64,
+    epoch: u64,
     replaying: bool,
     presented: bool,
     pub(super) lobby: Option<super::direct::announcements::PendingLobby>,
     /// Cancellation returns unapplied controls to this generation with their original deadlines.
     controls: std::collections::VecDeque<(IncomingCall, wacore::time::Instant)>,
     /// Expired rekeys still owe their sender a receipt.
-    discarded: Vec<IncomingCall>,
+    discarded: std::collections::VecDeque<IncomingCall>,
 }
 
 impl GroupOfferAttempt {
@@ -973,6 +960,7 @@ impl GroupOfferAttempt {
         host: &Arc<dyn DirectCallHost>,
         call: &IncomingCall,
         generation: u64,
+        epoch: u64,
     ) -> Self {
         Self {
             host: Arc::downgrade(host),
@@ -981,11 +969,12 @@ impl GroupOfferAttempt {
             call_id: call.action.call_id().to_owned(),
             call_creator: call.action.call_creator().clone(),
             generation,
+            epoch,
             replaying: false,
             presented: false,
             lobby: None,
             controls: std::collections::VecDeque::new(),
-            discarded: Vec::new(),
+            discarded: std::collections::VecDeque::new(),
         }
     }
 
@@ -999,13 +988,13 @@ impl GroupOfferAttempt {
         loop {
             if !self.replaying {
                 self.drain_for_replay();
-                answer_discarded_initial_rekeys(&**host, std::mem::take(&mut self.discarded)).await;
+                self.answer_discarded(host).await;
             }
             if !self.replaying {
                 break;
             }
             replayed = true;
-            controls.extend(replay_initial_group_controls(host, self).await);
+            controls.extend(finish_offer::replay_initial_group_controls(host, self).await);
             self.end_replay();
             if !host
                 .call_registry()
@@ -1030,8 +1019,8 @@ impl GroupOfferAttempt {
             &self.call_creator,
             || runtime.monotonic_time(),
         );
-        self.controls.extend(controls);
-        self.discarded.extend(discarded);
+        self.controls = controls.into();
+        self.discarded = discarded.into();
         if self.controls.is_empty() {
             self.end_replay();
         }
@@ -1183,43 +1172,40 @@ fn apply_waiting_room_update(
     }
 }
 
-/// Replay the controls one offer's admission drained, only onto that offer's own generation: a
-/// same-id replacement registered meanwhile must not commit (or see) controls buffered for it.
-async fn replay_initial_group_controls(
-    host: &Arc<dyn DirectCallHost>,
-    attempt: &mut GroupOfferAttempt,
-) -> Vec<IncomingCall> {
-    let registry = host.call_registry();
-    let generation = attempt.generation;
-    let mut applied = Vec::new();
-    // Each control leaves the attempt only once applied, so a cancelled replay can hand the rest
-    // back to the next delivery.
-    while let Some((call, _)) = attempt.controls.front().cloned() {
-        let call_id = call.action.call_id();
-        let Some((current, lock)) = registry.current_group_transition(call_id) else {
-            break;
-        };
-        if current != generation {
-            break;
-        }
-        let _guard = lock.lock().await;
-        if !registry.is_current(call_id, generation) {
-            break;
-        }
-        let committed = apply_group_control(host, &call, generation).await;
-        attempt.controls.pop_front();
-        if committed {
-            applied.push(call);
+async fn prepare_rekey_answer(
+    host: &dyn DirectCallHost,
+    call: &IncomingCall,
+    rekey: &GroupCallEncRekey,
+    generation: u64,
+    sender: &Jid,
+) -> Option<wacore_binary::Node> {
+    if !host.call_registry().group_sender_authorized_if_current(
+        &rekey.call_id,
+        generation,
+        &rekey.call_creator,
+        sender,
+    ) {
+        warn!(
+            "call: rejected group epoch from unauthorized sender for {}",
+            rekey.call_id
+        );
+        return Some(wacore::stanza::group_call::build_enc_rekey_receipt(
+            &call.from,
+            &call.stanza_id,
+            rekey,
+        ));
+    }
+    let (decrypted, answer) = decrypt_group_epoch_with_answer(host, call, rekey, sender).await;
+    match decrypted {
+        Ok(raw_epoch) => commit_decrypted_group_epoch(host, rekey, generation, &raw_epoch),
+        Err(error) => {
+            warn!(
+                "call: rejected encrypted group epoch for {}: {error}",
+                rekey.call_id
+            );
         }
     }
-    // Whatever is left belongs to a generation that is no longer this call id's. Its rekeys are
-    // still owed a receipt.
-    answer_discarded_initial_rekeys(
-        &**host,
-        attempt.controls.drain(..).map(|(call, _)| call).collect(),
-    )
-    .await;
-    applied
+    answer
 }
 
 /// `roster` when every connected device in it has a PID, so a fan-out reaches all of them.
@@ -1343,7 +1329,7 @@ pub(crate) async fn apply_group_control(
                     if !registry.send_group_update_if_current(
                         &update.call_id,
                         generation,
-                        committed,
+                        committed.clone(),
                     ) {
                         warn!(
                             "call: terminating {} after its committed group snapshot could not reach media",
@@ -1352,6 +1338,13 @@ pub(crate) async fn apply_group_control(
                         registry.remove_if_current(&update.call_id, generation);
                         return false;
                     }
+                    // Replay sees a stale transaction once committed. Publish before
+                    // a cancelled video announcement or rekey can skip this event.
+                    registry.send_call_event_if_current(
+                        &update.call_id,
+                        generation,
+                        CallEvent::GroupUpdated(Box::new(committed)),
+                    );
                     if had_local_request
                         && registry
                             .video_states(&update.call_id, generation)
@@ -1457,16 +1450,6 @@ pub(crate) async fn apply_group_control(
                     if let Some(roster) = rekey_roster {
                         answer_group_rekey(host, &registry, &roster, generation).await;
                     }
-                    if let Some(committed) = registry
-                        .group_state_if_current(&update.call_id, generation)
-                        .and_then(|group| group.snapshot().cloned())
-                    {
-                        registry.send_call_event_if_current(
-                            &update.call_id,
-                            generation,
-                            CallEvent::GroupUpdated(Box::new(committed)),
-                        );
-                    }
                     true
                 }
                 GroupStateApply::Stale => {
@@ -1506,32 +1489,7 @@ pub(crate) async fn apply_group_control(
             }
         }
         CallAction::EncRekey { rekey } => {
-            if !registry.group_sender_authorized_if_current(
-                &rekey.call_id,
-                generation,
-                &rekey.call_creator,
-                &sender,
-            ) {
-                warn!(
-                    "call: rejected group epoch from unauthorized sender for {}",
-                    rekey.call_id
-                );
-                answer_undecrypted_enc_rekey(&**host, call).await;
-                return false;
-            }
-            let (decrypted, answer) =
-                decrypt_group_epoch_with_answer(&**host, call, rekey, &sender).await;
-            match decrypted {
-                Ok(raw_epoch) => {
-                    commit_decrypted_group_epoch(&**host, rekey, generation, &raw_epoch)
-                }
-                Err(error) => {
-                    warn!(
-                        "call: rejected encrypted group epoch for {}: {error}",
-                        rekey.call_id
-                    );
-                }
-            }
+            let answer = prepare_rekey_answer(&**host, call, rekey, generation, &sender).await;
             send_enc_rekey_answer(&**host, rekey, answer).await;
             false
         }

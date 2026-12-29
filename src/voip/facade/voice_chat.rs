@@ -117,11 +117,7 @@ pub(in crate::voip) async fn send_lobby_request(
         attempt.sent = true;
     }
     host.send_node(request).await?;
-    let response =
-        match wacore::runtime::timeout(&*host.runtime(), OFFER_ACK_RELAY_TIMEOUT, response).await {
-            Ok(response) => response?,
-            Err(_) => return Err(CallError::ResponseTimeout),
-        };
+    let response = response.await?;
     host.call_state().ensure_epoch(epoch)?;
     parse_lobby_ack(&response.as_node_ref(), &request_id, call_id, call_creator)
         .map_err(|error| CallError::Response(error.to_string()))
@@ -136,23 +132,35 @@ pub(in crate::voip) async fn join_voice_chat_direct(
 ) -> Result<CallHandle, CallError> {
     let state = host.call_state();
     let epoch = state.epoch();
-    let announcement = state
-        .voice_chats
-        .get(call_id, call_creator, epoch)
-        .ok_or(CallError::NotAnOffer)?;
-    if group.is_some_and(|expected| *expected != announcement.group) {
-        return Err(CallError::Response("voice chat group mismatch".into()));
-    }
-    if host.as_group_host().is_none() {
-        return Err(CallError::Media("group host required"));
-    }
-    if host.call_registry().generation_of(call_id).is_some() {
-        return Err(CallError::CallEndedDuringSetup);
-    }
-    let mut pending = announcement.reserve(&host)?;
-    let snapshot = send_lobby_request(&*host, call_id, call_creator, Some(&mut pending))
-        .await?
-        .ok_or_else(|| CallError::Response("lobby ack has no group snapshot".to_string()))?;
+    // The same deadline covers a previous leave, transport backpressure and the ACK.
+    let exchange = async {
+        let lane = host.lock_answer_transition(call_id).await;
+        state.ensure_epoch(epoch)?;
+        let announcement = state
+            .voice_chats
+            .get(call_id, call_creator, epoch)
+            .ok_or(CallError::NotAnOffer)?;
+        if group.is_some_and(|expected| *expected != announcement.group) {
+            return Err(CallError::Response("voice chat group mismatch".into()));
+        }
+        if host.as_group_host().is_none() {
+            return Err(CallError::Media("group host required"));
+        }
+        let registry = host.call_registry();
+        if registry.generation_of(call_id).is_some() || registry.group_leave_pending(call_id) {
+            return Err(CallError::CallEndedDuringSetup);
+        }
+        let mut pending = announcement.reserve(&host)?;
+        drop(lane);
+        let snapshot = send_lobby_request(&*host, call_id, call_creator, Some(&mut pending))
+            .await?
+            .ok_or_else(|| CallError::Response("lobby ack has no group snapshot".to_string()))?;
+        Ok::<_, CallError>((announcement, pending, snapshot))
+    };
+    let (announcement, pending, snapshot) =
+        wacore::runtime::timeout(&*host.runtime(), OFFER_ACK_RELAY_TIMEOUT, exchange)
+            .await
+            .map_err(|_| CallError::ResponseTimeout)??;
     if snapshot.media != "audio"
         || snapshot.group_jid.as_ref() != Some(&announcement.group)
         || snapshot.participants.is_empty()
@@ -191,8 +199,12 @@ pub(in crate::voip) async fn join_voice_chat_direct(
         .build();
     incoming.set_ringing_generation(admission.generation);
     // Balance admission even when negotiation fails or the join future is cancelled.
-    let mut attempt =
-        crate::voip::call_ingress::GroupOfferAttempt::new(&host, &incoming, admission.generation);
+    let mut attempt = crate::voip::call_ingress::GroupOfferAttempt::new(
+        &host,
+        &incoming,
+        admission.generation,
+        epoch,
+    );
     attempt.lobby = Some(pending);
     // A terminate before admission cannot remove the generation. Recheck the original
     // announcement after registration so the two routes overlap.
