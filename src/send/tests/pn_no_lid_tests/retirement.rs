@@ -1,13 +1,22 @@
 use super::*;
 
 #[tokio::test]
-async fn scheduled_native_repair_keeps_own_companions_when_the_queued_peer_moves() {
+async fn scheduled_native_repair_keeps_own_companions_when_the_peer_moves_before_preparation() {
+    check_scheduled_native_repair(Some(Jid::lid(OWN_LID).with_device(2))).await;
+}
+
+#[tokio::test]
+async fn scheduled_native_repair_discards_the_queued_peer_on_remap() {
+    check_scheduled_native_repair(None).await;
+}
+
+async fn check_scheduled_native_repair(own: Option<Jid>) {
     for remap in [true, false] {
         let (client, transport, phone) = pn_recipient_client(false).await;
         retire_peer_alias(&client, &phone).await;
-        let own = Jid::lid(OWN_LID).with_device(2);
         let peer = phone.with_device(3);
-        for device in [&own, &peer] {
+        let uncovered: Vec<_> = std::iter::once(peer.clone()).chain(own.clone()).collect();
+        for device in &uncovered {
             crate::test_utils::seed_peer_session(&client, device).await;
         }
         let gate = transport.hold_sends().await;
@@ -15,7 +24,7 @@ async fn scheduled_native_repair_keeps_own_companions_when_the_queued_peer_moves
         assert!(futures::poll!(barrier.as_mut()).is_pending());
         crate::test_utils::poll_until("blocked presence", || transport.sends_started() == 1).await;
         let id = "SCHEDULED-NATIVE-REPAIR";
-        let mut capture =
+        let capture =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
         let mut message = wa::Message::default();
         message.protocol_message.get_or_insert_default().r#type =
@@ -32,7 +41,7 @@ async fn scheduled_native_repair_keeps_own_companions_when_the_queued_peer_moves
         };
         let targets = DmRepairTargets {
             recipient: phone.clone(),
-            uncovered: vec![peer.clone(), own.clone()],
+            uncovered,
             cold_outcome: Some(ColdLidOutcome::NativePhone(PEER_LID.into())),
             original_peer: Some(DmOriginalPeer {
                 address: phone.clone(),
@@ -47,10 +56,21 @@ async fn scheduled_native_repair_keeps_own_companions_when_the_queued_peer_moves
             scheduled,
             Arc::new(futures::future::AbortHandle::new_pair().0),
         ));
-        tokio::select! {
+        let queued = tokio::select! {
+            biased;
             result = &mut repair => panic!("repair finished before enqueue: {result:?}"),
-            _ = crate::test_utils::poll_until("queued scheduled repair", || matches!(capture.try_recv(), Ok(Some(_)))) => {}
-        }
+            captured = tokio::time::timeout(std::time::Duration::from_secs(5), capture) => captured.unwrap().unwrap(),
+        };
+        let participants = queued
+            .get_optional_child("participants")
+            .unwrap()
+            .children()
+            .unwrap();
+        assert_eq!(participants.len(), 1);
+        assert_eq!(
+            participants[0].attrs().optional_jid("jid").as_ref(),
+            Some(own.as_ref().unwrap_or(&peer))
+        );
         if remap {
             learn_replacement(&client, PEER_PN).await;
         }
@@ -70,11 +90,13 @@ async fn scheduled_native_repair_keeps_own_companions_when_the_queued_peer_moves
                     .map(|to| to.attrs().optional_jid("jid").unwrap()),
             );
         }
-        assert_eq!(
-            delivered,
-            if remap { vec![own] } else { vec![own, peer] },
-            "{result:?}"
-        );
+        let expected: Vec<_> = own
+            .iter()
+            .cloned()
+            .chain((!remap).then_some(peer))
+            .collect();
+        assert_eq!(delivered, expected, "{result:?}");
+        assert_eq!(result.is_err(), remap && own.is_none(), "{result:?}");
     }
 }
 
