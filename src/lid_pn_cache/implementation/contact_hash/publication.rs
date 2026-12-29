@@ -1,4 +1,5 @@
 use super::owner::alias_cache_read_error;
+use super::retirement::RetirementQuery;
 use super::*;
 use wacore::store::error::Result as StoreResult;
 
@@ -15,7 +16,7 @@ impl LidPnCache {
             Some(entry) => (Some(entry.to_entry()), None),
             None => (
                 None,
-                self.retained_retirement(phone, Some(lid), i64::MIN)
+                self.retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
                     .await
                     .map_err(alias_cache_read_error)?
                     .as_deref()
@@ -36,7 +37,10 @@ impl LidPnCache {
         )?;
         let forward = match forward {
             Some(row) => Some(row),
-            None => self.retained_retirement(phone, Some(lid), i64::MIN).await?,
+            None => {
+                self.retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
+                    .await?
+            }
         };
         if let Some(entry) = &forward
             && entry.is_retired_phone_observation()
@@ -81,7 +85,7 @@ impl LidPnCache {
         {
             Some(row) => Some(row),
             None => self
-                .retained_retirement(phone, lid, i64::MIN)
+                .retained_retirement(phone, RetirementQuery::Ownership(lid))
                 .await
                 .map_err(alias_cache_read_error)?,
         };
@@ -130,7 +134,7 @@ impl LidPnCache {
                 if previous.is_some() {
                     self.remember_hydrated_phone(&retired).await;
                 }
-                Box::pin(self.save_retirement(retired)).await;
+                self.save_retirement(retired).await;
                 if let Some(topology) = self.topology.get() {
                     topology.record([phone]);
                 }

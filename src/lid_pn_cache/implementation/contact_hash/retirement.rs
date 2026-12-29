@@ -5,6 +5,12 @@ use wacore::runtime::{Runtime, timeout};
 const MARKER_BUDGET: Duration = Duration::from_millis(250);
 const REPAIR_BUDGET: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy)]
+pub(super) enum RetirementQuery<'a> {
+    Session(&'a CachedMapping),
+    Ownership(Option<&'a str>),
+}
+
 fn marker_key(phone: &str, lid: Option<&str>) -> String {
     match lid {
         Some(lid) => format!("retired:{phone}:{lid}"),
@@ -40,13 +46,18 @@ impl LidPnCache {
 
     // The phone key prevents discovery after the forward row expires. Each
     // former owner also needs an independent exclusion if that row survives.
-    pub(super) async fn save_retirement(&self, row: Arc<CachedMapping>) {
-        let phone = &row.phone_number;
-        futures::future::join(
-            self.write_marker(marker_key(phone, Some(&row.lid)).into(), &row),
-            self.write_marker(marker_key(phone, None).into(), &row),
-        )
-        .await;
+    pub(super) fn save_retirement(
+        &self,
+        row: Arc<CachedMapping>,
+    ) -> wacore::runtime::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let phone = &row.phone_number;
+            futures::future::join(
+                self.write_marker(marker_key(phone, Some(&row.lid)).into(), &row),
+                self.write_marker(marker_key(phone, None).into(), &row),
+            )
+            .await;
+        })
     }
 
     async fn write_marker(&self, key: Arc<str>, row: &Arc<CachedMapping>) {
@@ -89,23 +100,26 @@ impl LidPnCache {
     pub(super) fn retained_retirement<'a>(
         &'a self,
         phone: &'a str,
-        lid: Option<&'a str>,
-        minimum: i64,
+        query: RetirementQuery<'a>,
     ) -> impl Future<Output = CacheResult<Option<Arc<CachedMapping>>>> + 'a {
         use futures::future::Either;
         if self.is_unbounded_local() {
             return Either::Left(std::future::ready(Ok(None)));
         }
         Either::Right(Box::pin(async move {
+            let lid = match query {
+                RetirementQuery::Session(entry) => Some(entry.lid.as_ref()),
+                RetirementQuery::Ownership(lid) => lid,
+            };
             let applies = |row: &Arc<CachedMapping>| {
                 row.is_retired_phone_observation()
                     && row.phone_number.as_ref() == phone
                     && lid.is_none_or(|lid| row.lid.as_ref() == lid)
-                    && row.created_at >= minimum
+                    && !matches!(query, RetirementQuery::Session(entry) if row.created_at < entry.created_at)
             };
-            let local = self.device_phone_entry(phone).await.filter(applies);
+            let local = self.device_phone_entry(phone).await;
             if !self.pn_to_entry.is_custom() {
-                return Ok(local);
+                return Ok(local.filter(applies));
             }
             // A partial write can leave either host record newer. Read both
             // within one deadline and retain the strongest matching exclusion.
@@ -114,26 +128,22 @@ impl LidPnCache {
                 self.read_marker(Some(marker_key(phone, None))),
             )
             .await;
-            let mut newest = local;
-            let mut failure = None;
-            for result in [pair, any] {
-                match result {
-                    Ok(Some(row))
-                        if applies(&row)
-                            && newest
-                                .as_ref()
-                                .is_none_or(|old| old.created_at < row.created_at) =>
-                    {
-                        newest = Some(row);
-                    }
-                    Err(error) => failure = Some(error),
-                    _ => {}
-                }
-            }
-            match (newest, failure) {
-                (None, Some(error)) => Err(error),
-                (row, _) => Ok(row),
-            }
+            // Only an independently retained live device route can confirm a
+            // session during a partial outage. Restoration needs both ranks.
+            let witnessed = matches!(query, RetirementQuery::Session(entry)
+                if local.as_ref().is_some_and(|row| !row.is_retired_phone_observation()
+                    && row.lid == entry.lid && row.created_at == entry.created_at));
+            let (pair, any) = if witnessed && (pair.is_ok() || any.is_ok()) {
+                (pair.ok().flatten(), any.ok().flatten())
+            } else {
+                (pair?, any?)
+            };
+            // On equal ranks the phone-wide record survives a restart.
+            Ok([local, pair, any]
+                .into_iter()
+                .flatten()
+                .filter(applies)
+                .max_by_key(|row| row.created_at))
         }))
     }
 }

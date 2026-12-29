@@ -47,6 +47,7 @@ struct HostMappings {
     unreadable: std::sync::Mutex<Option<&'static str>>,
     stall_retirements: std::sync::atomic::AtomicBool,
     slow_retirements: std::sync::atomic::AtomicBool,
+    fail_marker_reads: std::sync::atomic::AtomicBool,
 }
 
 impl HostMappings {
@@ -66,7 +67,9 @@ impl HostMappings {
 #[async_trait::async_trait]
 impl CacheStore for HostMappings {
     async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
-        if *self.unreadable.lock().unwrap() == Some(key) {
+        if *self.unreadable.lock().unwrap() == Some(key)
+            || (key.starts_with("retired:") && self.fail_marker_reads.load(Ordering::Acquire))
+        {
             return Err(std::io::Error::other("host read failed").into());
         }
         if key.starts_with("retired:") && self.slow_retirements.load(Ordering::Acquire) {

@@ -1,6 +1,163 @@
 use super::*;
 
 #[tokio::test]
+async fn host_retirement_missing_phone_marker_cannot_hide_a_failed_pair_read() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    for (number, rank) in [(PHONE, 1), (OTHER, 2)] {
+        host.fail_read((rank == 2).then_some(PHONE));
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                number,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    host.delete("lid_pn_by_lid", FIRST).await.unwrap();
+    host.delete("lid_pn_by_pn", &format!("retired:{PHONE}"))
+        .await
+        .unwrap();
+    let restarted = host.open().await;
+    for fault in [Some("retired:12025550101:100000000000101"), None] {
+        host.fail_read(fault);
+        assert!(
+            restarted
+                .lid_pn_cache
+                .get_current_lid(PHONE)
+                .await
+                .is_none()
+        );
+        assert!(
+            restarted
+                .get_lid_pn_entry_by_user(PHONE, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_retirement_equal_ranks_select_the_same_owner_after_restart() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    for (lid, rank) in [(FIRST, 1), (NEXT, 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                PHONE,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    host.fail_read(Some(PHONE));
+    for (lid, number) in [(NEXT, OTHER), (FIRST, "12025550103")] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                number,
+                3,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    host.fail_read(None);
+    host.delete("lid_pn_by_pn", PHONE).await.unwrap();
+    let restarted = host.open().await;
+    for owner in [cache, &restarted.lid_pn_cache] {
+        assert_eq!(
+            owner.retired_phone_owner(PHONE).await.as_deref(),
+            Some(FIRST)
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_retirement_never_reuses_a_session_when_both_markers_are_unreadable() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(PHONE));
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(FIRST));
+    let restarted = host.open().await;
+    let old = Jid::pn(PHONE).with_device(2);
+    for unavailable in [true, false] {
+        host.fail_marker_reads.store(unavailable, Ordering::Release);
+        assert_eq!(restarted.resolve_encryption_jid(&old).await, old);
+    }
+}
+
+#[tokio::test]
+async fn host_retirement_incomplete_history_cannot_restore_an_intermediate_rank() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    for rank in [1, 3] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                PHONE,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+        if rank == 3 {
+            host.store
+                .fail_set_for_keys
+                .lock()
+                .unwrap()
+                .push(format!("retired:{PHONE}"));
+        }
+        host.fail_read(Some(PHONE));
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                OTHER,
+                rank + 1,
+                LearningSource::Usync,
+            ))
+            .await;
+        host.fail_read(None);
+    }
+    host.delete("lid_pn_by_pn", PHONE).await.unwrap();
+    host.delete("lid_pn_by_lid", FIRST).await.unwrap();
+    let restarted = host.open().await;
+    let cache = &restarted.lid_pn_cache;
+    host.fail_read(Some("retired:12025550101:100000000000101"));
+    let stored = row(FIRST, PHONE, 3);
+    assert!(cache.can_restore_phone_owner(&stored).await.is_err());
+    host.fail_read(None);
+    assert!(!cache.can_restore_phone_owner(&stored).await.unwrap());
+    assert!(
+        cache
+            .can_restore_phone_owner(&row(FIRST, PHONE, 5))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn requested_retirement_survives_a_different_forward_owner() {
     let host = Arc::new(HostMappings::default());
     let client = host.open().await;

@@ -1,3 +1,4 @@
+use super::retirement::RetirementQuery;
 use super::*;
 use std::future::Future;
 use wacore::store::error::{Result as StoreResult, StoreError};
@@ -31,10 +32,9 @@ impl LidPnCache {
                 Ok(ReversePhoneEvidence::Retired) => entry.retire_phone_observation(),
                 Ok(ReversePhoneEvidence::Conflicting | ReversePhoneEvidence::Missing) | Err(_) => {
                     return self
-                        .retained_retirement(phone, Some(&entry.lid), entry.created_at)
+                        .retained_retirement(phone, RetirementQuery::Session(&entry))
                         .await
-                        .ok()
-                        .flatten()
+                        .ok()?
                         .or(Some(entry));
                 }
             }
