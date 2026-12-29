@@ -660,19 +660,19 @@ impl TestClient {
         self.client.resume();
     }
 
-    /// Reconnect and wait for the Connected event.
+    /// Wait for both login and Bartender's last primary history chunk.
     pub async fn reconnect_and_wait(&mut self) -> anyhow::Result<()> {
-        // Drain any buffered Connected events from prior connections
-        while let Ok(event) = self.event_rx.try_recv() {
-            if matches!(&*event, Event::Connected(_)) {
-                continue;
-            }
-        }
-        // This helper is for tests that only need a fresh online connection.
-        // Offline-window tests call `reconnect()` directly.
+        use wa::history_sync::HistorySyncType::NON_BLOCKING_DATA;
+        while self.event_rx.try_recv().is_ok() {}
         self.client.reconnect_immediately().await;
-        self.wait_for_event(10, |e| matches!(e, Event::Connected(_)))
-            .await?;
+        // Connected can precede the primary session refresh. Sending a
+        // companion copy during that refresh can reject the whole fanout.
+        let (mut online, mut synced) = (false, false);
+        self.wait_for_event(10, |event| {
+            online |= matches!(event, Event::Connected(_));
+            synced |= matches!(event, Event::HistorySync(sync) if sync.sync_type() == NON_BLOCKING_DATA as i32);
+            online && synced
+        }).await?;
         Ok(())
     }
 

@@ -476,7 +476,31 @@ async fn test_session_persistence() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sessions must survive a reconnect (loaded from SQLite after cache clear).
+#[tokio::test]
+async fn reconnect_waits_for_the_new_primary_history_batch() -> anyhow::Result<()> {
+    use wacore::types::events::{ChannelEventHandler, Event};
+    use whatsapp_rust::waproto::whatsapp::history_sync::HistorySyncType;
+
+    let mut client = TestClient::connect("e2e_reconnect_history").await?;
+    for _ in 0..2 {
+        let (handler, events) = ChannelEventHandler::new();
+        let _subscription = client.client.subscribe_handler(handler);
+        client.reconnect_and_wait().await?;
+        let mut finished = false;
+        while let Ok(event) = events.try_recv() {
+            finished |= matches!(&*event, Event::HistorySync(sync)
+                if sync.sync_type() == HistorySyncType::NON_BLOCKING_DATA as i32);
+        }
+        assert!(
+            finished,
+            "reconnect returned before the last primary history chunk"
+        );
+    }
+    client.disconnect().await;
+    Ok(())
+}
+
+/// Sessions must survive a reconnect (loaded from the backend after cache clear).
 #[tokio::test]
 async fn test_session_survives_reconnect() -> anyhow::Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
