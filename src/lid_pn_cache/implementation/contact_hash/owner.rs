@@ -10,6 +10,31 @@ enum ReversePhoneEvidence {
 }
 
 impl LidPnCache {
+    pub(in super::super) fn phone_entry<'a>(
+        &'a self,
+        phone: &'a str,
+    ) -> impl Future<Output = Option<Arc<CachedMapping>>> + 'a {
+        use futures::future::Either;
+        if !self.pn_to_entry.is_custom() {
+            return Either::Left(self.pn_to_entry.get(phone));
+        }
+        Either::Right(Box::pin(async move {
+            let entry = self.pn_to_entry.get(phone).await?;
+            // A failed retirement write can leave this host row behind. Only
+            // a confirmed correction can displace it, never an unavailable reverse.
+            if !entry.is_retired_phone_observation()
+                && matches!(
+                    self.reverse_phone_evidence(&entry.lid, phone, entry.created_at)
+                        .await,
+                    Ok(ReversePhoneEvidence::Retired)
+                )
+            {
+                entry.retire_phone_observation();
+            }
+            Some(entry)
+        }))
+    }
+
     pub(crate) async fn can_restore_phone_owner(
         &self,
         durable: &LidPnMappingEntry,
@@ -57,6 +82,7 @@ impl LidPnCache {
                 ReversePhoneEvidence::Matching
             } else if self
                 .cached_correction_time(&reverse)
+                .max(reverse.reverse_owner().then_some(reverse.created_at))
                 .is_some_and(|at| at >= observed_at)
             {
                 ReversePhoneEvidence::Retired

@@ -46,6 +46,12 @@ async fn a_host_read_failure_cannot_keep_the_former_phone_active() {
         assert_eq!(cache.get_current_lid(new).await.as_deref(), Some(lid));
         cache.add(&moved).await;
     }
+    let restarted = LidPnCache::with_config(
+        &crate::cache_config::CacheConfig::default().lid_pn_cache,
+        Some(store),
+    );
+    assert!(restarted.get_current_lid(old).await.is_none());
+    assert_eq!(restarted.get_current_lid(new).await.as_deref(), Some(lid));
 }
 
 #[tokio::test]

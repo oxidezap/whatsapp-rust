@@ -86,13 +86,14 @@ struct PersistedValue {
 }
 
 mod mapping;
-use mapping::{CachedMapping, MappingData};
+use mapping::{CachedMapping, MappingData, MappingWrite};
 
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
 const FLAG_REGISTRY_PENDING: u8 = 4;
 const FLAG_LIVE_PHONE_OBSERVATION: u8 = 8;
 const FLAG_RETIRED_PHONE_OBSERVATION: u8 = 16;
+const FLAG_REVERSE_OWNER: u8 = 32;
 
 impl CachedMapping {
     fn is_retired_phone_observation(&self) -> bool {
@@ -350,19 +351,6 @@ fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
         && left.phone_number == right.phone_number
         && left.created_at == right.created_at
         && left.learning_source == right.learning_source
-}
-
-enum MappingWrite {
-    Live,
-    RestoreOwner,
-    RestoreObservation,
-    RestoreReverse,
-    Replay,
-    WarmUp {
-        preserve_lid: bool,
-        live_pn_created_at: Option<i64>,
-        owner: bool,
-    },
 }
 
 impl Default for LidPnCache {
@@ -1096,11 +1084,15 @@ impl LidPnCache {
                     previous.flags.load(Ordering::Acquire)
                 }
             });
-            let flags = if live {
+            let mut flags = if live {
                 carried_flags | FLAG_LIVE_PHONE_OBSERVATION
             } else {
                 carried_flags
             };
+            let may_retire = directed || durable_owner;
+            if may_retire && self.lid_to_entry.is_custom() {
+                flags |= FLAG_REVERSE_OWNER;
+            }
             let shared = match (&previous_lid, &previous_pn) {
                 (Some(lid), Some(phone))
                     if !mapping_changed
@@ -1135,7 +1127,7 @@ impl LidPnCache {
                 });
             }
             if lid_published {
-                if directed || durable_owner {
+                if may_retire {
                     self.retire_contact_phone_hash(&shared, previous_lid.as_deref())
                         .await;
                 }

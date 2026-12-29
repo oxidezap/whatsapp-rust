@@ -41,6 +41,123 @@ async fn bounded() -> Arc<Client> {
     configured(CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 16))).await
 }
 
+struct ForwardOnly;
+
+#[async_trait::async_trait]
+impl CacheStore for ForwardOnly {
+    async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
+        match (namespace, key) {
+            ("lid_pn_by_lid", FIRST) => Err(std::io::Error::other("reverse read failed").into()),
+            ("lid_pn_by_pn", PHONE) => Ok(Some(
+                serde_json::to_vec(&LidPnEntry::with_timestamp(
+                    FIRST,
+                    PHONE,
+                    1,
+                    LearningSource::Usync,
+                ))
+                .unwrap(),
+            )),
+            _ => Ok(None),
+        }
+    }
+    async fn set(&self, _: &str, _: &str, _: &[u8], _: Option<Duration>) -> CacheResult<()> {
+        Ok(())
+    }
+    async fn delete(&self, _: &str, _: &str) -> CacheResult<()> {
+        Ok(())
+    }
+    async fn clear(&self, _: &str) -> CacheResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn host_reverse_failure_preserves_the_forward_session_address() {
+    let client = configured(
+        CacheConfig::default()
+            .with_cache_stores(CacheStores::default().with_lid_pn_cache(Arc::new(ForwardOnly))),
+    )
+    .await;
+    for device in [0, 3] {
+        let phone = Jid::pn(PHONE).with_device(device);
+        assert_eq!(
+            client.resolve_encryption_jid(&phone).await,
+            Jid::lid(FIRST).with_device(device)
+        );
+    }
+    assert!(
+        client
+            .lid_pn_cache
+            .phone_alias_retired(&row(FIRST, PHONE, 1))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn host_reverse_peer_seed_cannot_retire_a_confirmed_phone() {
+    let store = Arc::new(FailingCacheStore::default());
+    let config = || {
+        CacheConfig::default()
+            .with_cache_stores(CacheStores::default().with_lid_pn_cache(store.clone()))
+    };
+    let client = configured(config()).await;
+    let cache = &client.lid_pn_cache;
+    let stored = row(FIRST, PHONE, 1);
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&stored)
+        .await
+        .unwrap();
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    for rank in [2, 3] {
+        cache.evict_reverse_for_tests(FIRST).await;
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                OTHER,
+                rank,
+                LearningSource::PeerLidMessage,
+            ))
+            .await;
+        assert_eq!(cache.get_current_lid(PHONE).await.as_deref(), Some(FIRST));
+        assert!(!cache.phone_alias_retired(&stored).await.unwrap());
+        let restarted = configured(config()).await;
+        assert_eq!(
+            restarted
+                .lid_pn_cache
+                .get_current_lid(PHONE)
+                .await
+                .as_deref(),
+            Some(FIRST)
+        );
+        assert!(
+            !restarted
+                .lid_pn_cache
+                .phone_alias_retired(&stored)
+                .await
+                .unwrap()
+        );
+    }
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            4,
+            LearningSource::Usync,
+        ))
+        .await;
+    assert!(cache.phone_alias_retired(&stored).await.unwrap());
+}
+
 #[tokio::test(start_paused = true)]
 async fn recovery_deadline_cannot_interrupt_an_admitted_local_pair() {
     let client = bounded().await;
