@@ -45,6 +45,51 @@ impl DmSentFanout {
 }
 
 impl Client {
+    pub(super) async fn resend_scheduled_dm(
+        &self,
+        chat: &Jid,
+        message_id: &str,
+        mut targets: DmRepairTargets,
+        scheduled: ScheduledDmRepair,
+        reservation: std::sync::Arc<futures::future::AbortHandle>,
+    ) -> Result<(), SendError> {
+        // The writer can revoke the native peer up to the transport write.
+        // Keep our independently authorized companions out of that frame.
+        let mut own_result = Ok(());
+        if matches!(targets.cold_outcome, Some(ColdLidOutcome::NativePhone(_))) {
+            let device = self.persistence_manager.get_device_snapshot();
+            let own: Vec<_> = targets
+                .uncovered
+                .extract_if(.., |jid| {
+                    crate::retry::is_own_account_jid(jid, device.pn.as_ref(), device.lid.as_ref())
+                })
+                .collect();
+            if !own.is_empty() {
+                let companions = DmRepairTargets {
+                    recipient: targets.recipient.clone(),
+                    uncovered: own,
+                    cold_outcome: None,
+                    original_peer: None,
+                    upgrade: None,
+                };
+                own_result = self
+                    .resend_scheduled_dm_batch(
+                        chat,
+                        message_id,
+                        companions,
+                        &scheduled,
+                        reservation.clone(),
+                    )
+                    .await;
+            }
+        }
+        if !targets.uncovered.is_empty() && !reservation.is_aborted() {
+            self.resend_scheduled_dm_batch(chat, message_id, targets, &scheduled, reservation)
+                .await?;
+        }
+        own_result
+    }
+
     pub(super) async fn resolve_own_dm_repair_devices(
         &self,
         chat: &Jid,

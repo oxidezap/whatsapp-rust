@@ -4705,12 +4705,12 @@ impl Client {
             .await
     }
 
-    async fn resend_scheduled_dm(
+    async fn resend_scheduled_dm_batch(
         &self,
         chat: &Jid,
         message_id: &str,
         targets: DmRepairTargets,
-        scheduled: ScheduledDmRepair,
+        scheduled: &ScheduledDmRepair,
         reservation: std::sync::Arc<futures::future::AbortHandle>,
     ) -> Result<(), SendError> {
         use std::sync::atomic::Ordering;

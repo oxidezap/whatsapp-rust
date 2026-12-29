@@ -1,6 +1,84 @@
 use super::*;
 
 #[tokio::test]
+async fn scheduled_native_repair_keeps_own_companions_when_the_queued_peer_moves() {
+    for remap in [true, false] {
+        let (client, transport, phone) = pn_recipient_client(false).await;
+        retire_peer_alias(&client, &phone).await;
+        let own = Jid::lid(OWN_LID).with_device(2);
+        let peer = phone.with_device(3);
+        for device in [&own, &peer] {
+            crate::test_utils::seed_peer_session(&client, device).await;
+        }
+        let gate = transport.hold_sends().await;
+        let mut barrier = std::pin::pin!(client.send_node(NodeBuilder::new("presence").build()));
+        assert!(futures::poll!(barrier.as_mut()).is_pending());
+        crate::test_utils::poll_until("blocked presence", || transport.sends_started() == 1).await;
+        let id = "SCHEDULED-NATIVE-REPAIR";
+        let mut capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+        let mut message = wa::Message::default();
+        message.protocol_message.get_or_insert_default().r#type =
+            Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
+        let scheduled = ScheduledDmRepair {
+            generation: client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            identity: group_repair::GroupIdentitySnapshot::capture(&client),
+            message: Arc::new(message),
+            meta: ScheduledDmRepairMeta::Cancel {
+                reveal_key_id: "test-reveal".into(),
+            },
+        };
+        let targets = DmRepairTargets {
+            recipient: phone.clone(),
+            uncovered: vec![peer.clone(), own.clone()],
+            cold_outcome: Some(ColdLidOutcome::NativePhone(PEER_LID.into())),
+            original_peer: Some(DmOriginalPeer {
+                address: phone.clone(),
+                primary: None,
+            }),
+            upgrade: None,
+        };
+        let mut repair = Box::pin(client.resend_scheduled_dm(
+            &phone,
+            id,
+            targets,
+            scheduled,
+            Arc::new(futures::future::AbortHandle::new_pair().0),
+        ));
+        tokio::select! {
+            result = &mut repair => panic!("repair finished before enqueue: {result:?}"),
+            _ = crate::test_utils::poll_until("queued scheduled repair", || matches!(capture.try_recv(), Ok(Some(_)))) => {}
+        }
+        if remap {
+            learn_replacement(&client, PEER_PN).await;
+        }
+        drop(gate);
+        barrier.await.unwrap();
+        let result = repair.await;
+        let mut delivered = Vec::new();
+        for index in 1..transport.sent_count() {
+            let sent = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let stanza = sent.get();
+            assert_eq!(stanza.attrs().optional_string("id").as_deref(), Some(id));
+            assert_eq!(stanza.attrs().optional_string("edit").as_deref(), Some("7"));
+            let participants = stanza.get_optional_child("participants").unwrap();
+            delivered.extend(
+                participants
+                    .get_children_by_tag("to")
+                    .map(|to| to.attrs().optional_jid("jid").unwrap()),
+            );
+        }
+        assert_eq!(
+            delivered,
+            if remap { vec![own] } else { vec![own, peer] },
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn native_phone_publication_repair_excludes_a_remapped_peer_once_prepared() {
     use wacore::socket::noise_socket::SendObserver;
 
