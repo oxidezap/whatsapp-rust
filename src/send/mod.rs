@@ -30,6 +30,7 @@ use thiserror::Error;
 mod actions;
 mod lid_adoption;
 use lid_adoption::ColdLidOutcome;
+pub(crate) use lid_adoption::{DmRepairFence, NativePhonePublication};
 mod requests;
 pub use requests::{EditRequest, SendRequest};
 pub(crate) mod group_repair;
@@ -731,6 +732,7 @@ impl StatusSender<'_> {
 }
 
 struct DmBranchRequest<'a> {
+    observer: &'a mut Option<Box<crate::send_observer::InternalSendObserver>>,
     to: &'a Jid,
     message: &'a wa::Message,
     request_id: &'a str,
@@ -1708,6 +1710,7 @@ struct DmRepairAddressing {
     devices: Vec<Jid>,
     encryption: Vec<Jid>,
     has_peer: bool,
+    native: Option<Box<NativePhonePublication>>,
 }
 
 fn same_dm_peer(left: &Jid, right: &Jid) -> bool {
@@ -4306,6 +4309,7 @@ impl Client {
                 devices,
                 encryption,
                 has_peer,
+                native,
             }) = self
                 .filter_dm_repair_addressing(
                     &recipient,
@@ -4364,9 +4368,16 @@ impl Client {
                 // request, and every jid here was built from our own resolved
                 // device list. The route is known to be `Direct`, so its
                 // group-metadata query would answer a question this cannot ask.
-                let fence = upgrade
-                    .as_ref()
-                    .filter(|upgrade| !is_own && upgrade.authorizes(&encryption_jid));
+                let fence = if is_own {
+                    None
+                } else if let Some(route) = native.as_deref() {
+                    Some(DmRepairFence::Native(route))
+                } else {
+                    upgrade
+                        .as_ref()
+                        .filter(|upgrade| upgrade.authorizes(&encryption_jid))
+                        .map(DmRepairFence::Upgrade)
+                };
                 let outcome = self
                     .retransmit_dm_repair_prepared(
                         crate::retry::PreparedRetransmission {
@@ -4572,51 +4583,6 @@ impl Client {
         })
     }
 
-    async fn resolve_own_dm_repair_devices(
-        &self,
-        chat: &Jid,
-        own: &Jid,
-        own_lid: Option<&Jid>,
-        addressed: &DmSentFanout,
-        unreached: &[Jid],
-        scope: &ColdLidScopeRef<'_>,
-    ) -> Option<DmRepairTargets> {
-        let (devices, _) = self
-            .race_cold_lid_read(scope, async {
-                self.refresh_user_devices(vec![own.to_non_ad()]).await?;
-                self.get_devices_from_registry_checked(own).await
-            })
-            .await
-            .ok()?
-            .ok()?;
-        let recipient = addressed
-            .devices
-            .recipient_devices()
-            .first()
-            .map_or_else(|| chat.to_non_ad(), Jid::to_non_ad);
-        let mut devices = devices?;
-        if recipient.is_lid() {
-            let own_lid = own_lid?;
-            for device in &mut devices {
-                *device = own_lid.with_device_hosting(device.device, device.is_hosted());
-            }
-        }
-        let fresh = wacore::send::ResolvedDmDevices::new(devices, own, own_lid);
-        let uncovered = devices_missed_by_send(
-            addressed.devices.devices(),
-            unreached,
-            fresh.own_other_devices(),
-            None,
-        );
-        (!uncovered.is_empty()).then_some(DmRepairTargets {
-            recipient,
-            uncovered,
-            cold_outcome: None,
-            original_peer: None,
-            upgrade: None,
-        })
-    }
-
     pub(crate) fn spawn_scheduled_dm_repair(
         self: &std::sync::Arc<Self>,
         waiter: crate::client::PhashWaiter,
@@ -4787,6 +4753,7 @@ impl Client {
             devices,
             encryption,
             has_peer,
+            native,
         } = self
             .filter_dm_repair_addressing(
                 &recipient,
@@ -4922,13 +4889,16 @@ impl Client {
                 return Ok(());
             }
         }
+        let mut observer = Box::new(crate::send_observer::InternalSendObserver::Repair(
+            group_repair::RepairPublication(reservation),
+        ));
+        if let Some(route) = native {
+            Box::pin(route.validate(self)).await?;
+            observer = route.observe(Some(observer));
+        }
         self.send_node_observed_in_scope(
             pending.confirm(confirmation).into_payload(),
-            Some(Box::new(
-                crate::send_observer::InternalSendObserver::Repair(
-                    group_repair::RepairPublication(reservation),
-                ),
-            )),
+            Some(observer),
             scheduled.generation,
             socket,
         )
@@ -5489,6 +5459,7 @@ impl Client {
             .await?
         } else {
             box_send_branch(self.send_dm_branch(DmBranchRequest {
+                observer: &mut send_observer,
                 to: &to,
                 message,
                 request_id,
@@ -5529,6 +5500,11 @@ impl Client {
             self.confirm_signal_state_pre_wire(None).await?
         };
         let mut stanza_to_send = pending_stanza.confirm(confirmation).into_payload();
+        if let Some(crate::send_observer::InternalSendObserver::NativePhone { route, .. }) =
+            send_observer.as_deref()
+        {
+            Box::pin(route.validate(self)).await?;
+        }
 
         // A borrowed id must not register a phash ack-waiter: the waiter map is
         // keyed by outer stanza id, so it would overwrite the original send's
@@ -6839,6 +6815,7 @@ impl Client {
         request: DmBranchRequest<'_>,
     ) -> Result<SendBranchOutput, SendError> {
         let DmBranchRequest {
+            observer,
             to,
             message,
             request_id,
@@ -7032,7 +7009,10 @@ impl Client {
             let check_pn_sessions = native_phone
                 || (cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
                     && self.lid_pn_cache.get_current_lid(&to.user).await.is_none());
-            drop(cold_lid_outcome);
+            if let Some(ColdLidOutcome::NativePhone(retired)) = cold_lid_outcome {
+                let route = NativePhonePublication::new(self, to, retired, &scope);
+                *observer = Some(route.observe(observer.take()));
+            }
             if check_pn_sessions {
                 for device in addressing.encryption() {
                     if device.user == to.user
@@ -23961,7 +23941,9 @@ mod future_size_tests {
         let client = crate::test_utils::create_test_client().await;
         let to = "5511999990000@s.whatsapp.net".parse().unwrap();
         let message = wa::Message::default();
+        let mut observer = None;
         let future = client.send_dm_branch(DmBranchRequest {
+            observer: &mut observer,
             to: &to,
             message: &message,
             request_id: "layout",

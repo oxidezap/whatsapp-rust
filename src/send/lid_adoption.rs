@@ -23,6 +23,9 @@ enum NativePhonePrecedence {
     Adopt(String),
 }
 
+mod publication;
+pub(crate) use publication::{DmRepairFence, NativePhonePublication};
+
 impl DmSentFanout {
     pub(super) fn original_peer(&self) -> Option<DmOriginalPeer> {
         let addressing = self.devices.signal_addressing()?;
@@ -42,6 +45,51 @@ impl DmSentFanout {
 }
 
 impl Client {
+    pub(super) async fn resolve_own_dm_repair_devices(
+        &self,
+        chat: &Jid,
+        own: &Jid,
+        own_lid: Option<&Jid>,
+        addressed: &DmSentFanout,
+        unreached: &[Jid],
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Option<DmRepairTargets> {
+        let (devices, _) = self
+            .race_cold_lid_read(scope, async {
+                self.refresh_user_devices(vec![own.to_non_ad()]).await?;
+                self.get_devices_from_registry_checked(own).await
+            })
+            .await
+            .ok()?
+            .ok()?;
+        let recipient = addressed
+            .devices
+            .recipient_devices()
+            .first()
+            .map_or_else(|| chat.to_non_ad(), Jid::to_non_ad);
+        let mut devices = devices?;
+        if recipient.is_lid() {
+            let own_lid = own_lid?;
+            for device in &mut devices {
+                *device = own_lid.with_device_hosting(device.device, device.is_hosted());
+            }
+        }
+        let fresh = wacore::send::ResolvedDmDevices::new(devices, own, own_lid);
+        let uncovered = devices_missed_by_send(
+            addressed.devices.devices(),
+            unreached,
+            fresh.own_other_devices(),
+            None,
+        );
+        (!uncovered.is_empty()).then_some(DmRepairTargets {
+            recipient,
+            uncovered,
+            cold_outcome: None,
+            original_peer: None,
+            upgrade: None,
+        })
+    }
+
     pub(super) async fn resolve_dm_repair_lid(
         &self,
         chat: &Jid,
@@ -511,6 +559,7 @@ impl Client {
                 devices: Vec::with_capacity(devices.len()),
                 encryption: Vec::with_capacity(encryption.len()),
                 has_peer: false,
+                native: None,
             };
             for (device, signal) in devices.into_iter().zip(encryption) {
                 let peer = !scope
@@ -529,6 +578,16 @@ impl Client {
                 retained.has_peer |= peer;
                 retained.devices.push(device);
                 retained.encryption.push(signal);
+            }
+            if retained.has_peer
+                && let Some(ColdLidOutcome::NativePhone(retired)) = outcome
+            {
+                retained.native = Some(Box::new(NativePhonePublication::new(
+                    self,
+                    wire,
+                    retired.clone(),
+                    scope,
+                )));
             }
             Ok(retained)
         })

@@ -1,6 +1,120 @@
 use super::*;
 
 #[tokio::test]
+async fn native_phone_publication_repair_excludes_a_remapped_peer_once_prepared() {
+    use wacore::socket::noise_socket::SendObserver;
+
+    let (client, _, phone) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &phone).await;
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    let original = DmOriginalPeer {
+        address: phone.clone(),
+        primary: None,
+    };
+    let outcome = ColdLidOutcome::NativePhone(PEER_LID.into());
+    let repair = client
+        .filter_dm_repair_addressing(
+            &phone,
+            vec![phone.with_device(2)],
+            Some(&outcome),
+            Some(&original),
+            None,
+            &scope,
+        )
+        .await
+        .unwrap();
+    let fence = DmRepairFence::Native(repair.native.as_deref().unwrap());
+    let observer = DmRepairFence::observer(&client, Some(fence))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(observer.requires_single_write());
+    assert!(observer.permits_write());
+    learn_replacement(&client, PEER_PN).await;
+    assert!(observer.should_discard());
+    assert!(!observer.permits_write());
+    assert!(DmRepairFence::observer(&client, Some(fence)).await.is_err());
+}
+
+async fn learn_replacement(client: &Client, phone: &str) {
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            "100000000000103",
+            phone,
+            client.runtime.wall_time_secs() + 100,
+            crate::lid_pn_cache::LearningSource::Usync,
+        ))
+        .await;
+    assert_eq!(
+        client.lid_pn_cache.get_current_lid(phone).await.as_deref(),
+        Some("100000000000103")
+    );
+}
+
+#[tokio::test]
+async fn native_phone_publication_rechecks_after_waiting_for_sessions() {
+    let (client, transport, phone) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &phone).await;
+    crate::test_utils::seed_peer_session(&client, &phone).await;
+    let lock = client
+        .session_lock_for(phone.to_protocol_address().as_str())
+        .await;
+    let held = lock.lock_arc().await;
+    let refs = Arc::strong_count(&lock);
+    let id = "NATIVE-SESSION-REMAP";
+    let send = spawn_send(&client, phone.clone(), id);
+    let query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &query, &lid_answer(&query, &phone, None)).await;
+    wait_for_lock_waiter(&lock, refs).await;
+    learn_replacement(&client, PEER_PN).await;
+    drop(held);
+    let result = send.await.unwrap();
+    assert_eq!(transport.sent_count(), 1, "{result:?}");
+    assert!(result.is_err());
+    assert!(!client.response_waiters_guard().contains_key(id));
+}
+
+#[tokio::test]
+async fn native_phone_publication_checks_only_its_own_number_in_the_writer() {
+    for remap in [false, true] {
+        let (client, transport, phone) = pn_recipient_client(false).await;
+        retire_peer_alias(&client, &phone).await;
+        crate::test_utils::seed_peer_session(&client, &phone).await;
+        let id = "NATIVE-QUEUED-REMAP";
+        let send = spawn_send(&client, phone.clone(), id);
+        let query = request_id_of(&transport, 0).await;
+        let gate = transport.hold_sends().await;
+        let mut barrier = std::pin::pin!(client.send_node(NodeBuilder::new("presence").build()));
+        assert!(futures::poll!(barrier.as_mut()).is_pending());
+        crate::test_utils::poll_until("blocked presence", || transport.sends_started() == 2).await;
+        let mut capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+        crate::test_utils::answer_iq(&client, &query, &lid_answer(&query, &phone, None)).await;
+        crate::test_utils::poll_until("queued phone send", || {
+            matches!(capture.try_recv(), Ok(Some(_)))
+        })
+        .await;
+        learn_replacement(&client, if remap { PEER_PN } else { "13025550104" }).await;
+        drop(gate);
+        barrier.await.unwrap();
+        let result = send.await.unwrap();
+        assert_eq!(
+            transport.sent_count(),
+            if remap { 2 } else { 3 },
+            "{result:?}"
+        );
+        assert_eq!(result.is_err(), remap);
+        if remap {
+            assert!(!client.response_waiters_guard().contains_key(id));
+        }
+    }
+}
+
+#[tokio::test]
 async fn migrated_repair_rechecks_the_original_phone_before_refreshing_companions() {
     check_migrated_repair(false).await;
 }

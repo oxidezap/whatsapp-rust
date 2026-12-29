@@ -32,6 +32,10 @@ pub(crate) enum InternalSendObserver {
         routing: crate::features::SendRouting,
         inner: Option<Box<Self>>,
     },
+    NativePhone {
+        route: crate::send::NativePhonePublication,
+        inner: Option<Box<Self>>,
+    },
 }
 
 macro_rules! dispatch {
@@ -46,7 +50,7 @@ macro_rules! dispatch {
             Self::HistoryDeadline(observer) => observer.$method(),
             #[cfg(feature = "voip-control")]
             Self::GroupLeave(observer) => observer.$method(),
-            Self::Group { inner, .. } => inner
+            Self::Group { inner, .. } | Self::NativePhone { inner, .. } => inner
                 .as_ref()
                 .map(|observer| observer.$method())
                 .unwrap_or_default(),
@@ -57,7 +61,7 @@ macro_rules! dispatch {
 impl SendObserver for InternalSendObserver {
     fn requires_single_write(&self) -> bool {
         match self {
-            Self::Group { .. } => true,
+            Self::Group { .. } | Self::NativePhone { .. } => true,
             Self::HistoryDeadline(deadline) => deadline
                 .inner
                 .as_ref()
@@ -71,6 +75,9 @@ impl SendObserver for InternalSendObserver {
             Self::Group { routing, inner } => {
                 routing.roster_is_current() && inner.as_ref().is_none_or(|o| o.permits_write())
             }
+            Self::NativePhone { route, inner } => {
+                route.is_current() && inner.as_ref().is_none_or(|o| o.permits_write())
+            }
             Self::HistoryDeadline(deadline) => {
                 deadline.inner.as_ref().is_none_or(|o| o.permits_write())
             }
@@ -79,10 +86,10 @@ impl SendObserver for InternalSendObserver {
     }
 
     fn should_discard(&self) -> bool {
-        if let Self::Group { routing, .. } = self
-            && !routing.roster_is_current()
-        {
-            return true;
+        match self {
+            Self::Group { routing, .. } if !routing.roster_is_current() => return true,
+            Self::NativePhone { route, .. } if !route.is_current() => return true,
+            _ => {}
         }
         dispatch!(self, should_discard)
     }

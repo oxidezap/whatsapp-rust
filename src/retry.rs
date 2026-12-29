@@ -4061,13 +4061,13 @@ impl Client {
     pub(crate) async fn retransmit_dm_repair_prepared(
         &self,
         request: PreparedRetransmission,
-        upgrade: Option<&crate::send::DmRepairUpgrade>,
+        fence: Option<crate::send::DmRepairFence<'_>>,
     ) -> Result<(), SendError> {
         let generation = self
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
         let deferred = self
-            .retransmit_message_prepared_inner(request, generation, upgrade)
+            .retransmit_message_prepared_inner(request, generation, fence)
             .await?;
         debug_assert!(deferred.is_none());
         Ok(())
@@ -4080,7 +4080,7 @@ impl Client {
         &self,
         request: PreparedRetransmission,
         retry_generation: u64,
-        dm_repair_upgrade: Option<&crate::send::DmRepairUpgrade>,
+        dm_repair: Option<crate::send::DmRepairFence<'_>>,
     ) -> Result<Option<Box<PreparedRetransmission>>, SendError> {
         let mut group_info = None;
         let mut admission_snapshot = None;
@@ -4416,7 +4416,7 @@ impl Client {
                 .await;
             (account, session, false)
         };
-        if dm_repair_upgrade.is_some_and(|proof| !proof.identity_is_current(self)) {
+        if dm_repair.is_some_and(|proof| !proof.is_current(self)) {
             return Ok(None);
         }
         let mut store_adapter = self.signal_adapter();
@@ -4501,7 +4501,7 @@ impl Client {
         drop(session_guard);
         drop(account_guard);
         let confirmation = self.confirm_signal_state_pre_wire(None).await?;
-        if dm_repair_upgrade.is_some_and(|proof| !proof.identity_is_current(self)) {
+        if dm_repair.is_some_and(|proof| !proof.is_current(self)) {
             return Ok(None);
         }
         let observer = if let Some(provenance) = history_provenance {
@@ -4538,7 +4538,7 @@ impl Client {
                 ))
             })
         } else {
-            None
+            crate::send::DmRepairFence::observer(self, dm_repair).await?
         };
         drop(group_info);
         if let Some(expected) = admission_snapshot.as_ref() {
