@@ -9537,6 +9537,29 @@ pub(crate) mod tests {
         let other_member: Jid = "15550000033@s.whatsapp.net".parse().unwrap();
         let hosted_companion = "15550000022:99@hosted";
 
+        // Without a registry row the handler stops at device admission, before
+        // the participant comparison.
+        client
+            .persistence_manager
+            .backend()
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user: pn_member.user.as_str().into(),
+                devices: [0u16, 99]
+                    .into_iter()
+                    .map(|id| wacore::store::traits::DeviceInfo::new(id, None))
+                    .collect(),
+                timestamp: 1_700_000_000,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            client
+                .has_device_for_jid(&hosted_companion.parse().unwrap(), 99)
+                .await
+        );
+
         client
             .get_group_cache()
             .insert(
