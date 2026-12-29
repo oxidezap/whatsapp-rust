@@ -2411,8 +2411,9 @@ async fn check_hosted_rotation_eviction(case: EvictionCase) {
                     client
                         .learn_lid_pn_mappings_batch_guarded(
                             vec![("100000000000173".into(), hook_user.user.to_string())],
-                            crate::lid_pn_cache::LearningSource::Usync,
-                            true,
+                            crate::client::GuardedBatch::Offline(
+                                crate::lid_pn_cache::LearningSource::Usync,
+                            ),
                             &guard,
                         )
                         .await?;
@@ -9685,7 +9686,6 @@ async fn adv_review_mapping_workers_keep_ack_order_after_finish_or_cancellation(
                             .learn_lid_pn_mappings_batch(
                                 vec![(lid.into(), first.into())],
                                 crate::lid_pn_cache::LearningSource::Usync,
-                                false,
                             )
                             .await;
                         Ok(())

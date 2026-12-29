@@ -478,23 +478,16 @@ async fn test_session_persistence() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn reconnect_waits_for_the_new_primary_history_batch() -> anyhow::Result<()> {
-    use wacore::types::events::{ChannelEventHandler, Event};
-    use whatsapp_rust::waproto::whatsapp::history_sync::HistorySyncType;
-
     let mut client = TestClient::connect("e2e_reconnect_history").await?;
+    let mut previous = client
+        .wait_for_event(10, e2e_tests::is_last_history_chunk)
+        .await?;
     for _ in 0..2 {
-        let (handler, events) = ChannelEventHandler::new();
-        let _subscription = client.client.subscribe_handler(handler);
-        client.reconnect_and_wait().await?;
-        let mut finished = false;
-        while let Ok(event) = events.try_recv() {
-            finished |= matches!(&*event, Event::HistorySync(sync)
-                if sync.sync_type() == HistorySyncType::NON_BLOCKING_DATA as i32);
-        }
-        assert!(
-            finished,
-            "reconnect returned before the last primary history chunk"
-        );
+        let history = client.reconnect_and_wait().await?;
+        assert!(client.client.is_session_ready());
+        assert!(e2e_tests::is_last_history_chunk(&history));
+        assert!(!std::sync::Arc::ptr_eq(&previous, &history));
+        previous = history;
     }
     client.disconnect().await;
     Ok(())

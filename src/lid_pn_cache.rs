@@ -11,6 +11,12 @@ pub(crate) use implementation::{
 
 pub use wacore::types::{LearningSource, LidPnEntry};
 
+pub(crate) enum ContactMapping {
+    Conflict,
+    Compatible,
+    Owner { rank: i64, source: LearningSource },
+}
+
 pub(crate) fn is_stale_source(source: LearningSource) -> bool {
     matches!(
         source,

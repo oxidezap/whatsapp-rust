@@ -374,6 +374,27 @@ impl Client {
         }))
     }
 
+    #[cfg(test)]
+    pub(super) async fn record_lid_pn_batch_in_memory(
+        &self,
+        mappings: Vec<(String, String)>,
+        source: LearningSource,
+    ) -> BatchRecordOutcome {
+        let guard = self.lid_pn_cache.lock_mutation().await;
+        self.record_lid_pn_batch_in_memory_guarded(
+            mappings,
+            source,
+            LearnKind::Fresh,
+            RecordReadFailure::SkipPair,
+            &guard,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!("Could not record offline LID-PN mappings: {error}");
+            BatchRecordOutcome::default()
+        })
+    }
+
     pub(super) async fn record_lid_pn_batch_in_memory_guarded(
         &self,
         mappings: Vec<(String, String)>,
@@ -463,25 +484,21 @@ impl Client {
         guard: &LidPnMutationGuard<'_>,
     ) -> Result<Option<RecordOutcome>, MappingLearningError> {
         let backend = self.persistence_manager.backend();
-        let Some(incumbent) = backend
-            .get_pn_mapping(phone)
+        let LidPnMappingSnapshot { by_phone, by_lid } = backend
+            .get_lid_pn_mapping_snapshot(phone, lid)
             .await
-            .map_err(mapping_read_error)?
-        else {
+            .map_err(mapping_read_error)?;
+        let Some(incumbent) = by_phone else {
             return Ok(None);
         };
         if incumbent.lid == lid {
             return Ok(None);
         }
-        let saved = backend
-            .get_lid_mapping(lid)
-            .await
-            .map_err(mapping_read_error)?;
         if let Some(entry) = self
-            .newer_confirmed_phone_entry(lid, phone, saved.as_ref())
+            .newer_confirmed_phone_entry(lid, phone, by_lid.as_ref())
             .await?
             && let Some(outcome) = self
-                .retry_confirmed_phone_owner(entry, &incumbent, saved.as_ref(), guard)
+                .retry_confirmed_phone_owner(entry, &incumbent, by_lid.as_ref(), guard)
                 .await
         {
             return Ok(Some(outcome));

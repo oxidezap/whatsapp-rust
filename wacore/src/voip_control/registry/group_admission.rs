@@ -115,6 +115,35 @@ impl CallRegistry {
         ringing.contains_key(call_id) || Self::has_offer_capacity(ringing, call_id, false)
     }
 
+    /// Accept exactly the ringing generation observed before the signaling await.
+    pub fn accept_ringing_if_current(&self, call_id: &str, generation: u64) -> bool {
+        let mut ringing = self.ringing_calls();
+        let mut map = self.active_calls();
+        let Some(entry) = map
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return false;
+        };
+        if !entry.session.transition_to(CallPhase::Connecting) {
+            return false;
+        }
+        ringing.remove(call_id);
+        if entry.offer_unpresented {
+            let changed = entry.group_update_event.clone();
+            drop(map);
+            drop(ringing);
+            changed.notify(usize::MAX);
+        }
+        true
+    }
+
+    /// Remove exactly the ringing generation carried by a dispatched offer.
+    pub fn reject_ringing_if_current(&self, call_id: &str, generation: u64) -> bool {
+        self.remove_generation(call_id, generation, Removal::Reject)
+            .is_some()
+    }
+
     /// Claim a local group teardown and its own ringing marker before terminal hooks run.
     pub fn remove_for_group_leave(&self, call_id: &str, generation: u64) -> Option<CallPhase> {
         self.remove_generation(call_id, generation, Removal::Leave)
@@ -231,7 +260,17 @@ impl CallRegistry {
         ringing.remove(&session.call_id);
         entry.video = VideoNegotiation::new(session.media);
         entry.adopt_session(session);
-        Some(entry.generation)
+        let generation = entry.generation;
+        let changed = entry
+            .offer_unpresented
+            .then(|| entry.group_update_event.clone());
+        drop(calls);
+        drop(ringing);
+        drop(pending);
+        if let Some(changed) = changed {
+            changed.notify(usize::MAX);
+        }
+        Some(generation)
     }
 
     /// Register an active-group invitation without marking it answered.
@@ -363,9 +402,6 @@ impl CallRegistry {
                 {
                     ringing.remove(call_id);
                 }
-                drop(map);
-                drop(ringing);
-                self.leave_space.notify(usize::MAX);
                 return GroupOfferFinish::Settled;
             };
             entry.offer_attempts = entry.offer_attempts.saturating_sub(1);
@@ -378,10 +414,11 @@ impl CallRegistry {
                     Some(RingingOfferState::Ringing(existing) | RingingOfferState::LobbyJoining(existing)) if *existing == generation
                 )
             {
-                drop(map);
-                drop(ringing);
                 if was_pending {
-                    self.leave_space.notify(usize::MAX);
+                    let changed = entry.group_update_event.clone();
+                    drop(map);
+                    drop(ringing);
+                    changed.notify(usize::MAX);
                 }
                 return GroupOfferFinish::Settled;
             }
@@ -393,7 +430,6 @@ impl CallRegistry {
         };
         // Dropped off-lock, like every other removal.
         drop(removed);
-        self.leave_space.notify(usize::MAX);
         GroupOfferFinish::Released
     }
 
@@ -495,7 +531,9 @@ impl CallRegistry {
             && entry.offer_attempts != 0
             && entry.session.phase() == CallPhase::Ringing
         {
-            return GroupLeaveAdmission::Wait(self.leave_space.listen());
+            // The entry also wakes this listener if teardown wins before
+            // the outstanding delivery can report its outcome.
+            return GroupLeaveAdmission::Wait(entry.group_update_event.listen());
         }
         if ringing.contains_key(call_id)
             || calls.get(call_id).map(|entry| entry.generation) != generation
@@ -541,6 +579,7 @@ impl CallRegistry {
             return Err(initial_apply);
         }
         let call_id = session.call_id.clone();
+        let mut presented = None;
         let generation = {
             let mut ringing = self.ringing_calls();
             let mut map = self.active_calls();
@@ -606,8 +645,9 @@ impl CallRegistry {
                 let joined_in_flight = entry.offer_attempts != 0;
                 if count_attempt {
                     entry.offer_attempts = entry.offer_attempts.saturating_add(1);
-                } else {
+                } else if entry.offer_unpresented {
                     entry.offer_unpresented = false;
+                    presented = Some(entry.group_update_event.clone());
                 }
                 ringing.insert(call_id, RingingOfferState::Ringing(entry.generation));
                 GroupOfferAdmission {
@@ -664,6 +704,9 @@ impl CallRegistry {
                 }
             }
         };
+        if let Some(changed) = presented {
+            changed.notify(usize::MAX);
+        }
         self.registration_event.notify(usize::MAX);
         // A new invitation can supersede a lobby leave that is still waiting
         // for capacity. Wake it to recheck ownership and release the call lane.

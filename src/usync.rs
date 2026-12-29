@@ -4215,8 +4215,7 @@ impl Client {
         client
             .learn_lid_pn_mappings_batch_guarded(
                 mappings,
-                crate::lid_pn_cache::LearningSource::Usync,
-                false,
+                crate::client::GuardedBatch::DeviceSync,
                 guard,
             )
             .await?;

@@ -1,5 +1,5 @@
 use super::{AppStateClientPersistence, Client};
-use crate::lid_pn_cache::LearningSource;
+use crate::lid_pn_cache::{ContactMapping, LearningSource};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wacore::store::error::{Result, StoreError};
@@ -66,17 +66,21 @@ async fn persist_contact_observations(
     let guard = client.lid_pn_cache.lock_mutation().await;
     let backend = client.persistence_manager.backend();
     let mut seeds = Vec::new();
+    let mut confirmations = Vec::new();
     let mut reconcile = Vec::new();
     // The reverse cache can still be cold or have evicted the LID. An
     // observation may seed a vacant pair but cannot replace stored ownership.
     for ((lid, phone), competing) in mappings.into_iter().zip(competing) {
-        if competing
-            || client
-                .lid_pn_cache
-                .contact_mapping_conflicts(&lid, &phone)
-                .await
-                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
-        {
+        if competing {
+            reconcile.push(phone);
+            continue;
+        }
+        let cache = &client.lid_pn_cache;
+        let mapping = cache
+            .contact_mapping(&lid, &phone)
+            .await
+            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        if matches!(mapping, ContactMapping::Conflict) {
             reconcile.push(phone);
             continue;
         }
@@ -88,26 +92,38 @@ async fn persist_contact_observations(
             reconcile.push(phone);
         } else {
             if let Some(stored) = by_lid.filter(crate::lid_pn_cache::is_historical_mapping) {
-                let Some(live) = client.confirmed_phone_entry(&lid, &phone).await? else {
+                let ContactMapping::Owner { rank, source } = mapping else {
                     if by_phone.is_some_and(|row| {
                         row.phone_number == phone && row.updated_at == stored.updated_at
                     }) && stored.lid == lid
-                        && client.lid_pn_cache.can_restore_phone_owner(&stored).await?
+                        && cache.retired_phone_owner_checked(&phone).await?.is_none()
                     {
                         client.restore_historical_route(stored, &guard).await;
                     }
                     continue;
                 };
-                client.lid_pn_cache.add_guarded(&live, &guard).await;
+                if rank > stored.updated_at
+                    && cache.has_pending_discovery_migration(&phone, &lid).await
+                    && !cache.is_retired_phone_pair(&phone, &lid).await?
+                {
+                    confirmations.push(crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                        lid, phone, rank, source,
+                    ));
+                }
+                continue;
             }
             // An earlier batch can have saved this exact pair before its
             // final write failed. Re-enter learning to finish owed migration.
             seeds.push((lid, phone));
         }
     }
-    if !seeds.is_empty() {
+    if !seeds.is_empty() || !confirmations.is_empty() {
         client
-            .learn_lid_pn_mappings_batch_guarded(seeds, LearningSource::Other, false, &guard)
+            .learn_lid_pn_mappings_batch_guarded(
+                seeds,
+                crate::client::GuardedBatch::Contacts { confirmations },
+                &guard,
+            )
             .await
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
     }
@@ -127,10 +143,45 @@ mod tests {
 
     #[tokio::test]
     async fn contact_replay_retries_a_live_confirmation_over_historical_storage() {
+        retry_live_confirmation(ReplayCache::Local).await;
+    }
+
+    #[tokio::test]
+    async fn contact_replay_recovers_a_reverse_only_confirmation_after_a_failed_write() {
+        retry_live_confirmation(ReplayCache::ForwardEvicted).await;
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_the_newer_rank_when_one_host_write_fails() {
+        for key in ["12025550101", "100000000000102"] {
+            retry_live_confirmation(ReplayCache::FailedWrite(key)).await;
+        }
+    }
+
+    enum ReplayCache {
+        Local,
+        ForwardEvicted,
+        FailedWrite(&'static str),
+    }
+
+    async fn retry_live_confirmation(mode: ReplayCache) {
         let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
         let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         probe.fail_before_method = Some(("put_lid_mapping", failing.clone()));
-        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let config = if matches!(mode, ReplayCache::Local) {
+            crate::cache_config::CacheConfig::default()
+        } else {
+            crate::cache_config::CacheConfig::default().with_cache_stores(
+                crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+            )
+        };
+        let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::TokioRuntime),
+            config,
+        )
+        .await;
         wait_for_lid_pn_startup(&client).await;
         let backend = client.persistence_manager.backend();
         let lid = "100000000000102";
@@ -145,6 +196,12 @@ mod tests {
             })
             .await
             .unwrap();
+        if let ReplayCache::FailedWrite(key) = mode {
+            persist_contact_observations(&client, vec![(lid.into(), phone.into())])
+                .await
+                .unwrap();
+            store.fail_set_for_keys.lock().unwrap().push(key.into());
+        }
         failing.store(true, std::sync::atomic::Ordering::Release);
         assert!(
             client
@@ -153,6 +210,7 @@ mod tests {
                 .is_err()
         );
         failing.store(false, std::sync::atomic::Ordering::Release);
+        store.fail_set_for_keys.lock().unwrap().clear();
         assert!(
             client
                 .lid_pn_cache
@@ -160,6 +218,14 @@ mod tests {
                 .await
         );
         for _ in 0..2 {
+            if matches!(mode, ReplayCache::ForwardEvicted) {
+                client.lid_pn_cache.evict_forward_for_tests(phone).await;
+                assert_eq!(
+                    client.lid_pn_cache.get_phone_number(lid).await.as_deref(),
+                    Some(phone)
+                );
+                assert!(client.lid_pn_cache.get_current_lid(phone).await.is_none());
+            }
             persist_contact_observations(&client, vec![(lid.into(), phone.into())])
                 .await
                 .unwrap();
@@ -178,6 +244,84 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn historical_replay_preserves_a_newer_reverse_owner_after_restart() {
+        for (forward, reverse) in [(false, true), (true, true), (true, false)] {
+            check_reopened_owner(forward, reverse).await;
+        }
+    }
+
+    async fn check_reopened_owner(forward: bool, reverse: bool) {
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+            crate::cache_config::CacheStores::default().with_lid_pn_cache(store),
+        );
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let open = async || {
+            let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                backend.clone(),
+                Arc::new(crate::TokioRuntime),
+                config.clone(),
+            )
+            .await;
+            wait_for_lid_pn_startup(&client).await;
+            client
+        };
+        let lid = "100000000000102";
+        let phone = "12025550101";
+        let first = open().await;
+        first
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                3,
+                LearningSource::Usync,
+            ))
+            .await;
+        if !forward {
+            first.lid_pn_cache.evict_forward_for_tests(phone).await;
+        }
+        if !reverse {
+            first.lid_pn_cache.evict_reverse_for_tests(lid).await;
+        }
+        drop(first);
+        let client = open().await;
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: -1,
+                updated_at: -1,
+                learning_source: LearningSource::MigrationSyncOld.as_str().into(),
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            persist_contact_observations(&client, vec![(lid.into(), phone.into())])
+                .await
+                .unwrap();
+            let cache = &client.lid_pn_cache;
+            let expected = (3, LearningSource::Usync);
+            assert_eq!(
+                cache
+                    .get_entry_by_lid(lid)
+                    .await
+                    .map(|row| (row.created_at, row.learning_source)),
+                reverse.then_some(expected)
+            );
+            assert_eq!(
+                cache
+                    .get_entry_by_phone(phone)
+                    .await
+                    .map(|row| (row.created_at, row.learning_source)),
+                forward.then_some(expected)
+            );
+        }
     }
 
     #[tokio::test]

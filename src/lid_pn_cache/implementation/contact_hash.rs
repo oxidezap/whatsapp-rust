@@ -446,26 +446,6 @@ impl LidPnCache {
         })
     }
 
-    pub(crate) async fn contact_mapping_conflicts(
-        &self,
-        lid: &str,
-        phone: &str,
-    ) -> CacheResult<bool> {
-        let (by_lid, by_phone) = futures::future::try_join(
-            self.lid_to_entry.get_checked(lid),
-            self.pn_to_entry.get_checked(phone),
-        )
-        .await?;
-        Ok(
-            by_lid.is_some_and(|entry| entry.phone_number.as_ref() != phone)
-                || by_phone.is_some_and(|entry| {
-                    entry.lid.as_ref() != lid && !entry.is_retired_phone_observation()
-                })
-                || self.retained_phone_conflicts(lid, phone)
-                || self.retained_phone_owner_conflicts(lid, phone),
-        )
-    }
-
     /// Keep a phone observation alive with its hash entry, independently of
     /// eviction of either mapping direction.
     pub(crate) async fn revalidate_picture_phone_hint(

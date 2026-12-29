@@ -1973,29 +1973,6 @@ impl CallRegistry {
         Some(generation)
     }
 
-    /// Accept exactly the ringing generation observed before the signaling await.
-    pub fn accept_ringing_if_current(&self, call_id: &str, generation: u64) -> bool {
-        let mut ringing = self.ringing_calls();
-        let mut map = self.active_calls();
-        let Some(entry) = map
-            .get_mut(call_id)
-            .filter(|entry| entry.generation == generation)
-        else {
-            return false;
-        };
-        if !entry.session.transition_to(CallPhase::Connecting) {
-            return false;
-        }
-        ringing.remove(call_id);
-        true
-    }
-
-    /// Remove exactly the ringing generation carried by a dispatched offer.
-    pub fn reject_ringing_if_current(&self, call_id: &str, generation: u64) -> bool {
-        self.remove_generation(call_id, generation, Removal::Reject)
-            .is_some()
-    }
-
     fn new_entry(
         backend: &Arc<dyn VoipMediaBackend>,
         session: CallSession,

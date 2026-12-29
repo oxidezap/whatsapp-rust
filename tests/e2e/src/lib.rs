@@ -15,7 +15,7 @@ use wacore::net::{HttpClient, HttpRequest};
 use wacore::store::InMemoryBackend;
 use wacore::store::traits::{AppSyncStore, TcTokenEntry};
 use wacore::types::byte_roles::NctSalt;
-use wacore::types::events::{ChannelEventHandler, Event};
+use wacore::types::events::{ChannelEventHandler, Event, EventInterest, EventKind};
 use wacore_binary::node::Node;
 use whatsapp_rust::Jid;
 use whatsapp_rust::bot::Bot;
@@ -74,37 +74,32 @@ fn mock_admin_scan_qr_url() -> String {
     format!("{http_scheme}{host_port}/admin/mock-phone/scan-qr")
 }
 
-/// Spawn an in-test "phone" that watches `event_rx` for the first
-/// `Event::PairingQrCode` and POSTs the QR string to the mock-server's
-/// admin endpoint. This is the out-of-process equivalent of bartender's
-/// in-process `spawn_qr_autoresponder`. Idempotent: stops after one scan.
-fn spawn_qr_autoresponder_http(
-    event_rx: async_channel::Receiver<Arc<Event>>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let url = mock_admin_scan_qr_url();
-        let http = UreqHttpClient::new();
-        while let Ok(event) = event_rx.recv().await {
-            if let Event::PairingQrCode(qr) = &*event {
-                let req = HttpRequest::post(url.clone()).with_body(qr.code.as_bytes().to_vec());
-                match http.execute(req).await {
-                    Ok(resp) if (200..300).contains(&resp.status_code) => return,
-                    Ok(resp) => {
-                        eprintln!(
-                            "qr-autoresponder: admin POST returned status {}: {}",
-                            resp.status_code,
-                            String::from_utf8_lossy(&resp.body)
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        eprintln!("qr-autoresponder: admin POST transport error: {e}");
-                        return;
-                    }
-                }
-            }
+pub fn is_last_history_chunk(event: &Event) -> bool {
+    matches!(event, Event::HistorySync(sync)
+        if sync.sync_type() == wa::history_sync::HistorySyncType::NON_BLOCKING_DATA as i32)
+}
+
+async fn pair_and_wait_for_history(
+    events: async_channel::Receiver<Arc<Event>>,
+) -> anyhow::Result<()> {
+    loop {
+        let event = events.recv().await?;
+        if let Event::PairingQrCode(qr) = &*event {
+            let req =
+                HttpRequest::post(mock_admin_scan_qr_url()).with_body(qr.code.as_bytes().to_vec());
+            let response = UreqHttpClient::new().execute(req).await?;
+            anyhow::ensure!(
+                (200..300).contains(&response.status_code),
+                "QR scan returned HTTP {}",
+                response.status_code
+            );
+            break;
         }
-    })
+    }
+    // Login and the offline drain can finish before Bartender sends its final
+    // chunk. It must arrive before a reconnect can start a new history batch.
+    while !is_last_history_chunk(events.recv().await?.as_ref()) {}
+    Ok(())
 }
 
 pub fn unique_push_name(prefix: &str) -> String {
@@ -290,30 +285,30 @@ impl TestClient {
         }
         client.subscribe_handler(event_handler.clone()).detach();
 
-        // The mock server no longer auto-pairs (legacy timer is off by
-        // default). Spawn an out-of-process "phone" that POSTs the first
-        // QR this client emits to the admin endpoint, mirroring the
-        // in-process autoresponder used by bartender's own e2e suite.
-        // Uses its own ChannelEventHandler because async_channel is MPMC:
-        // sharing event_rx would steal events from wait_for_event below.
+        // Keep pairing events available to tests on the main receiver.
         let (qr_handler, qr_rx) = ChannelEventHandler::new();
-        client.subscribe_handler(qr_handler).detach();
-        let _qr_responder = spawn_qr_autoresponder_http(qr_rx);
+        let _pairing = client.subscribe(
+            EventInterest::of(&[EventKind::PairingQrCode, EventKind::HistorySync]),
+            qr_handler,
+        );
 
         let run_handle = bot.spawn();
 
-        // Readiness gate: `wait_for_session_ready` resolves on the canonical
-        // `is_ready` signal (`dispatch_connected`, after the critical sync) via
-        // a notifier, so it does not race event arrival order or fall back to an
-        // orthogonal signal — the earlier flake, where a fixed 30s wait for
-        // `Connected` timed out under CI load. PairSuccess/Connected still land
-        // in the bounded `event_rx`; the predicate-filtered `wait_for_event`
-        // discards them.
         let startup = async {
-            client
-                .wait_for_session_ready(tokio::time::Duration::from_secs(60))
-                .await
-                .context("client did not become ready after pairing")?;
+            let timeout = tokio::time::Duration::from_secs(60);
+            tokio::try_join!(
+                async {
+                    tokio::time::timeout(timeout, pair_and_wait_for_history(qr_rx))
+                        .await
+                        .context("pairing or initial history timed out")?
+                },
+                async {
+                    client
+                        .wait_for_session_ready(timeout)
+                        .await
+                        .context("client did not become ready after pairing")
+                },
+            )?;
             // Ready/offline-sync completion does not wait for key publication.
             // A new companion cannot receive its first peer message until the
             // server acknowledges this upload. Check state, not elapsed time.
@@ -661,19 +656,19 @@ impl TestClient {
     }
 
     /// Wait for both login and Bartender's last primary history chunk.
-    pub async fn reconnect_and_wait(&mut self) -> anyhow::Result<()> {
-        use wa::history_sync::HistorySyncType::NON_BLOCKING_DATA;
+    pub async fn reconnect_and_wait(&mut self) -> anyhow::Result<Arc<Event>> {
         while self.event_rx.try_recv().is_ok() {}
         self.client.reconnect_immediately().await;
         // Connected can precede the primary session refresh. Sending a
         // companion copy during that refresh can reject the whole fanout.
-        let (mut online, mut synced) = (false, false);
-        self.wait_for_event(10, |event| {
-            online |= matches!(event, Event::Connected(_));
-            synced |= matches!(event, Event::HistorySync(sync) if sync.sync_type() == NON_BLOCKING_DATA as i32);
-            online && synced
-        }).await?;
-        Ok(())
+        let timeout = tokio::time::Duration::from_secs(10);
+        tokio::time::timeout(timeout, async {
+            let history = self.wait_for_event(10, is_last_history_chunk).await?;
+            self.client.wait_for_session_ready(timeout).await?;
+            Ok(history)
+        })
+        .await
+        .context("reconnect did not finish login and history")?
     }
 
     /// Model the primary separately from this companion's socket.

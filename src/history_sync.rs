@@ -1132,7 +1132,6 @@ impl Client {
                     self.learn_lid_pn_mappings_batch(
                         pairs,
                         crate::lid_pn_cache::LearningSource::Other,
-                        false,
                     )
                     .await;
                 }
