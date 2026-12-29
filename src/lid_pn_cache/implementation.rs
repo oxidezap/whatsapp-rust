@@ -636,8 +636,7 @@ impl LidPnCache {
     /// The cache holds `Arc<CachedMapping>`; return the LID user as an (inline for
     /// typical ~15-digit LIDs) `CompactString` instead of deep-cloning a `String`.
     pub async fn get_current_lid(&self, phone: &str) -> Option<CompactString> {
-        self.pn_to_entry
-            .get(phone)
+        self.phone_entry(phone)
             .await
             .filter(|entry| !entry.is_retired_phone_observation())
             .map(|e| CompactString::from(&*e.lid))
@@ -664,8 +663,7 @@ impl LidPnCache {
         phone: &str,
     ) -> Option<(CompactString, bool, bool)> {
         let entry = self
-            .pn_to_entry
-            .get(phone)
+            .phone_entry(phone)
             .await
             .filter(|entry| !entry.is_retired_phone_observation())?;
         let (persisted, value_pending) = match &self.persisted {
@@ -908,8 +906,7 @@ impl LidPnCache {
 
     /// Get the full entry for a phone number.
     pub async fn get_entry_by_phone(&self, phone: &str) -> Option<LidPnEntry> {
-        self.pn_to_entry
-            .get(phone)
+        self.phone_entry(phone)
             .await
             .filter(|entry| !entry.is_retired_phone_observation())
             .map(|entry| entry.to_entry())

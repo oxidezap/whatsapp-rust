@@ -10,6 +10,7 @@ use wacore::store::error::{Result as StoreResult, StoreError};
 pub(crate) enum DurablePhoneMatch {
     Stored(LidPnMappingEntry),
     Live(Arc<str>),
+    RejectedHistorical,
     Missing,
     Unsettled,
 }
@@ -84,11 +85,13 @@ impl Client {
             }
             PicturePhoneOwner::Durable => (None, true),
         };
-        if prefer_durable
-            && let Some(mapping) = mapping
-            && cache.can_restore_phone_owner(&mapping).await?
-        {
-            return Ok(DurablePhoneMatch::Stored(mapping));
+        if prefer_durable && let Some(mapping) = mapping {
+            if cache.can_restore_phone_owner(&mapping).await? {
+                return Ok(DurablePhoneMatch::Stored(mapping));
+            }
+            if cached.is_none() && crate::lid_pn_cache::is_historical_mapping(&mapping) {
+                return Ok(DurablePhoneMatch::RejectedHistorical);
+            }
         }
         Ok(cached.map_or(DurablePhoneMatch::Missing, DurablePhoneMatch::Live))
     }
@@ -321,7 +324,7 @@ impl Client {
                 entry.lid
             }
             DurablePhoneMatch::Live(lid) => lid,
-            DurablePhoneMatch::Missing => return Ok(None),
+            DurablePhoneMatch::Missing | DurablePhoneMatch::RejectedHistorical => return Ok(None),
             DurablePhoneMatch::Unsettled => return Err(()),
         };
         if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {

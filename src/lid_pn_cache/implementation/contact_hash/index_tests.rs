@@ -2,6 +2,53 @@ use super::*;
 use crate::lid_pn_cache::LearningSource;
 
 #[tokio::test]
+async fn a_host_read_failure_cannot_keep_the_former_phone_active() {
+    let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+    let cache = LidPnCache::with_config(
+        &crate::cache_config::CacheConfig::default().lid_pn_cache,
+        Some(store.clone()),
+    );
+    let lid = "100000000000101";
+    let old = "12025550101";
+    let new = "12025550102";
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            old,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    let moved = LidPnEntry::with_timestamp(lid, new, 2, LearningSource::Usync);
+    cache.add(&moved).await;
+    let stale = CachedMapping::new(
+        LidPnEntry::with_timestamp(lid, old, 1, LearningSource::Usync),
+        0,
+        None,
+        None,
+    );
+    cache
+        .pn_to_entry
+        .try_insert(old.into(), Arc::new(stale))
+        .await
+        .unwrap();
+    let current = cache.lid_to_entry.get(lid).await.unwrap();
+    {
+        let _guard = cache.lock_mutation().await;
+        store.fail_get.store(true, Ordering::Release);
+        cache.retire_forward_confirmation(&current, old).await;
+        store.fail_get.store(false, Ordering::Release);
+    }
+    for _ in 0..2 {
+        assert!(cache.get_current_lid(old).await.is_none());
+        assert!(cache.get_current_lid_and_persisted(old).await.is_none());
+        assert!(cache.get_entry_by_phone(old).await.is_none());
+        assert_eq!(cache.get_current_lid(new).await.as_deref(), Some(lid));
+        cache.add(&moved).await;
+    }
+}
+
+#[tokio::test]
 async fn retirement_cannot_replace_a_host_owner_after_a_read_error() {
     use crate::test_utils::FailingCacheStore;
     let store = Arc::new(FailingCacheStore::default());

@@ -1,11 +1,34 @@
 use super::*;
 
 impl LidPnCache {
+    pub(in super::super) fn phone_entry<'a>(
+        &'a self,
+        phone: &'a str,
+    ) -> impl Future<Output = Option<Arc<CachedMapping>>> + 'a {
+        use futures::future::Either;
+        if !self.pn_to_entry.is_custom() {
+            return Either::Left(self.pn_to_entry.get(phone));
+        }
+        Either::Right(Box::pin(async move {
+            let entry = self.pn_to_entry.get(phone).await?;
+            // A host read failure can prevent retirement after the reverse
+            // write succeeds. Only mark this decoded copy, never another owner's row.
+            if !entry.is_retired_phone_observation()
+                && let Some(reverse) = self.lid_to_entry.get_checked(&*entry.lid).await.ok()?
+                && reverse.phone_number.as_ref() != phone
+                && reverse.created_at >= entry.created_at
+            {
+                entry.retire_phone_observation();
+            }
+            Some(entry)
+        }))
+    }
+
     pub(crate) async fn phone_routing_evidence(
         &self,
         phone: &str,
     ) -> (Option<LidPnEntry>, Option<(Arc<str>, i64)>) {
-        match self.pn_to_entry.get(phone).await {
+        match self.phone_entry(phone).await {
             Some(entry) if entry.is_retired_phone_observation() => {
                 (None, Some((entry.lid.clone(), entry.created_at)))
             }
@@ -56,7 +79,7 @@ impl LidPnCache {
     }
 
     pub(super) async fn retired_phone_evidence(&self, phone: &str) -> Option<(Arc<str>, i64)> {
-        let entry = match self.pn_to_entry.get(phone).await {
+        let entry = match self.phone_entry(phone).await {
             Some(row) => row,
             None => self.device_phone_entry(phone).await?,
         };
