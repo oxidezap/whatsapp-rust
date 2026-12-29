@@ -1,6 +1,4 @@
-use super::{
-    CachedMapping, LearningSource, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite,
-};
+use super::{CachedMapping, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -592,7 +590,7 @@ impl LidPnCache {
                 phone,
                 at.map(|at| LivePhoneObservation {
                     at,
-                    source: LearningSource::Usync,
+                    source: super::LearningSource::Usync,
                 }),
             )
         });

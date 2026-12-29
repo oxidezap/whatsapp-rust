@@ -373,6 +373,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_durable_phone_winner_preserves_the_other_phones_exclusions() {
+        use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
+        use wacore::store::traits::LidPnMappingEntry;
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let backend = client.persistence_manager.backend();
+        let winner = "12025550102";
+        let historical = ["12025550101", "12025550103"];
+        for (lid, phone, rank, source) in [
+            (
+                "100000000000101",
+                historical[0],
+                -1,
+                LearningSource::MigrationSyncOld,
+            ),
+            ("100000000000102", winner, 2, LearningSource::Usync),
+            (
+                "100000000000103",
+                historical[1],
+                -1,
+                LearningSource::BlocklistInactive,
+            ),
+        ] {
+            backend
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: phone.into(),
+                    created_at: rank,
+                    updated_at: rank,
+                    learning_source: source.as_str().into(),
+                })
+                .await
+                .unwrap();
+        }
+        let mut rejected = Vec::new();
+        let result = read_durable_phone_candidates(
+            &client,
+            vec![
+                historical[1].into(),
+                winner.into(),
+                historical[0].into(),
+                historical[1].into(),
+            ],
+            &mut rejected,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, DurableHashMatch::Unique{lid,phone:Some(number)} if lid == "100000000000102" && number == winner)
+        );
+        assert_eq!(rejected, historical);
+    }
+
+    #[tokio::test]
     async fn a_retired_durable_phone_does_not_make_the_other_alias_ambiguous() {
         use crate::lid_pn_cache::{LearningSource, LidPnEntry};
         use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
