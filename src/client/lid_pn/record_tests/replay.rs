@@ -186,15 +186,21 @@ async fn an_evicted_retry_reports_cache_failure_before_downgrading_the_owner() {
     ));
 }
 
-struct StalledWrite;
+#[derive(Default)]
+struct StalledWrite(std::sync::atomic::AtomicUsize);
 
 #[async_trait::async_trait]
 impl CacheStore for StalledWrite {
     async fn get(&self, _: &str, _: &str) -> CacheResult<Option<Vec<u8>>> {
         Ok(None)
     }
-    async fn set(&self, _: &str, _: &str, _: &[u8], _: Option<Duration>) -> CacheResult<()> {
-        std::future::pending().await
+    async fn set(&self, _: &str, key: &str, _: &[u8], _: Option<Duration>) -> CacheResult<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        if key == PHONE {
+            std::future::pending().await
+        } else {
+            Ok(())
+        }
     }
     async fn delete(&self, _: &str, _: &str) -> CacheResult<()> {
         Ok(())
@@ -206,9 +212,10 @@ impl CacheStore for StalledWrite {
 
 #[tokio::test(start_paused = true)]
 async fn device_recovery_bounds_host_writes_and_releases_the_mapping_lock() {
+    let store = Arc::new(StalledWrite::default());
     let client = configured(
         CacheConfig::default()
-            .with_cache_stores(CacheStores::default().with_lid_pn_cache(Arc::new(StalledWrite))),
+            .with_cache_stores(CacheStores::default().with_lid_pn_cache(store.clone())),
     )
     .await;
     client
@@ -233,7 +240,8 @@ async fn device_recovery_bounds_host_writes_and_releases_the_mapping_lock() {
         )
         .await
         .unwrap();
-        assert!(res.is_err());
+        assert_eq!(store.0.load(Ordering::Relaxed), 0);
+        assert_eq!(res.unwrap().as_deref(), Some(FIRST));
         assert!(client.lid_pn_cache.try_lock_mutation().is_some());
         assert!(client.lid_pn_cache.mutation_generation().is_multiple_of(2));
     }

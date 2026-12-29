@@ -1710,22 +1710,6 @@ struct DmRepairAddressing {
     has_peer: bool,
 }
 
-fn dm_repair_peer(addressed: &DmSentFanout) -> Option<DmOriginalPeer> {
-    let addressing = addressed.devices.signal_addressing()?;
-    let signals = addressing
-        .encryption()
-        .get(..addressed.devices.recipient_devices().len())?;
-    let (first, rest) = signals.split_first()?;
-    rest.iter()
-        .all(|signal| same_dm_peer(signal, first))
-        .then(|| DmOriginalPeer {
-            address: first.to_non_ad(),
-            primary: addressed.primary.as_ref().and_then(|identity| {
-                Some((identity.key.as_ref().try_into().ok()?, identity.epoch))
-            }),
-        })
-}
-
 fn same_dm_peer(left: &Jid, right: &Jid) -> bool {
     left.user == right.user && left.server.user_server() == right.server.user_server()
 }
@@ -4433,18 +4417,23 @@ impl Client {
                 .persistence_manager
                 .get_device_snapshot_and_account_revision();
             let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
+            let original_peer = addressed.original_peer();
             let mut cold_outcome = if chat.server.is_pn_family() {
                 match self.scoped_dm_forward_lid(chat, &scope).await.ok()? {
-                    Ok(Some(lid)) => match Box::pin(self.resolve_cached_dm_lid(chat, &lid, &scope))
-                        .await
-                        .ok()?
+                    Ok(lid) => match Box::pin(self.resolve_dm_repair_lid(
+                        chat,
+                        lid.as_deref(),
+                        original_peer.as_ref(),
+                        &scope,
+                    ))
+                    .await
+                    .ok()?
                     {
                         Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => {
                             return None;
                         }
                         evidence => evidence,
                     },
-                    Ok(None) => None,
                     Err(_) => {
                         return self
                             .resolve_own_dm_repair_devices(
@@ -4509,7 +4498,6 @@ impl Client {
                 }
                 recipient_bare = refreshed_bare;
             };
-            let original_peer = dm_repair_peer(addressed);
             let upgrade = if !matches!(cold_outcome, Some(ColdLidOutcome::NativePhone(_)))
                 && let Some(original) = &original_peer
                 && original.address.server.is_pn_family()

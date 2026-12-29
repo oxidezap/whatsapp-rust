@@ -550,7 +550,7 @@ async fn recovered_contact_uses_the_replacement_connections_completed_drain() {
 }
 
 #[tokio::test]
-async fn failed_device_route_publication_keeps_the_phone_hint_until_recovery() {
+async fn failed_device_owner_read_keeps_the_phone_hint_until_recovery() {
     let store = Arc::new(crate::test_utils::FailingCacheStore::default());
     let config = crate::cache_config::CacheConfig::default().with_cache_stores(
         crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
@@ -582,21 +582,19 @@ async fn failed_device_route_publication_keeps_the_phone_hint_until_recovery() {
         let guard = cache.lock_mutation().await;
         cache.remember_unresolved_phone(phone.into(), &guard).await;
     }
-    store.fail_set.store(true, Ordering::Relaxed);
-    assert_eq!(
-        client.resolve_device_contact_hash(hash).await.as_deref(),
-        Some(lid)
-    );
+    store.fail_get.store(true, Ordering::Relaxed);
+    assert!(client.resolve_device_contact_hash(hash).await.is_none());
     assert!(cache.lid_for_contact_hash(hash).await.is_none());
     assert_eq!(
         cache.unresolved_phone_for_hash(hash).await.as_deref(),
         Some(phone)
     );
-    store.fail_set.store(false, Ordering::Relaxed);
+    store.fail_get.store(false, Ordering::Relaxed);
     assert_eq!(
         client.resolve_device_contact_hash(hash).await.as_deref(),
         Some(lid)
     );
+    assert_eq!(store.set_calls.load(Ordering::Relaxed), 0);
     assert!(cache.unresolved_phone_for_hash(hash).await.is_none());
     assert_eq!(cache.lid_for_contact_hash(hash).await.as_deref(), Some(lid));
 }

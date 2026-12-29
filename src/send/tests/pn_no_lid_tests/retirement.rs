@@ -1,6 +1,129 @@
 use super::*;
 
 #[tokio::test]
+async fn migrated_repair_rechecks_the_original_phone_before_refreshing_companions() {
+    let (client, transport, phone) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &phone).await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLidMigrated(true))
+        .await;
+    let companion = phone.with_device(2);
+    crate::test_utils::seed_peer_session(&client, &companion).await;
+    crate::test_utils::seed_adv_primary(&client, &phone).await;
+    let own = Jid::pn(OWN_PN);
+    let repair = tokio::spawn({
+        let client = client.clone();
+        let phone = phone.clone();
+        let own = own.clone();
+        async move {
+            let lid = Jid::lid(OWN_LID);
+            let devices =
+                wacore::send::ResolvedDmDevices::new(vec![phone.clone()], &own, Some(&lid));
+            assert!(
+                devices
+                    .signal_addressing_or_init(
+                        client.dm_signal_addressing(vec![phone.clone()]).await
+                    )
+                    .is_ok()
+            );
+            let addressed = DmSentFanout {
+                devices: Arc::new(devices),
+                primary: None,
+            };
+            client
+                .resolve_missing_dm_devices(
+                    &phone,
+                    &own,
+                    Some(&lid),
+                    "REPAIR-PHONE",
+                    &addressed,
+                    &[],
+                )
+                .await
+        }
+    });
+    let query = request_id_of(&transport, 0).await;
+    let first = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    assert!(
+        first
+            .get()
+            .get_optional_child("usync")
+            .unwrap()
+            .get_optional_child("query")
+            .unwrap()
+            .get_optional_child("lid")
+            .is_some()
+    );
+    crate::test_utils::answer_iq(&client, &query, &lid_answer(&query, &phone, None)).await;
+    for (i, subject, device) in [(1, &own, None), (2, &phone, Some(2))] {
+        let (id, requested) = dm_roster_query_at(&transport, i).await;
+        assert_eq!(&requested, subject);
+        crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(subject, device)).await;
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.recipient, phone);
+    assert_eq!(result.uncovered, [companion]);
+    assert_eq!(
+        result.cold_outcome,
+        Some(ColdLidOutcome::NativePhone(PEER_LID.into()))
+    );
+}
+
+#[tokio::test]
+async fn historical_owner_restores_lid_session_routing_without_migration() {
+    let (client, transport, phone) = pn_recipient_client(false).await;
+    let lid = Jid::lid(PEER_LID);
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+            lid: PEER_LID.into(),
+            phone_number: PEER_PN.into(),
+            created_at: -1,
+            updated_at: -1,
+            learning_source: crate::lid_pn_cache::LearningSource::MigrationSyncOld
+                .as_str()
+                .into(),
+        })
+        .await
+        .unwrap();
+    crate::test_utils::seed_peer_session(&client, &lid).await;
+    for _ in 0..2 {
+        client.lid_pn_cache.clear().await;
+        let (snapshot, revision) = client
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        client
+            .resolve_cold_lid_for_dm_send(&phone, &snapshot, revision)
+            .await
+            .unwrap();
+        assert_eq!(client.resolve_dm_wire_jid(&phone).await, phone);
+        assert_eq!(client.resolve_encryption_jid(&phone).await, lid);
+        assert!(
+            !client
+                .lid_pn_cache
+                .has_pending_discovery_migration(PEER_PN, PEER_LID)
+                .await
+        );
+        assert!(backend.get_devices(PEER_PN).await.unwrap().is_some());
+        assert_eq!(
+            backend
+                .get_lid_mapping(PEER_LID)
+                .await
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            -1
+        );
+    }
+    assert_eq!(transport.sent_count(), 0);
+}
+
+#[tokio::test]
 async fn migrated_dm_uses_only_the_native_session_after_an_empty_live_reply() {
     let (client, transport, phone) = pn_recipient_client(false).await;
     retire_peer_alias(&client, &phone).await;

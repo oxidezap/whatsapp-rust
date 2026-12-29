@@ -1,6 +1,21 @@
 use super::*;
 
 impl LidPnCache {
+    pub(crate) async fn restore_device_route(
+        &self,
+        entry: &LidPnEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        // Recovery can be cancelled at any await. A host store can complete
+        // a submitted write after cancellation, so only publish its local route.
+        if self.has_custom_store() {
+            let row = Arc::new(CachedMapping::new(entry.clone(), 0, None, None));
+            self.remember_hydrated_phone(&row).await;
+        } else {
+            self.restore_guarded(entry, guard).await;
+        }
+    }
+
     pub(crate) async fn remember_unresolved_phone(
         &self,
         phone: Arc<str>,

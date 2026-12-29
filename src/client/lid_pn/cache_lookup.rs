@@ -317,7 +317,7 @@ impl Client {
             DurablePhoneMatch::Stored(mut row) => {
                 row.created_at = row.updated_at;
                 let entry = mapping_to_entry(row);
-                cache.restore_guarded(&entry, &guard).await;
+                cache.restore_device_route(&entry, &guard).await;
                 cache
                     .forget_unresolved_phone(phone, &entry.lid, &guard)
                     .await;
@@ -372,11 +372,24 @@ impl Client {
         let (entry, work) = if let Some(live) = retry {
             self.lid_pn_cache.add_guarded(&live, guard).await;
             (live, MigrationWork::Full)
-        } else if crate::lid_pn_cache::is_historical_mapping(&row) {
-            return RecordOutcome::Skipped;
         } else {
+            let historical = crate::lid_pn_cache::is_historical_mapping(&row);
             row.created_at = row.updated_at;
             let entry = mapping_to_entry(row);
+            // A promoted alias can select an existing LID session, as at
+            // startup, but cannot authorize moving a phone's device roster.
+            if historical {
+                let cache = &self.lid_pn_cache;
+                if cache
+                    .retired_phone_owner(&entry.phone_number)
+                    .await
+                    .is_none()
+                {
+                    cache.restore_guarded(&entry, guard).await;
+                    cache.mark_persisted(&entry.phone_number, &entry.lid).await;
+                }
+                return RecordOutcome::Skipped;
+            }
             self.lid_pn_cache.restore_guarded(&entry, guard).await;
             (entry, MigrationWork::MigrationOnly)
         };

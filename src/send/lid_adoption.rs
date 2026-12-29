@@ -23,7 +23,58 @@ enum NativePhonePrecedence {
     Adopt(String),
 }
 
+impl DmSentFanout {
+    pub(super) fn original_peer(&self) -> Option<DmOriginalPeer> {
+        let addressing = self.devices.signal_addressing()?;
+        let signals = addressing
+            .encryption()
+            .get(..self.devices.recipient_devices().len())?;
+        let (first, rest) = signals.split_first()?;
+        rest.iter()
+            .all(|signal| same_dm_peer(signal, first))
+            .then(|| DmOriginalPeer {
+                address: first.to_non_ad(),
+                primary: self.primary.as_ref().and_then(|identity| {
+                    Some((identity.key.as_ref().try_into().ok()?, identity.epoch))
+                }),
+            })
+    }
+}
+
 impl Client {
+    pub(super) async fn resolve_dm_repair_lid(
+        &self,
+        chat: &Jid,
+        candidate: Option<&str>,
+        original: Option<&DmOriginalPeer>,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        let outcome = match candidate {
+            Some(lid) => self.resolve_cached_dm_lid(chat, lid, scope).await?,
+            None => None,
+        };
+        // Migration permits a retired alias for a new chat, but cannot change
+        // the Signal peer of a phone-addressed retransmission.
+        if !original.is_some_and(|peer| same_dm_peer(&peer.address, chat)) {
+            return Ok(outcome);
+        }
+        match (&outcome, candidate) {
+            (Some(ColdLidOutcome::RetiredAlias(lid)), _) => {
+                self.query_dm_phone(chat, scope, Some(lid)).await
+            }
+            (_, None) => {
+                let retired = self
+                    .race_cold_lid_read(scope, self.lid_pn_cache.retired_phone_owner(&chat.user))
+                    .await?;
+                match retired {
+                    Some(lid) => self.query_dm_phone(chat, scope, Some(&lid)).await,
+                    None => Ok(None),
+                }
+            }
+            _ => Ok(outcome),
+        }
+    }
+
     /// PN-to-LID resolution for one DM send. Outlined from
     /// `send_dm_branch` so the cold path's locals do not live across
     /// the whole send state machine.

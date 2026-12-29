@@ -88,10 +88,16 @@ async fn persist_contact_observations(
             || by_phone.as_ref().is_some_and(|row| row.lid != lid)
         {
             reconcile.push(phone);
-        } else if !by_lid
-            .as_ref()
-            .is_some_and(crate::lid_pn_cache::is_historical_mapping)
-        {
+        } else {
+            if by_lid
+                .as_ref()
+                .is_some_and(crate::lid_pn_cache::is_historical_mapping)
+            {
+                let Some(live) = client.confirmed_phone_entry(&lid, &phone).await? else {
+                    continue;
+                };
+                client.lid_pn_cache.add_guarded(&live, &guard).await;
+            }
             // An earlier batch can have saved this exact pair before its
             // final write failed. Re-enter learning to finish owed migration.
             seeds.push((lid, phone));
@@ -116,6 +122,61 @@ mod tests {
     use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
     use wacore::appstate_sync::AppStateMutationPersistence;
     use wacore::store::traits::LidPnMappingEntry;
+
+    #[tokio::test]
+    async fn contact_replay_retries_a_live_confirmation_over_historical_storage() {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        probe.fail_before_method = Some(("put_lid_mapping", failing.clone()));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        wait_for_lid_pn_startup(&client).await;
+        let backend = client.persistence_manager.backend();
+        let lid = "100000000000102";
+        let phone = "12025550101";
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: -1,
+                updated_at: -1,
+                learning_source: LearningSource::MigrationSyncOld.as_str().into(),
+            })
+            .await
+            .unwrap();
+        failing.store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            client
+                .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+                .await
+                .is_err()
+        );
+        failing.store(false, std::sync::atomic::Ordering::Release);
+        assert!(
+            client
+                .lid_pn_cache
+                .has_pending_discovery_migration(phone, lid)
+                .await
+        );
+        for _ in 0..2 {
+            persist_contact_observations(&client, vec![(lid.into(), phone.into())])
+                .await
+                .unwrap();
+            let stored = backend.get_lid_mapping(lid).await.unwrap().unwrap();
+            assert_eq!(stored.learning_source, LearningSource::Usync.as_str());
+            assert!(stored.updated_at > 0);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while client
+                .lid_pn_cache
+                .has_pending_discovery_migration(phone, lid)
+                .await
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn replay_of_a_promoted_historical_alias_preserves_its_rank() {
