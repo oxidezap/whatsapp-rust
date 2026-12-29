@@ -106,6 +106,87 @@ impl CacheStore for HostMappings {
 mod retirement;
 
 #[tokio::test]
+async fn fresh_confirmation_repairs_a_suppressed_phone_after_host_recovery() {
+    for restart in [false, true] {
+        let host = Arc::new(HostMappings::default());
+        let client = host.open().await;
+        let cache = &client.lid_pn_cache;
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                PHONE,
+                1,
+                LearningSource::Usync,
+            ))
+            .await;
+        host.store
+            .fail_set_for_keys
+            .lock()
+            .unwrap()
+            .push(PHONE.to_owned());
+        host.store.fail_delete.store(true, Ordering::Release);
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                OTHER,
+                2,
+                LearningSource::Usync,
+            ))
+            .await;
+        host.store.fail_set_for_keys.lock().unwrap().clear();
+        host.store.fail_delete.store(false, Ordering::Release);
+        let recovered = if restart { host.open().await } else { client };
+        assert!(
+            recovered
+                .lid_pn_cache
+                .get_current_lid(PHONE)
+                .await
+                .is_none()
+        );
+        for _ in 0..2 {
+            recovered
+                .add_lid_pn_mapping(NEXT, PHONE, LearningSource::Usync)
+                .await
+                .unwrap();
+            assert_eq!(
+                recovered
+                    .lid_pn_cache
+                    .get_current_lid(PHONE)
+                    .await
+                    .as_deref(),
+                Some(NEXT)
+            );
+            assert_eq!(
+                recovered
+                    .persistence_manager
+                    .backend()
+                    .get_pn_mapping(PHONE)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .lid,
+                NEXT
+            );
+            assert!(
+                !recovered
+                    .lid_pn_cache
+                    .has_pending_discovery_migration(PHONE, NEXT)
+                    .await
+            );
+        }
+        assert_eq!(
+            host.open()
+                .await
+                .lid_pn_cache
+                .get_current_lid(PHONE)
+                .await
+                .as_deref(),
+            Some(NEXT)
+        );
+    }
+}
+
+#[tokio::test]
 async fn host_move_survives_alternating_read_failures_and_restart() {
     let host = Arc::new(HostMappings::default());
     let client = host.open().await;

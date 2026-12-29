@@ -227,6 +227,7 @@ impl Client {
 
         if write {
             let discovery = current_lid.is_none()
+                && !(fresh_authority && self.lid_pn_cache.phone_is_suppressed(phone_number))
                 && match self
                     .lid_pn_cache
                     .retired_phone_owner_checked(phone_number)

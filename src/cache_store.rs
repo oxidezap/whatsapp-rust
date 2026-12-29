@@ -621,6 +621,11 @@ where
 }
 
 impl<K, V> TypedCache<K, V> {
+    pub(crate) fn is_key_suppressed(&self, key: &str) -> bool {
+        matches!(&self.inner, Inner::Custom { store, namespace, .. }
+            if suppressed_is_suppressed(store, namespace, key))
+    }
+
     /// Mark a custom-store key suppressed: reads miss until a
     /// confirmed set or delete for the key lands. No-op for the
     /// in-process backend, whose operations cannot fail this way.

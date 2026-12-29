@@ -3,13 +3,24 @@ use super::retirement::RetirementQuery;
 use super::*;
 use wacore::store::error::Result as StoreResult;
 
+enum PhoneLookup<'a> {
+    Confirm(&'a str),
+    Check(Option<&'a str>),
+}
+
 impl LidPnCache {
+    pub(crate) fn phone_is_suppressed(&self, phone: &str) -> bool {
+        self.pn_to_entry.is_key_suppressed(phone)
+    }
+
     pub(crate) async fn phone_routing_evidence(
         &self,
         phone: &str,
         lid: &str,
     ) -> StoreResult<(Option<LidPnEntry>, Option<(Arc<str>, i64)>)> {
-        let (active, retired) = self.phone_evidence(phone, Some(lid)).await?;
+        let (active, retired) = self
+            .phone_evidence(phone, PhoneLookup::Confirm(lid))
+            .await?;
         Ok((active.map(|entry| entry.to_entry()), retired))
     }
 
@@ -67,18 +78,27 @@ impl LidPnCache {
         phone: &str,
         lid: Option<&str>,
     ) -> StoreResult<Option<(Arc<str>, i64)>> {
-        Ok(self.phone_evidence(phone, lid).await?.1)
+        Ok(self.phone_evidence(phone, PhoneLookup::Check(lid)).await?.1)
     }
 
     async fn phone_evidence(
         &self,
         phone: &str,
-        lid: Option<&str>,
+        lookup: PhoneLookup<'_>,
     ) -> StoreResult<(Option<Arc<CachedMapping>>, Option<(Arc<str>, i64)>)> {
-        let entry = self
-            .phone_entry_checked(phone)
-            .await
-            .map_err(alias_cache_read_error)?;
+        // A fresh confirmation can replace suppressed bytes. Other callers
+        // must still see a failed read until that write succeeds.
+        let (lid, suppressed) = match lookup {
+            PhoneLookup::Confirm(lid) => (Some(lid), self.phone_is_suppressed(phone)),
+            PhoneLookup::Check(lid) => (lid, false),
+        };
+        let entry = if suppressed {
+            None
+        } else {
+            self.phone_entry_checked(phone)
+                .await
+                .map_err(alias_cache_read_error)?
+        };
         // Another LID can own this number while the requested pair still
         // has a higher retirement rank. A fresh claim must outrank both.
         let retired = match entry.as_deref() {
@@ -174,6 +194,7 @@ impl LidPnCache {
                 && self.pn_to_entry.try_invalidate(phone).await.is_err()
             {
                 self.pn_to_entry.suppress_key(phone);
+                self.save_retirement(retired.clone()).await;
             }
             self.remember_hydrated_phone(&retired).await;
             if let Some(topology) = self.topology.get() {
