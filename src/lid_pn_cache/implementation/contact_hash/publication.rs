@@ -74,7 +74,11 @@ impl LidPnCache {
         phone: &str,
         lid: Option<&str>,
     ) -> StoreResult<Option<(Arc<str>, i64)>> {
-        let entry = match self.phone_entry(phone).await {
+        let entry = match self
+            .phone_entry(phone)
+            .await
+            .filter(|row| lid.is_none_or(|lid| row.lid.as_ref() == lid))
+        {
             Some(row) => Some(row),
             None => self
                 .retained_retirement(phone, lid, i64::MIN)

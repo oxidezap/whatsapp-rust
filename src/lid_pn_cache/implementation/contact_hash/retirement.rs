@@ -31,6 +31,7 @@ impl LidPnCache {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|aux| aux.host_runtime.clone());
+        let work = std::pin::pin!(work);
         match runtime {
             Some(runtime) => timeout(&*runtime, budget, work).await.ok(),
             None => work.now_or_never(),
@@ -41,10 +42,11 @@ impl LidPnCache {
     // former owner also needs an independent exclusion if that row survives.
     pub(super) async fn save_retirement(&self, row: Arc<CachedMapping>) {
         let phone = &row.phone_number;
-        futures::join!(
+        futures::future::join(
             self.write_marker(marker_key(phone, Some(&row.lid)).into(), &row),
             self.write_marker(marker_key(phone, None).into(), &row),
-        );
+        )
+        .await;
     }
 
     async fn write_marker(&self, key: Arc<str>, row: &Arc<CachedMapping>) {
@@ -72,12 +74,8 @@ impl LidPnCache {
         }
     }
 
-    async fn read_marker(
-        &self,
-        phone: &str,
-        lid: Option<&str>,
-    ) -> CacheResult<Option<Arc<CachedMapping>>> {
-        let key = marker_key(phone, lid);
+    async fn read_marker(&self, key: Option<String>) -> CacheResult<Option<Arc<CachedMapping>>> {
+        let Some(key) = key else { return Ok(None) };
         self.marker_io(MARKER_BUDGET, self.pn_to_entry.get_checked(key.as_str()))
             .await
             .ok_or_else(|| {
@@ -111,26 +109,31 @@ impl LidPnCache {
             }
             // A partial write can leave either host record newer. Read both
             // within one deadline and retain the strongest matching exclusion.
-            let (pair, any) = futures::join!(
-                async {
-                    match lid {
-                        Some(_) => self.read_marker(phone, lid).await,
-                        None => Ok(None),
+            let (pair, any) = futures::future::join(
+                self.read_marker(lid.map(|id| marker_key(phone, Some(id)))),
+                self.read_marker(Some(marker_key(phone, None))),
+            )
+            .await;
+            let mut newest = local;
+            let mut failure = None;
+            for result in [pair, any] {
+                match result {
+                    Ok(Some(row))
+                        if applies(&row)
+                            && newest
+                                .as_ref()
+                                .is_none_or(|old| old.created_at < row.created_at) =>
+                    {
+                        newest = Some(row);
                     }
-                },
-                self.read_marker(phone, None),
-            );
-            let newest = local
-                .into_iter()
-                .chain(pair.as_ref().ok().and_then(|r| r.clone()))
-                .chain(any.as_ref().ok().and_then(|r| r.clone()))
-                .filter(applies)
-                .max_by_key(|row| row.created_at);
-            if newest.is_none() {
-                pair?;
-                any?;
+                    Err(error) => failure = Some(error),
+                    _ => {}
+                }
             }
-            Ok(newest)
+            match (newest, failure) {
+                (None, Some(error)) => Err(error),
+                (row, _) => Ok(row),
+            }
         }))
     }
 }

@@ -1,5 +1,89 @@
 use super::*;
 
+#[tokio::test]
+async fn requested_retirement_survives_a_different_forward_owner() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(PHONE));
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(None);
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            NEXT,
+            PHONE,
+            3,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.delete("lid_pn_by_lid", FIRST).await.unwrap();
+    let restarted = host.open().await;
+    restarted
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, 1))
+        .await
+        .unwrap();
+    assert!(restarted.cold_dm_wire_lid(PHONE).await.is_none());
+    let cache = &restarted.lid_pn_cache;
+    assert_eq!(cache.get_current_lid(PHONE).await.as_deref(), Some(NEXT));
+    assert!(
+        cache
+            .can_restore_phone_owner(&row(FIRST, PHONE, 4))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn standalone_runtime_cache_waits_for_async_retirement_reads() {
+    let host = Arc::new(HostMappings::default());
+    let options = CacheConfig::default();
+    let cache =
+        crate::lid_pn_cache::LidPnCache::with_config(&options.lid_pn_cache, Some(host.clone()));
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(PHONE));
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(Some(FIRST));
+    host.slow_retirements.store(true, Ordering::Release);
+    let runtime: Arc<dyn wacore::runtime::Runtime> = Arc::new(crate::TokioRuntime);
+    let reopened = crate::lid_pn_cache::LidPnCache::with_config_on(
+        &options.lid_pn_cache,
+        Some(host),
+        &runtime,
+    );
+    assert!(reopened.get_current_lid(PHONE).await.is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn host_retirement_slow_write_survives_restart() {
     let host = Arc::new(HostMappings::default());

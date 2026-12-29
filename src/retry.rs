@@ -176,6 +176,8 @@ pub(crate) use wacore::types::jid::same_user_device;
 
 #[cfg(test)]
 mod account_tests;
+mod alias;
+pub(crate) use alias::RetryAlias;
 mod sender_key;
 
 #[cfg(test)]
@@ -851,40 +853,6 @@ impl RetryAudience {
             Self::Own => None,
             Self::Member { index, .. } => Some(*index),
         }
-    }
-}
-
-pub(crate) struct RetryAlias {
-    pub(crate) pn: wacore_binary::CompactString,
-    pub(crate) lid: wacore_binary::CompactString,
-}
-
-impl RetryAlias {
-    pub(crate) fn agrees_with(&self, roster: &wacore::client::context::GroupRoutingInfo) -> bool {
-        roster
-            .phone_jid_for_lid_user(&self.lid)
-            .is_none_or(|pn| pn.is_pn() && pn.user == self.pn)
-            && roster
-                .lid_user_for_phone_user(&self.pn)
-                .is_none_or(|lid| lid == self.lid)
-    }
-
-    pub(crate) fn confirmed_by(&self, roster: &wacore::client::context::GroupRoutingInfo) -> bool {
-        self.agrees_with(roster)
-            && (roster.addressing_mode == wacore::types::message::AddressingMode::Pn
-                || roster.phone_jid_for_lid_user(&self.lid).is_some())
-    }
-
-    async fn validate<'a>(
-        &self,
-        client: &'a Client,
-    ) -> Option<crate::lid_pn_cache::LidPnMutationGuard<'a>> {
-        let guard = client.lid_pn_cache.lock_mutation().await;
-        client
-            .mapping_pair_is_current_guarded(&self.pn, &self.lid, true, &guard)
-            .await
-            .ok()?
-            .then_some(guard)
     }
 }
 
@@ -4576,9 +4544,7 @@ impl Client {
                     let _mutation = if let Some(alias) = &alias_check {
                         let check =
                             validation.get_or_insert_with(|| Box::pin(alias.validate(self)));
-                        let Some(lock) = std::task::ready!(check.as_mut().poll(cx)) else {
-                            return Poll::Ready(None);
-                        };
+                        let lock = std::task::ready!(check.as_mut().poll(cx))?;
                         check.as_mut().set(alias.validate(self));
                         Some(lock)
                     } else {
@@ -4587,10 +4553,12 @@ impl Client {
                     // The group lane orders removals, but TTL or capacity eviction
                     // can still occur during marshalling or a capacity wait.
                     if !std::task::ready!(roster.as_mut().poll(cx)) {
-                        return Poll::Ready(None);
+                        return Poll::Ready(Err(SendError::from(
+                            RetryPrepareError::GroupRecipientUnauthorized,
+                        )));
                     }
                     roster.as_mut().set(guard.matches_retry_snapshot(expected));
-                    enqueue.as_mut().poll(cx).map(Some)
+                    enqueue.as_mut().poll(cx).map_err(SendError::from)
                 });
                 wacore::runtime::timeout(
                     &*self.runtime,
@@ -4599,7 +4567,6 @@ impl Client {
                 )
                 .await
                 .map_err(|_| RetryPrepareError::GroupRetryQueueTimeout)?
-                .flatten()
                 .ok_or(RetryPrepareError::GroupRecipientUnauthorized)??
             };
             drop(guard);

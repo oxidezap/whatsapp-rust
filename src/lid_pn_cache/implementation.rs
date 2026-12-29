@@ -25,17 +25,6 @@ pub(crate) use contact_hash::{PictureHashCandidate, PictureHashMatch, PicturePho
 const NS_LID: &str = "lid_pn_by_lid";
 const NS_PN: &str = "lid_pn_by_pn";
 
-fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
-    let prefix = b"pending:";
-    let total = prefix.len() + phone.len();
-    if total > buf.len() {
-        return Cow::Owned(format!("pending:{phone}"));
-    }
-    buf[..prefix.len()].copy_from_slice(prefix);
-    buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
-    Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
-}
-
 const STATE_UNPERSISTED: u8 = 0;
 const STATE_PERSISTED: u8 = FLAG_PERSISTED;
 const STATE_REGISTRY_PENDING: u8 = FLAG_PERSISTED | FLAG_REGISTRY_PENDING;
@@ -86,7 +75,7 @@ struct PersistedValue {
 }
 
 mod mapping;
-use mapping::{CachedMapping, MappingData, MappingWrite, same_entry};
+use mapping::{CachedMapping, MappingData, MappingWrite, pending_marker_key, same_entry};
 
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
@@ -361,7 +350,8 @@ impl LidPnCache {
     }
 
     /// Create a cache with custom configuration; `store` backs both maps
-    /// when present, otherwise they are in-process.
+    /// when present, otherwise they are in-process. For host stores that can yield,
+    /// use [Self::with_config_on] to give retirement operations a deadline.
     pub fn with_config(
         config: &CacheEntryConfig,
         store: Option<Arc<dyn wacore::store::CacheStore>>,
@@ -399,7 +389,8 @@ impl LidPnCache {
         }
     }
 
-    pub(crate) fn with_config_on(
+    /// Use the supplied runtime for expiration and bounded host retirement I/O.
+    pub fn with_config_on(
         config: &CacheEntryConfig,
         store: Option<Arc<dyn wacore::store::CacheStore>>,
         runtime: &Arc<dyn wacore::runtime::Runtime>,

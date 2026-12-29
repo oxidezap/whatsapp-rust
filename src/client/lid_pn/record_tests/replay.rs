@@ -69,6 +69,9 @@ impl CacheStore for HostMappings {
         if *self.unreadable.lock().unwrap() == Some(key) {
             return Err(std::io::Error::other("host read failed").into());
         }
+        if key.starts_with("retired:") && self.slow_retirements.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
         self.store.get(namespace, key).await
     }
 

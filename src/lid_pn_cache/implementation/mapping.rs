@@ -1,6 +1,17 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+pub(super) fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
+    let prefix = b"pending:";
+    let total = prefix.len() + phone.len();
+    if total > buf.len() {
+        return Cow::Owned(format!("pending:{phone}"));
+    }
+    buf[..prefix.len()].copy_from_slice(prefix);
+    buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
+    Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
+}
+
 pub(super) enum MappingWrite {
     Live,
     RestoreOwner,
