@@ -1330,7 +1330,7 @@ pub(crate) async fn apply_group_control(
                     if !registry.send_group_update_if_current(
                         &update.call_id,
                         generation,
-                        committed,
+                        committed.clone(),
                     ) {
                         warn!(
                             "call: terminating {} after its committed group snapshot could not reach media",
@@ -1339,6 +1339,13 @@ pub(crate) async fn apply_group_control(
                         registry.remove_if_current(&update.call_id, generation);
                         return false;
                     }
+                    // Replay sees a stale transaction once committed. Publish before
+                    // a cancelled video announcement or rekey can skip this event.
+                    registry.send_call_event_if_current(
+                        &update.call_id,
+                        generation,
+                        CallEvent::GroupUpdated(Box::new(committed)),
+                    );
                     if had_local_request
                         && registry
                             .video_states(&update.call_id, generation)
@@ -1443,16 +1450,6 @@ pub(crate) async fn apply_group_control(
                     });
                     if let Some(roster) = rekey_roster {
                         answer_group_rekey(host, &registry, &roster, generation).await;
-                    }
-                    if let Some(committed) = registry
-                        .group_state_if_current(&update.call_id, generation)
-                        .and_then(|group| group.snapshot().cloned())
-                    {
-                        registry.send_call_event_if_current(
-                            &update.call_id,
-                            generation,
-                            CallEvent::GroupUpdated(Box::new(committed)),
-                        );
                     }
                     true
                 }

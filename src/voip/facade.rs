@@ -811,7 +811,7 @@ async fn start_group_accept(
         }
         RegisteredCall::from_existing_host(&*host, call_id, generation)?
     } else {
-        RegisteredCall::new_inner(&*host, session, false).await
+        RegisteredCall::new_inner(&*host, session, false).await?
     };
     let mut teardown = AnswerTeardown::for_host(&host, &registration);
     teardown.local_only_on_cancel = local_only_on_cancel;
@@ -1376,7 +1376,7 @@ async fn start_group_call(
     // Register before the offer reaches the wire. A creator-authenticated group update can
     // overtake the ACK on the independent call-stanza path, and must have a generation where
     // its roster and first epoch can be retained.
-    let mut registration = RegisteredCall::new_inner(&*host, session, true).await;
+    let mut registration = RegisteredCall::new_inner(&*host, session, true).await?;
     // A reconnect since startup began: dropping `registration` removes the local entry and the
     // ack waiter, and nothing (offer or terminate) goes on the new connection's wire.
     host.call_state().ensure_epoch(epoch)?;
@@ -2466,6 +2466,9 @@ async fn place_call_prepared(
     session.ring_devices = ring_devices;
     let _ = session.transition_to(CallPhase::Calling);
     let generation = registry.insert(session);
+    if !registry.is_current(&call_id, generation) {
+        return Err(CallError::CallEndedDuringSetup);
+    }
     let mut startup = OutgoingStartTeardown {
         registry: registry.clone(),
         pending: client.call_state().pending_outgoing_calls.clone(),
@@ -3324,14 +3327,14 @@ struct RegisteredCall {
 impl RegisteredCall {
     #[cfg(test)]
     async fn new(client: &Client, session: wacore::voip_control::CallSession) -> Self {
-        Self::new_inner(client, session, false).await
+        Self::new_inner(client, session, false).await.unwrap()
     }
 
     async fn new_inner(
         client: &dyn DirectCallHost,
         session: wacore::voip_control::CallSession,
         force_group: bool,
-    ) -> Self {
+    ) -> Result<Self, CallError> {
         let registry = client.call_registry();
         let call_id = session.call_id.clone();
         let peer_jid = session.peer_jid.clone();
@@ -3349,7 +3352,16 @@ impl RegisteredCall {
         } else {
             registry.insert(session)
         };
-        Self::with_generation(registry, call_id, peer_jid, call_creator, generation)
+        if !registry.is_current(&call_id, generation) {
+            return Err(CallError::CallEndedDuringSetup);
+        }
+        Ok(Self::with_generation(
+            registry,
+            call_id,
+            peer_jid,
+            call_creator,
+            generation,
+        ))
     }
 
     async fn new_direct(
@@ -3358,7 +3370,7 @@ impl RegisteredCall {
         offer: Option<u64>,
     ) -> Result<Self, CallError> {
         let Some(token) = offer else {
-            return Ok(Self::new_inner(client, session, false).await);
+            return Self::new_inner(client, session, false).await;
         };
         let registry = client.call_registry();
         let call_id = session.call_id.clone();
@@ -5757,6 +5769,7 @@ mod tests {
     mod abandoned;
 
     use super::*;
+    use abandoned::register_relayless_group_offer;
     use async_trait::async_trait;
     #[cfg(test)]
     use bytes::Bytes;
@@ -7140,36 +7153,6 @@ mod tests {
                     if message == "group offer signaling and roster media modes differ"
             ));
         }
-    }
-
-    fn register_relayless_group_offer(client: &Client) -> IncomingCall {
-        let mut incoming = incoming_offer(false);
-        incoming.group = Some(Box::new(
-            GroupCallUpdate::builder()
-                .call_id(incoming.action.call_id().to_string())
-                .call_creator(caller())
-                .transaction_id(1)
-                .media("audio".to_string())
-                .connected_limit(32)
-                .joinable(true)
-                .av_upgradable(true)
-                .rekey_requested(false)
-                .participants(Vec::new())
-                .build(),
-        ));
-        let mut session = wacore::voip_control::CallSession::new_incoming(
-            incoming.action.call_id(),
-            incoming.from.clone(),
-            incoming.action.call_creator().clone(),
-        );
-        session.group = incoming.group.as_deref().cloned();
-        let generation = client
-            .call_registry()
-            .insert_ringing_group_if_inactive(session)
-            .unwrap()
-            .unwrap();
-        incoming.set_ringing_generation(generation);
-        incoming
     }
 
     #[tokio::test(start_paused = true)]

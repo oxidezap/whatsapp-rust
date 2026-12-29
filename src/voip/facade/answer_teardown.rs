@@ -8,20 +8,38 @@ impl AnswerTeardown {
         if self.peer_jid.server != Server::Call {
             return self.finish(client).await;
         }
-        // Bound the caller's entire wait, including lock and leave capacity. Default
-        // cleanup owns its task. Local-only cancellation must never start another one.
-        if wacore::runtime::timeout(
-            &*client.runtime(),
-            super::super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
-            self.finish(client),
-        )
-        .await
-        .is_err()
-            && self.armed
-        {
-            cancel_start_registration(&self.registry, &self.call_id, self.generation);
-            self.disarm();
+        let runtime = client.runtime();
+        let deadline = super::super::group_control::CALL_SERVICE_REQUEST_TIMEOUT;
+        if !self.local_only_on_cancel {
+            let _ = wacore::runtime::timeout(&*runtime, deadline, self.finish(client)).await;
+            return;
         }
+        // Dropping start revokes an unclaimed leave. Returning a setup error at
+        // the deadline instead transfers the same future, even mid-admission.
+        let Some(host) = self.host() else { return };
+        let id = self.call_id.clone();
+        let peer = self.peer_jid.clone();
+        let creator = self.call_creator.clone();
+        let epoch = self.epoch;
+        let generation = self.generation;
+        let mut cleanup = Box::pin(async move {
+            terminate_abandoned(
+                &*host,
+                &id,
+                &peer,
+                &creator,
+                epoch,
+                Abandoned::LocalAnswer(generation),
+            )
+            .await;
+        });
+        if wacore::runtime::timeout(&*runtime, deadline, &mut cleanup)
+            .await
+            .is_err()
+        {
+            runtime.spawn_detached(cleanup);
+        }
+        self.disarm();
     }
 
     async fn finish(&mut self, client: &dyn DirectCallHost) {
@@ -43,19 +61,21 @@ impl AnswerTeardown {
         let _ = wait.await;
     }
 
-    // Cancellation must not schedule a second write while the first is in flight.
-    fn start_cleanup(&mut self, done: Option<futures::channel::oneshot::Sender<()>>) {
-        self.armed = false;
-        let client: Option<Arc<dyn DirectCallHost>> = self
-            .host
+    fn host(&self) -> Option<Arc<dyn DirectCallHost>> {
+        self.host
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
             .or_else(|| {
                 self.client
                     .upgrade()
                     .map(|client| client as Arc<dyn DirectCallHost>)
-            });
-        let Some(client) = client else {
+            })
+    }
+
+    // Cancellation must not schedule a second write while the first is in flight.
+    fn start_cleanup(&mut self, done: Option<futures::channel::oneshot::Sender<()>>) {
+        self.armed = false;
+        let Some(client) = self.host() else {
             return;
         };
         let epoch = self.epoch;

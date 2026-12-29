@@ -654,6 +654,14 @@ enum RingingOfferState {
     GroupLeaving(u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Direct,
+    Group,
+    RingingGroup,
+    CallLink,
+}
+
 /// Thread-safe map of active calls keyed by call-id.
 pub struct CallRegistry {
     inner: Mutex<HashMap<String, CallEntry>>,
@@ -1875,81 +1883,45 @@ impl CallRegistry {
     /// and [`remove_if_current`](Self::remove_if_current) so a finishing task only ever reaps its
     /// OWN entry, never a newer replacement.
     pub fn insert(&self, session: CallSession) -> u64 {
-        self.insert_inner(session, true, false, false)
+        self.insert_inner(session, Registration::Direct)
     }
 
     /// Register a group call before its first authoritative roster is available.
     pub fn insert_group(&self, session: CallSession) -> u64 {
-        self.insert_inner(session, true, true, false)
+        self.insert_inner(session, Registration::Group)
     }
 
-    /// Register a group call only after validating any initial authoritative snapshot.
-    ///
-    /// Waiting-room call links may not have a roster yet, so an absent snapshot remains valid.
-    pub fn insert_group_checked(&self, session: CallSession) -> Result<u64, GroupStateApply> {
-        self.insert_group_checked_inner(session, false)
+    fn insert_inner(&self, session: CallSession, kind: Registration) -> u64 {
+        // Infallible callers can already observe a generation that ended before return.
+        self.try_insert_inner(session, kind)
+            .unwrap_or_else(|| self.next_gen.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Register a call-link generation after validating any immediately admitted group snapshot.
-    pub fn insert_call_link_checked(&self, session: CallSession) -> Result<u64, GroupStateApply> {
-        self.insert_group_checked_inner(session, true)
-    }
-
-    fn insert_group_checked_inner(
-        &self,
-        session: CallSession,
-        is_call_link: bool,
-    ) -> Result<u64, GroupStateApply> {
-        if let Some(initial_update) = session.group.as_ref() {
-            if crate::voip_control::group::validate_group_relay_update(initial_update).is_err() {
-                return Err(GroupStateApply::InvalidSnapshot);
-            }
-            let mut initial_state =
-                GroupCallState::new(session.call_id.clone(), session.call_creator.clone());
-            let applied = initial_state.apply_update(initial_update.clone());
-            if applied != GroupStateApply::Applied {
-                return Err(applied);
-            }
-            if is_call_link {
-                let committed = initial_state
-                    .snapshot()
-                    .expect("an applied initial state owns a snapshot")
-                    .clone();
-                if !GroupControlQueue::accepts_with_capacity(
-                    &GroupControl::Update(Box::new(committed)),
-                    DEFAULT_CALL_EVENT_QUEUE_CAPACITY,
-                ) {
-                    return Err(GroupStateApply::InvalidSnapshot);
-                }
-            }
-        }
-        Ok(self.insert_inner(session, true, true, is_call_link))
-    }
-
-    fn insert_inner(
-        &self,
-        session: CallSession,
-        consume_ringing: bool,
-        force_group: bool,
-        is_call_link: bool,
-    ) -> u64 {
-        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        // Registering a call as active answers (accept) or places (outgoing) it: it is no longer
-        // merely ringing. A no-op for an outgoing call (never ringing); for an accepted incoming
-        // offer this clears the ringing flag so a later `<terminate>` reads as ended, not missed.
-        if consume_ringing {
-            self.take_ringing(&session.call_id);
-        }
+    fn try_insert_inner(&self, session: CallSession, kind: Registration) -> Option<u64> {
+        let generation;
         let prev = {
+            // A queued leave can outlive the transition lock. Claim the ID under
+            // the same locks as the writer reservation, including for call-link ACKs.
+            let mut ringing = self.ringing_calls();
+            if matches!(
+                ringing.get(&session.call_id),
+                Some(RingingOfferState::GroupLeaving(_) | RingingOfferState::TerminalPending(_))
+            ) {
+                return None;
+            }
+            if kind != Registration::RingingGroup {
+                ringing.remove(&session.call_id);
+            }
             let mut map = self.active_calls();
+            generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
             map.insert(
                 session.call_id.clone(),
                 Self::new_entry(
                     &self.backend(),
                     session,
                     generation,
-                    force_group,
-                    is_call_link,
+                    kind != Registration::Direct,
+                    kind == Registration::CallLink,
                     None,
                 ),
             )
@@ -1959,7 +1931,7 @@ impl CallRegistry {
         // from re-entering or poisoning the registry mutex.
         drop(prev);
         self.registration_event.notify(usize::MAX);
-        generation
+        Some(generation)
     }
 
     /// Register a direct answer only while its dispatched offer still owns the ringing token.

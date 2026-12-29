@@ -254,7 +254,7 @@ pub(super) async fn terminate_abandoned(
     owner: Abandoned<'_>,
 ) {
     use wacore::voip_control::registry::GroupLeaveAdmission;
-    let _lane = host.lock_answer_transition(call_id).await;
+    let lane = host.lock_answer_transition(call_id).await;
     let state = host.call_state();
     let registry = host.call_registry();
     let token = loop {
@@ -285,7 +285,23 @@ pub(super) async fn terminate_abandoned(
         match registry.claim_group_leave(call_id, generation) {
             GroupLeaveAdmission::Reserved(token) => break token,
             GroupLeaveAdmission::Superseded => return,
-            GroupLeaveAdmission::Full(space) => space.await,
+            GroupLeaveAdmission::Wait(space) => {
+                if let Abandoned::Lobby(entry) = owner {
+                    // The announcement and the registry have separate locks. Subscribe
+                    // before rechecking so a remote end cannot strand this call's lane.
+                    let ended = entry.ended.listen();
+                    if !state
+                        .voice_chats
+                        .get(call_id, creator, epoch)
+                        .is_some_and(|current| Arc::ptr_eq(&current, entry))
+                    {
+                        return;
+                    }
+                    futures::future::select(space, ended).await;
+                } else {
+                    space.await;
+                }
+            }
         }
     };
     let reservation = super::direct::GroupLeave {
@@ -299,6 +315,13 @@ pub(super) async fn terminate_abandoned(
         },
     };
     let node = answer_terminate(host, call_id, peer, creator);
+    if !reservation.is_required() {
+        drop(lane);
+        if let Err(error) = host.send_group_leave(node, reservation).await {
+            log::warn!("group leave failed: {error}");
+        }
+        return;
+    }
     match wacore::runtime::timeout(
         &*host.runtime(),
         super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,

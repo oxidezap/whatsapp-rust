@@ -1,5 +1,40 @@
 use super::*;
 
+fn relayless_group_offer() -> (IncomingCall, wacore::voip_control::CallSession) {
+    let mut incoming = incoming_offer(false);
+    incoming.group = Some(Box::new(
+        GroupCallUpdate::builder()
+            .call_id(incoming.action.call_id().to_string())
+            .call_creator(caller())
+            .transaction_id(1)
+            .media("audio".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(Vec::new())
+            .build(),
+    ));
+    let mut session = wacore::voip_control::CallSession::new_incoming(
+        incoming.action.call_id(),
+        incoming.from.clone(),
+        incoming.action.call_creator().clone(),
+    );
+    session.group = incoming.group.as_deref().cloned();
+    (incoming, session)
+}
+
+pub(super) fn register_relayless_group_offer(client: &Client) -> IncomingCall {
+    let (mut incoming, session) = relayless_group_offer();
+    let generation = client
+        .call_registry()
+        .insert_ringing_group_if_inactive(session)
+        .unwrap()
+        .unwrap();
+    incoming.set_ringing_generation(generation);
+    incoming
+}
+
 #[tokio::test]
 async fn local_only_cancellation_while_waiting_for_the_lane_never_sends() {
     let (client, sends) = make_sending_client().await;
@@ -41,19 +76,18 @@ async fn leave_queued_behind_a_stalled_writer_can_be_revoked_before_sealing() {
                 target.clone(),
                 creator.clone(),
             ));
-    let mut leave = std::pin::pin!(terminate_abandoned(
+    let mut leave = Box::pin(terminate_abandoned(
         client.as_ref(),
         id,
         &target,
         &creator,
         client.call_state().epoch(),
-        Abandoned::LocalAnswer(generation)
+        Abandoned::LocalAnswer(generation),
     ));
     assert!(futures::poll!(leave.as_mut()).is_pending());
     let registry = client.call_registry();
     assert!(registry.group_leave_pending(id));
-    tokio::time::advance(Duration::from_secs(11)).await;
-    leave.await;
+    drop(leave);
     assert!(!registry.group_leave_pending(id));
     let replacement = registry.admit_incoming_offer(id).unwrap();
     drop(gate);
@@ -90,13 +124,14 @@ fn lobby_announcement() -> IncomingCall {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_queued_lobby_leave_survives_its_waiter_deadline() {
+async fn queued_lobby_and_setup_error_leaves_survive_the_waiter_deadline() {
     for backlog in [0, 8] {
-        check_lobby_leave(backlog).await;
+        check_queued_leave(backlog, false).await;
+        check_queued_leave(backlog, true).await;
     }
 }
 
-async fn check_lobby_leave(backlog: usize) {
+async fn check_queued_leave(backlog: usize, setup_error: bool) {
     let client = make_client().await;
     let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
     install_noise_transport(&client, transport.clone()).await;
@@ -123,20 +158,40 @@ async fn check_lobby_leave(backlog: usize) {
         .publish(&offer);
     let entry = state.voice_chats.get(id, creator, epoch).unwrap();
     let target = Jid::new(id, Server::Call);
-    let mut leave = std::pin::pin!(terminate_abandoned(
-        client.as_ref(),
-        id,
-        &target,
-        creator,
-        epoch,
-        Abandoned::Lobby(&entry)
-    ));
-    assert!(futures::poll!(leave.as_mut()).is_pending());
-    tokio::time::advance(Duration::from_secs(11)).await;
-    leave.await;
+    if setup_error {
+        let session =
+            wacore::voip_control::CallSession::new_incoming(id, target.clone(), creator.clone());
+        let mut registration = RegisteredCall::new(&client, session).await;
+        let mut teardown = AnswerTeardown::new(&client, &registration);
+        registration.disarm();
+        teardown.local_only_on_cancel = true;
+        teardown.arm();
+        tokio::time::timeout(Duration::from_secs(11), teardown.terminate(&*client))
+            .await
+            .unwrap();
+    } else {
+        let mut leave = std::pin::pin!(terminate_abandoned(
+            client.as_ref(),
+            id,
+            &target,
+            creator,
+            epoch,
+            Abandoned::Lobby(&entry)
+        ));
+        assert!(futures::poll!(leave.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(11)).await;
+        leave.await;
+    }
     let registry = client.call_registry();
     assert!(registry.group_leave_pending(id));
     assert!(registry.admit_incoming_offer(id).is_none());
+    let link =
+        || wacore::voip_control::CallSession::new_incoming(id, target.clone(), creator.clone());
+    assert!(registry.insert_call_link_checked(link()).is_err());
+    assert!(registry.insert_group_checked(link()).is_err());
+    let rejected = registry.insert_group(link());
+    assert!(!registry.is_current(id, rejected));
+    assert!(registry.group_leave_pending(id));
     drop(gate);
     first.await.unwrap();
     for frame in queued {
@@ -147,6 +202,7 @@ async fn check_lobby_leave(backlog: usize) {
     let mut expected = vec!["presence"; backlog + 1];
     expected.extend(["terminate", "presence"]);
     assert_eq!(wire_actions(&transport), expected);
+    assert!(registry.insert_call_link_checked(link()).is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -168,8 +224,7 @@ async fn group_cleanup_deadline_includes_waiting_for_the_transition() {
         drop(lane);
         drop(teardown);
         crate::test_utils::poll_until("cleanup complete", || {
-            client.call_registry().active_count() == 0
-                && sends.load(Ordering::SeqCst) == usize::from(!local_only)
+            client.call_registry().active_count() == 0 && sends.load(Ordering::SeqCst) == 1
         })
         .await;
     }
@@ -204,9 +259,36 @@ async fn full_leave_budget_retains_the_abandoned_generation_until_a_slot_is_free
 
 #[tokio::test(start_paused = true)]
 async fn new_invitation_supersedes_a_capacity_blocked_lobby_leave() {
+    check_blocked_lobby(Replacement::Registered).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn end_of_announcement_releases_a_capacity_blocked_leave() {
+    check_blocked_lobby(Replacement::Ended).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_delivery_cannot_supersede_a_lobby_leave() {
+    check_blocked_lobby(Replacement::Cancelled).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_presented_delivery_supersedes_a_lobby_leave() {
+    check_blocked_lobby(Replacement::Presented).await;
+}
+
+enum Replacement {
+    Registered,
+    Ended,
+    Cancelled,
+    Presented,
+}
+
+async fn check_blocked_lobby(replacement: Replacement) {
     let (client, sends) = make_sending_client().await;
     let registry = client.call_registry();
-    for i in 0..256 {
+    let slot = registry.reserve_group_leave("BUSY-0").unwrap();
+    for i in 1..256 {
         registry.reserve_group_leave(&format!("BUSY-{i}")).unwrap();
     }
     let offer = lobby_announcement();
@@ -231,11 +313,56 @@ async fn new_invitation_supersedes_a_capacity_blocked_lobby_leave() {
     ));
     assert!(futures::poll!(leave.as_mut()).is_pending());
     assert!(client.answer_transition_lock(id).try_lock_arc().is_none());
-    let incoming = register_relayless_group_offer(&client);
+    let expected = match replacement {
+        Replacement::Registered => register_relayless_group_offer(&client).ringing_generation(),
+        Replacement::Ended => {
+            let mut terminate = offer.clone();
+            terminate.action = CallAction::Terminate {
+                call_id: id.to_owned(),
+                call_creator: creator.clone(),
+                reason: None,
+                duration: None,
+                audio_duration: None,
+            };
+            state.voice_chats.end(&terminate, epoch);
+            assert!(state.voice_chats.get(id, creator, epoch).is_none());
+            None
+        }
+        Replacement::Presented | Replacement::Cancelled => {
+            let (_, session) = relayless_group_offer();
+            let presented = matches!(replacement, Replacement::Presented);
+            for _ in 0..2 {
+                let attempt = registry
+                    .admit_ringing_group_offer(session.clone())
+                    .unwrap()
+                    .unwrap();
+                assert!(futures::poll!(leave.as_mut()).is_pending());
+                assert!(registry.finish_ringing_group_offer(id, attempt.generation, false));
+                assert!(futures::poll!(leave.as_mut()).is_pending());
+            }
+            let attempt = registry
+                .admit_ringing_group_offer(session)
+                .unwrap()
+                .unwrap();
+            assert!(futures::poll!(leave.as_mut()).is_pending());
+            if !presented {
+                assert!(registry.settle_terminal_ringing_offer("BUSY-0", slot));
+                assert!(futures::poll!(leave.as_mut()).is_pending());
+            }
+            assert_eq!(
+                registry.finish_ringing_group_offer(id, attempt.generation, presented),
+                !presented
+            );
+            presented.then_some(attempt.generation)
+        }
+    };
     tokio::time::timeout(Duration::from_secs(1), leave)
         .await
         .unwrap();
     assert!(client.answer_transition_lock(id).try_lock_arc().is_some());
-    assert_eq!(registry.generation_of(id), incoming.ringing_generation());
-    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    assert_eq!(registry.generation_of(id), expected);
+    assert_eq!(
+        sends.load(Ordering::SeqCst),
+        usize::from(matches!(replacement, Replacement::Cancelled))
+    );
 }

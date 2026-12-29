@@ -92,7 +92,18 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
     /// Hosts that queue frames beyond the lifetime of the send future must move
     /// the reservation into the writer and release it after writing or discarding the frame.
     async fn send_group_leave(&self, node: Node, reservation: GroupLeave) -> Result<(), CallError> {
-        let result = self.send_node_in_epoch(node, reservation.epoch).await;
+        let send = self.send_node_in_epoch(node, reservation.epoch);
+        let result = if reservation.is_required() {
+            send.await
+        } else {
+            wacore::runtime::timeout(
+                &*self.runtime(),
+                super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+                send,
+            )
+            .await
+            .map_err(|_| CallError::ResponseTimeout)?
+        };
         drop(reservation);
         result
     }

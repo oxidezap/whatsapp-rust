@@ -153,7 +153,7 @@ const DISCIPLINED: &[Disciplined] = &[
         // The call handler owns pending_offers.rs. Its two gates select the
         // signal-only claim store. VoIP ingress tracks claims in host state.
         // The 15 external gates cover three declarations, seven builder lines,
-        // two production hooks (pkmsg and tc-token) and three test helpers.
+        // two observer sites, the tc-token hook and two test helpers.
         budget: 15,
     },
 ];

@@ -37,6 +37,7 @@ pub(crate) mod call_link;
 pub(crate) mod call_link_pending;
 pub mod direct;
 mod direct_client;
+pub(crate) use direct_client::LeaveObserver;
 pub(crate) mod direct_control;
 pub mod direct_ingress;
 #[cfg(all(test, not(target_arch = "wasm32")))]
