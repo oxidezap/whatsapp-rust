@@ -4419,29 +4419,28 @@ impl Client {
             let scope = self.cold_lid_scope_from_snapshot(&snapshot, revision);
             let original_peer = addressed.original_peer();
             let mut cold_outcome = if chat.server.is_pn_family() {
-                match self.scoped_dm_forward_lid(chat, &scope).await.ok()? {
-                    Ok(lid) => match Box::pin(self.resolve_dm_repair_lid(
+                let outcome = match self.scoped_dm_forward_lid(chat, &scope).await.ok()? {
+                    Ok(lid) => Box::pin(self.resolve_dm_repair_lid(
                         chat,
                         lid.as_deref(),
                         original_peer.as_ref(),
                         &scope,
                     ))
                     .await
-                    .ok()?
-                    {
-                        Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed) => {
-                            return None;
-                        }
-                        evidence => evidence,
-                    },
-                    Err(_) => {
-                        return self
-                            .resolve_own_dm_repair_devices(
-                                chat, own_jid, own_lid, addressed, unreached, &scope,
-                            )
-                            .await;
-                    }
+                    .ok()?,
+                    Err(_) => Some(ColdLidOutcome::Failed),
+                };
+                if matches!(
+                    outcome,
+                    Some(ColdLidOutcome::AnsweredNoLid | ColdLidOutcome::Failed)
+                ) {
+                    return self
+                        .resolve_own_dm_repair_devices(
+                            chat, own_jid, own_lid, addressed, unreached, &scope,
+                        )
+                        .await;
                 }
+                outcome
             } else {
                 None
             };

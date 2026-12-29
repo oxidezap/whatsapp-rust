@@ -41,6 +41,99 @@ async fn bounded() -> Arc<Client> {
     configured(CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 16))).await
 }
 
+#[tokio::test(start_paused = true)]
+async fn recovery_deadline_cannot_interrupt_an_admitted_local_pair() {
+    let client = bounded().await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, 1))
+        .await
+        .unwrap();
+    let shutdown = client.connection_shutdown_signal();
+    let scope = crate::client::NotificationScope::new(
+        client.connection_generation.load(Ordering::Acquire),
+        &shutdown,
+    );
+    let binding = client.device_sync_account_and_revision();
+    let cache = &client.lid_pn_cache;
+    let reader = cache.hold_phone_read_for_test().await;
+    let mut recovery = std::pin::pin!(client.recover_device_phone_hash(PHONE, scope, &binding));
+    assert!(futures::poll!(recovery.as_mut()).is_pending());
+    assert_eq!(cache.get_phone_number(FIRST).await.as_deref(), Some(PHONE));
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(futures::poll!(recovery.as_mut()).is_pending());
+    drop(reader);
+    assert_eq!(recovery.await.unwrap().as_deref(), Some(FIRST));
+    assert_eq!(cache.get_current_lid(PHONE).await.as_deref(), Some(FIRST));
+}
+
+#[tokio::test]
+async fn historical_adoption_preserves_a_newer_peer_observation() {
+    let client = bounded().await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, -1))
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            3,
+            LearningSource::PeerLidMessage,
+        ))
+        .await;
+    for _ in 0..2 {
+        let guard = cache.lock_mutation().await;
+        client
+            .stage_durable_phone_owner(row(FIRST, PHONE, -1), &guard)
+            .await;
+        assert_eq!(cache.get_phone_number(FIRST).await.as_deref(), Some(OTHER));
+        assert!(cache.get_current_lid(PHONE).await.is_none());
+        drop(guard);
+        assert!(client.cold_dm_wire_lid(PHONE).await.is_none());
+        assert!(
+            client
+                .get_lid_pn_entry_by_user(PHONE, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(cache.get_phone_number(FIRST).await.as_deref(), Some(OTHER));
+    }
+}
+
+#[tokio::test]
+async fn historical_adoption_defers_discovery_until_the_first_confirmation() {
+    let client = bounded().await;
+    let cache = &client.lid_pn_cache;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, -1))
+        .await
+        .unwrap();
+    {
+        let guard = cache.lock_mutation().await;
+        client.record_durable_adoption(FIRST, PHONE, &guard).await;
+    }
+    assert_eq!(cache.get_current_lid(PHONE).await.as_deref(), Some(FIRST));
+    assert!(!cache.has_pending_discovery_migration(PHONE, FIRST).await);
+    assert!(matches!(
+        client
+            .record_lid_pn_in_memory(FIRST, PHONE, LearningSource::Usync)
+            .await,
+        RecordOutcome::Written {
+            work: MigrationWork::Full,
+            ..
+        }
+    ));
+    assert!(cache.has_pending_discovery_migration(PHONE, FIRST).await);
+}
+
 #[tokio::test]
 async fn retained_device_route_preserves_retirement_across_direction_eviction() {
     for evict_before_move in [false, true] {
@@ -244,6 +337,52 @@ async fn device_recovery_bounds_host_writes_and_releases_the_mapping_lock() {
         assert_eq!(res.unwrap().as_deref(), Some(FIRST));
         assert!(client.lid_pn_cache.try_lock_mutation().is_some());
         assert!(client.lid_pn_cache.mutation_generation().is_multiple_of(2));
+        assert_eq!(
+            client
+                .resolve_device_contact_hash(contact_notification_hash(FIRST))
+                .await
+                .as_deref(),
+            Some(FIRST)
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_device_recovery_invalidates_in_flight_phone_lookups() {
+    let client = configured(CacheConfig::default().with_cache_stores(
+        CacheStores::default().with_lid_pn_cache(Arc::new(StalledWrite::default())),
+    ))
+    .await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, 1))
+        .await
+        .unwrap();
+    let shutdown = client.connection_shutdown_signal();
+    let scope = crate::client::NotificationScope::new(
+        client.connection_generation.load(Ordering::Acquire),
+        &shutdown,
+    );
+    let binding = client.device_sync_account_and_revision();
+    let before = client.device_topology.current();
+    client.schedule_device_phone_hash_recovery(scope, PHONE.into(), true, binding);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !client
+            .pending_device_sync
+            .contains_for_test(&Jid::lid(FIRST))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for user in [PHONE, FIRST] {
+        let members = crate::client::member_index::MemberIndex::from_users([user]);
+        assert!(
+            !client.device_topology.unchanged_for(before, &members),
+            "{user}"
+        );
     }
 }
 

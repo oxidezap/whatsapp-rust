@@ -80,9 +80,10 @@ impl LidPnCache {
     }
 
     pub(super) async fn retire_forward_confirmation(&self, current: &CachedMapping, phone: &str) {
-        let previous = match self.pn_to_entry.get(phone).await {
-            Some(row) => Some(row),
-            None => self.device_phone_entry(phone).await,
+        let previous = match self.pn_to_entry.get_checked(phone).await {
+            Ok(Some(row)) => Some(row),
+            Ok(None) => self.device_phone_entry(phone).await,
+            Err(_) => return,
         };
         if let Some(previous) = previous
             && previous.lid == current.lid
@@ -134,7 +135,7 @@ impl LidPnCache {
         .await;
     }
 
-    async fn remember_device_route(&self, key: u32, route: DeviceRoute) {
+    pub(super) async fn remember_device_route(&self, key: u32, route: DeviceRoute) {
         let existing = self.contact_hash_to_lid.get(&key).await;
         if let DeviceRoute::Phone(mapping) = &route
             && mapping.is_retired_phone_observation()

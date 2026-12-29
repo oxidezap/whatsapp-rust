@@ -2,6 +2,48 @@ use super::*;
 use crate::lid_pn_cache::LearningSource;
 
 #[tokio::test]
+async fn retirement_cannot_replace_a_host_owner_after_a_read_error() {
+    use crate::test_utils::FailingCacheStore;
+    let store = Arc::new(FailingCacheStore::default());
+    let cache = LidPnCache::with_config(
+        &crate::cache_config::CacheConfig::default().lid_pn_cache,
+        Some(store.clone()),
+    );
+    let a = "100000000000101";
+    let b = "100000000000102";
+    let phone = "12025550101";
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            a,
+            phone,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    let stale = cache.pn_to_entry.get(phone).await.unwrap();
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            b,
+            phone,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.remember_hydrated_phone(&stale).await;
+    let moved = CachedMapping::new(
+        LidPnEntry::with_timestamp(a, "12025550102", 3, LearningSource::Usync),
+        0,
+        None,
+        None,
+    );
+    let _guard = cache.lock_mutation().await;
+    store.fail_get.store(true, Ordering::Release);
+    cache.retire_forward_confirmation(&moved, phone).await;
+    store.fail_get.store(false, Ordering::Release);
+    assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(b));
+}
+
+#[tokio::test]
 async fn identical_live_confirmation_keeps_the_compact_startup_index() {
     let cache = LidPnCache::new();
     let entry =

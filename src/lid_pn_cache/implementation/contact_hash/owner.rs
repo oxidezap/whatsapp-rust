@@ -10,6 +10,25 @@ enum ReversePhoneEvidence {
 }
 
 impl LidPnCache {
+    pub(crate) async fn can_restore_phone_owner(
+        &self,
+        durable: &LidPnMappingEntry,
+    ) -> StoreResult<bool> {
+        if !crate::lid_pn_cache::is_historical_mapping(durable) {
+            return Ok(!self.phone_alias_retired(durable).await?);
+        }
+        // Winning the phone index cannot displace even an observational
+        // reverse binding. Only a live confirmation can settle that conflict.
+        Ok(!self
+            .contact_mapping_conflicts(&durable.lid, &durable.phone_number)
+            .await
+            .map_err(alias_cache_read_error)?
+            && self
+                .retired_phone_owner(&durable.phone_number)
+                .await
+                .is_none())
+    }
+
     pub(crate) fn append_retained_picture_phones(&self, hash: [u8; 3], phones: &mut Vec<String>) {
         if let Some(state) = self.picture_state_if_initialized() {
             state

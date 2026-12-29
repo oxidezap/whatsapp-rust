@@ -170,6 +170,16 @@ impl Client {
             return match existing {
                 Some(mut entry) => {
                     if fresh_authority {
+                        // A restored historical route selected a session but never
+                        // moved the phone roster. Its first confirmation owes both.
+                        if work == MigrationWork::MigrationOnly
+                            || crate::lid_pn_cache::is_ranked_historical_alias(
+                                entry.learning_source,
+                                entry.created_at,
+                            )
+                        {
+                            work = MigrationWork::Full;
+                        }
                         entry.learning_source = source;
                         entry.created_at = match self
                             .rank_fresh_phone_owner(
@@ -192,9 +202,6 @@ impl Client {
                                 PersistedPairState::Unpersisted,
                             )
                             .await;
-                        if work == MigrationWork::MigrationOnly {
-                            work = MigrationWork::Full;
-                        }
                     } else {
                         self.lid_pn_cache.rewarm_guarded(&entry, guard).await;
                     }

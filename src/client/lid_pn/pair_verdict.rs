@@ -26,7 +26,10 @@ impl Client {
             .await
             .ok()?;
         if let Some(entry) = stored {
-            return (!self.lid_pn_cache.phone_alias_retired(&entry).await.ok()?)
+            // Keep the durable conflict check out of the warm DM send future.
+            return Box::pin(self.lid_pn_cache.can_restore_phone_owner(&entry))
+                .await
+                .ok()?
                 .then(|| entry.lid.into());
         }
 

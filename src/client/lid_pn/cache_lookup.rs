@@ -86,7 +86,7 @@ impl Client {
         };
         if prefer_durable
             && let Some(mapping) = mapping
-            && !cache.phone_alias_retired(&mapping).await?
+            && cache.can_restore_phone_owner(&mapping).await?
         {
             return Ok(DurablePhoneMatch::Stored(mapping));
         }
@@ -239,7 +239,14 @@ impl Client {
         scope
             .run(self, async {
                 let alias = if jid.is_lid() {
-                    self.device_list_identity_alias(&jid).await
+                    match self.device_list_identity_alias(&jid).await {
+                        Some(alias) => Some(alias),
+                        None => self
+                            .lid_pn_cache
+                            .recovered_device_phone(&jid.user)
+                            .await
+                            .map(|phone| Jid::pn(phone.as_ref())),
+                    }
                 } else {
                     None
                 };
@@ -269,47 +276,37 @@ impl Client {
         scope: NotificationScope<'_>,
         binding: &(Option<Jid>, u64),
     ) -> Result<Option<Arc<str>>, ()> {
-        let recovery = self.restore_device_phone_hash(phone, scope, binding);
-        let lid = scope
+        let cache = &self.lid_pn_cache;
+        // A timeout or disconnect can abandon a read. Once admitted, the
+        // recovery worker must finish both local mapping writes under the guard.
+        let admission = async {
+            loop {
+                let snapshot = cache.await_picture_mapping_snapshot().await;
+                let owner = self
+                    .read_durable_phone_hash_owner(phone)
+                    .await
+                    .map_err(|_| ())?;
+                let guard = cache.lock_mutation().await;
+                if snapshot
+                    == (
+                        cache.mutation_generation(),
+                        cache.durable_mapping_generation(),
+                    )
+                {
+                    return Ok::<_, ()>((guard, owner));
+                }
+                drop(guard);
+                crate::lid_pn_cache::yield_once().await;
+            }
+        };
+        let (guard, owner) = scope
             .run(
                 self,
-                wacore::runtime::timeout(&*self.runtime, Duration::from_secs(5), recovery),
+                wacore::runtime::timeout(&*self.runtime, Duration::from_secs(5), admission),
             )
             .await
             .ok_or(())?
             .map_err(|_| ())??;
-        if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
-            Ok(lid)
-        } else {
-            Err(())
-        }
-    }
-
-    async fn restore_device_phone_hash(
-        &self,
-        phone: &str,
-        scope: NotificationScope<'_>,
-        binding: &(Option<Jid>, u64),
-    ) -> Result<Option<Arc<str>>, ()> {
-        let cache = &self.lid_pn_cache;
-        let (guard, owner) = loop {
-            let snapshot = cache.await_picture_mapping_snapshot().await;
-            let owner = self
-                .read_durable_phone_hash_owner(phone)
-                .await
-                .map_err(|_| ())?;
-            let guard = cache.lock_mutation().await;
-            if snapshot
-                == (
-                    cache.mutation_generation(),
-                    cache.durable_mapping_generation(),
-                )
-            {
-                break (guard, owner);
-            }
-            drop(guard);
-            crate::lid_pn_cache::yield_once().await;
-        };
         if !scope.is_current(self) || &self.device_sync_account_and_revision() != binding {
             return Err(());
         }
@@ -327,7 +324,11 @@ impl Client {
             DurablePhoneMatch::Missing => return Ok(None),
             DurablePhoneMatch::Unsettled => return Err(()),
         };
-        Ok(Some(lid))
+        if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
+            Ok(Some(lid))
+        } else {
+            Err(())
+        }
     }
 
     pub(super) async fn record_durable_adoption(
@@ -357,10 +358,10 @@ impl Client {
         mut row: LidPnMappingEntry,
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
-        match self.lid_pn_cache.phone_alias_retired(&row).await {
-            Ok(true) => return RecordOutcome::Skipped,
+        match self.lid_pn_cache.can_restore_phone_owner(&row).await {
+            Ok(false) => return RecordOutcome::Skipped,
             Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
-            Ok(false) => {}
+            Ok(true) => {}
         }
         let retry = match self
             .newer_confirmed_phone_entry(&row.lid, &row.phone_number, Some(&row))
@@ -380,14 +381,8 @@ impl Client {
             // startup, but cannot authorize moving a phone's device roster.
             if historical {
                 let cache = &self.lid_pn_cache;
-                if cache
-                    .retired_phone_owner(&entry.phone_number)
-                    .await
-                    .is_none()
-                {
-                    cache.restore_guarded(&entry, guard).await;
-                    cache.mark_persisted(&entry.phone_number, &entry.lid).await;
-                }
+                cache.restore_guarded(&entry, guard).await;
+                cache.mark_persisted(&entry.phone_number, &entry.lid).await;
                 return RecordOutcome::Skipped;
             }
             self.lid_pn_cache.restore_guarded(&entry, guard).await;
@@ -491,7 +486,11 @@ impl Client {
                 _ => return Ok(None),
             }
         }
-        if self.lid_pn_cache.phone_alias_retired(&mapping).await? {
+        let rejected = match owner {
+            Some(true) => !self.lid_pn_cache.can_restore_phone_owner(&mapping).await?,
+            _ => self.lid_pn_cache.phone_alias_retired(&mapping).await?,
+        };
+        if rejected {
             return Ok(if is_lid {
                 self.lid_pn_cache.reciprocal_retained_mapping(user).await
             } else {

@@ -2,6 +2,15 @@ use super::*;
 
 #[tokio::test]
 async fn migrated_repair_rechecks_the_original_phone_before_refreshing_companions() {
+    check_migrated_repair(false).await;
+}
+
+#[tokio::test]
+async fn migrated_repair_keeps_sender_companions_when_phone_lookup_fails() {
+    check_migrated_repair(true).await;
+}
+
+async fn check_migrated_repair(fail_lookup: bool) {
     let (client, transport, phone) = pn_recipient_client(false).await;
     retire_peer_alias(&client, &phone).await;
     client
@@ -12,6 +21,7 @@ async fn migrated_repair_rechecks_the_original_phone_before_refreshing_companion
     crate::test_utils::seed_peer_session(&client, &companion).await;
     crate::test_utils::seed_adv_primary(&client, &phone).await;
     let own = Jid::pn(OWN_PN);
+    seed_paired_roster_signer(&client).await;
     let repair = tokio::spawn({
         let client = client.clone();
         let phone = phone.clone();
@@ -55,6 +65,17 @@ async fn migrated_repair_rechecks_the_original_phone_before_refreshing_companion
             .get_optional_child("lid")
             .is_some()
     );
+    if fail_lookup {
+        crate::test_utils::answer_iq(&client, &query, &iq_error_answer(&query, "500", "server"))
+            .await;
+        let (id, requested) = dm_roster_query_at(&transport, 1).await;
+        assert_eq!(requested, own);
+        crate::test_utils::answer_iq(&client, &id, &dm_device_list_answer(&own, Some(2))).await;
+        let targets = repair.await.unwrap().unwrap();
+        assert_eq!(targets.uncovered, [own.with_device(2)]);
+        assert_eq!(transport.sent_count(), 2);
+        return;
+    }
     crate::test_utils::answer_iq(&client, &query, &lid_answer(&query, &phone, None)).await;
     for (i, subject, device) in [(1, &own, None), (2, &phone, Some(2))] {
         let (id, requested) = dm_roster_query_at(&transport, i).await;
