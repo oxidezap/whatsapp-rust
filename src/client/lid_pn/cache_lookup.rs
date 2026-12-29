@@ -42,12 +42,23 @@ impl Client {
             })?;
         let (cached, prefer_durable) = match owner {
             PicturePhoneOwner::Cached {
-                lid, observed_at, ..
+                lid,
+                observed_at,
+                reverse_cached,
             } => {
                 let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
                 match reverse.as_ref() {
                     Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
                         (None, true)
+                    }
+                    _ if !reverse_cached
+                        && !reverse.as_ref().is_some_and(|row| {
+                            row.lid == lid.as_ref()
+                                && row.phone_number == phone
+                                && row.updated_at <= observed_at
+                        }) =>
+                    {
+                        return Ok(DurablePhoneMatch::Unsettled);
                     }
                     Some(row)
                         if row.phone_number == phone
@@ -71,7 +82,6 @@ impl Client {
                 }
                 (None, true)
             }
-            PicturePhoneOwner::Unsettled => return Ok(DurablePhoneMatch::Unsettled),
             PicturePhoneOwner::Durable => (None, true),
         };
         if prefer_durable
@@ -259,28 +269,47 @@ impl Client {
         scope: NotificationScope<'_>,
         binding: &(Option<Jid>, u64),
     ) -> Result<Option<Arc<str>>, ()> {
+        let recovery = self.restore_device_phone_hash(phone, scope, binding);
+        let lid = scope
+            .run(
+                self,
+                wacore::runtime::timeout(&*self.runtime, Duration::from_secs(5), recovery),
+            )
+            .await
+            .ok_or(())?
+            .map_err(|_| ())??;
+        if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
+            Ok(lid)
+        } else {
+            Err(())
+        }
+    }
+
+    async fn restore_device_phone_hash(
+        &self,
+        phone: &str,
+        scope: NotificationScope<'_>,
+        binding: &(Option<Jid>, u64),
+    ) -> Result<Option<Arc<str>>, ()> {
         let cache = &self.lid_pn_cache;
-        let admit = scope.run(
-            self,
-            wacore::runtime::timeout(&*self.runtime, Duration::from_secs(5), async {
-                loop {
-                    let snapshot = cache.await_picture_mapping_snapshot().await;
-                    let owner = self.read_durable_phone_hash_owner(phone).await?;
-                    let guard = cache.lock_mutation().await;
-                    if snapshot
-                        == (
-                            cache.mutation_generation(),
-                            cache.durable_mapping_generation(),
-                        )
-                    {
-                        return Ok::<_, StoreError>((guard, owner));
-                    }
-                    drop(guard);
-                    crate::lid_pn_cache::yield_once().await;
-                }
-            }),
-        );
-        let (guard, owner) = admit.await.ok_or(())?.map_err(|_| ())?.map_err(|_| ())?;
+        let (guard, owner) = loop {
+            let snapshot = cache.await_picture_mapping_snapshot().await;
+            let owner = self
+                .read_durable_phone_hash_owner(phone)
+                .await
+                .map_err(|_| ())?;
+            let guard = cache.lock_mutation().await;
+            if snapshot
+                == (
+                    cache.mutation_generation(),
+                    cache.durable_mapping_generation(),
+                )
+            {
+                break (guard, owner);
+            }
+            drop(guard);
+            crate::lid_pn_cache::yield_once().await;
+        };
         if !scope.is_current(self) || &self.device_sync_account_and_revision() != binding {
             return Err(());
         }
@@ -298,11 +327,7 @@ impl Client {
             DurablePhoneMatch::Missing => return Ok(None),
             DurablePhoneMatch::Unsettled => return Err(()),
         };
-        if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
-            Ok(Some(lid))
-        } else {
-            Err(())
-        }
+        Ok(Some(lid))
     }
 
     pub(super) async fn record_durable_adoption(
@@ -347,6 +372,8 @@ impl Client {
         let (entry, work) = if let Some(live) = retry {
             self.lid_pn_cache.add_guarded(&live, guard).await;
             (live, MigrationWork::Full)
+        } else if crate::lid_pn_cache::is_historical_mapping(&row) {
+            return RecordOutcome::Skipped;
         } else {
             row.created_at = row.updated_at;
             let entry = mapping_to_entry(row);

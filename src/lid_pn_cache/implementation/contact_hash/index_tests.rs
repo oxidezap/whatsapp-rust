@@ -2,6 +2,44 @@ use super::*;
 use crate::lid_pn_cache::LearningSource;
 
 #[tokio::test]
+async fn identical_live_confirmation_keeps_the_compact_startup_index() {
+    let cache = LidPnCache::new();
+    let entry =
+        LidPnEntry::with_timestamp("100000000000001", "12025550101", 5, LearningSource::Usync);
+    cache.warm_up([entry.clone()]).await;
+    let before = cache.memory_stats().await;
+    for _ in 0..2 {
+        cache.add(&entry).await;
+        assert_eq!(
+            cache.memory_stats().await.contact_hash.bytes,
+            before.contact_hash.bytes
+        );
+        assert!(
+            cache
+                .confirmed_phone_entry(&entry.lid, &entry.phone_number, async { Ok(None) })
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            entry.lid.clone(),
+            "12025550102",
+            6,
+            LearningSource::Usync,
+        ))
+        .await;
+    assert_eq!(
+        cache
+            .retired_phone_owner(&entry.phone_number)
+            .await
+            .as_deref(),
+        Some(entry.lid.as_ref())
+    );
+}
+
+#[tokio::test]
 async fn retired_warm_route_neither_overwrites_a_collision_nor_charges_shared_storage_twice() {
     let cache = LidPnCache::new();
     let lid = "111111111111111";

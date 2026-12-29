@@ -38,6 +38,15 @@ enum ContactAlias {
 }
 
 impl ContactHashBinding {
+    fn survives(&self, rejected: &[String]) -> bool {
+        self.phone_witness().is_none_or(|witness| {
+            witness.is_current()
+                && rejected
+                    .binary_search_by(|phone| phone.as_str().cmp(&witness.phone))
+                    .is_err()
+        })
+    }
+
     fn phone_witness(&self) -> Option<&Arc<PhoneWitness>> {
         match &self.alias {
             ContactAlias::Lid(_) => None,
@@ -191,14 +200,7 @@ impl ContactHashDetails {
             .first
             .iter()
             .chain(self.others.iter().flat_map(|others| others.iter()))
-            .filter(|binding| {
-                binding.phone_witness().is_none_or(|witness| {
-                    witness.is_current()
-                        && !rejected
-                            .iter()
-                            .any(|phone| phone.as_str() == witness.phone.as_ref())
-                })
-            });
+            .filter(|binding| binding.survives(rejected));
         let Some(first) = live.next() else {
             return Ok(None);
         };
@@ -273,10 +275,9 @@ pub(crate) enum PicturePhoneOwner {
     Cached {
         lid: Arc<str>,
         observed_at: i64,
-        source: LearningSource,
+        reverse_cached: bool,
     },
     Contradicted(Arc<str>),
-    Unsettled,
 }
 
 pub(crate) struct PictureHashCandidate {
@@ -729,22 +730,20 @@ impl LidPnCache {
             })
     }
 
-    pub(crate) async fn surviving_picture_candidate(
+    pub(crate) async fn picture_match_excluding(
         &self,
         hash: [u8; 3],
         rejected: &[String],
-    ) -> Option<PictureHashCandidate> {
-        let ContactHashEntry::Picture(details) = self
-            .contact_hash_to_lid
-            .get(&pack_contact_hash(hash))
-            .await?
-        else {
-            return None;
-        };
-        match details.unverified_match(rejected) {
-            PictureHashMatch::Candidate(hint) => Some(hint),
-            _ => None,
+    ) -> PictureHashMatch {
+        if rejected.is_empty() {
+            return self.picture_hash_match(hash).await;
         }
+        let Some(ContactHashEntry::Picture(details)) =
+            self.contact_hash_to_lid.get(&pack_contact_hash(hash)).await
+        else {
+            return PictureHashMatch::Missing;
+        };
+        details.unverified_match(rejected)
     }
 
     pub(crate) async fn mark_picture_hash_checked(

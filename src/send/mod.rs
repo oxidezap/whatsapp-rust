@@ -29,6 +29,7 @@ use thiserror::Error;
 
 mod actions;
 mod lid_adoption;
+use lid_adoption::ColdLidOutcome;
 mod requests;
 pub use requests::{EditRequest, SendRequest};
 pub(crate) mod group_repair;
@@ -2213,21 +2214,6 @@ pub(crate) fn build_edit_message(
         });
         proto_
     }
-}
-
-/// Route evidence carried into DM preparation when the cache alone cannot
-/// supply an ordinary current pair.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ColdLidOutcome {
-    Resolved(wacore_binary::CompactString),
-    /// The old number still routes to this LID on a migrated sender.
-    RetiredAlias(wacore_binary::CompactString),
-    /// The server answered and returned no LID for the queried number.
-    AnsweredNoLid,
-    /// An empty server reply for a retired alias permits only native PN sessions.
-    NativePhone(wacore_binary::CompactString),
-    /// The query itself failed, so nothing is known.
-    Failed,
 }
 
 /// One cold LID lookup in flight, shared by every concurrent send to the
@@ -4470,7 +4456,10 @@ impl Client {
             } else {
                 None
             };
-            let mut recipient_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
+            let mut recipient_bare = self
+                .scoped_dm_wire_jid(chat, &scope, cold_outcome.as_ref())
+                .await
+                .ok()?;
             let mut refreshes = 0;
             let fresh = loop {
                 refreshes += 1;
@@ -4501,7 +4490,14 @@ impl Client {
                         .ok()?,
                     _ => None,
                 };
-                let refreshed_bare = self.scoped_dm_wire_jid(chat, &scope).await.ok()?;
+                let refreshed_bare = self
+                    .scoped_dm_wire_jid(
+                        chat,
+                        &scope,
+                        replacement.as_ref().or(cold_outcome.as_ref()),
+                    )
+                    .await
+                    .ok()?;
                 if replacement.is_none() && refreshed_bare == recipient_bare {
                     break devices;
                 }
@@ -6959,7 +6955,9 @@ impl Client {
             let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
             let (recipient_bare, dm_devices) = loop {
                 // Unmigrated accounts keep their PN wire namespace (issue #941).
-                let wire = self.scoped_dm_wire_jid(to, &scope).await?;
+                let wire = self
+                    .scoped_dm_wire_jid(to, &scope, cold_lid_outcome.as_ref())
+                    .await?;
                 let devices = self
                     .resolve_devices_for_dm_route(
                         to,

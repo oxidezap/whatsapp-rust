@@ -10,35 +10,17 @@ use wacore::iq::spec::{IqSpec, IqStreamSpec};
 use wacore::iq::usync::{CompleteDeviceListSpec, DeviceListResponse, DeviceListSpec};
 use wacore_binary::{Jid, JidExt as _};
 
-/// Spawn one follow-up offline flush. A free function so the flush
-/// future does not recursively contain its own opaque type through
-/// the requeue guard, which would make it `!Send`.
-fn spawn_pending_device_sync_flush(client: std::sync::Arc<Client>) {
-    let runtime = std::sync::Arc::clone(&client.runtime);
-    let generation = client
-        .connection_generation
-        .load(std::sync::atomic::Ordering::SeqCst);
-    runtime.spawn_detached(Box::pin(async move {
-        // The replacement connection's own offline flush is the
-        // deferred trigger (ib offline + delay). A follow-up that
-        // runs before that connection's offline drain completes
-        // would issue the device-list IQ ahead of the drain, so
-        // wait for completion first. The wait also ends on timeout
-        // or shutdown; only completion on the generation captured
-        // here may flush — anything else leaves the users for the
-        // normal offline trigger of whichever connection is live.
-        client.wait_for_offline_delivery_end().await;
-        if client
-            .connection_generation
-            .load(std::sync::atomic::Ordering::SeqCst)
-            == generation
-            && client
-                .offline_sync_completed
-                .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            client.flush_pending_device_sync().await;
-        }
-    }));
+fn resume_device_drain(client: std::sync::Arc<Client>, generation: u64) {
+    // A replacement that has not started its drain will see this batch
+    // itself. Once it has started, message durability cannot gate a retry.
+    if client.pending_device_sync.offline_flush_started(generation) {
+        let runtime = client.runtime.clone();
+        runtime.spawn_detached(Box::pin(async move {
+            client
+                .flush_pending_device_sync_scoped(generation, None)
+                .await;
+        }));
+    }
 }
 
 pub(crate) fn spawn_offline_device_followups(
@@ -9201,7 +9183,7 @@ impl Client {
         })
     }
 
-    /// WA Web: `doPendingDeviceSync()` — flush batched unknown-device users.
+    #[cfg(test)]
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -9308,18 +9290,11 @@ impl Client {
             ) else {
                 return;
             };
-            if client
+            let current = client
                 .connection_generation
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != scope_generation
-            {
-                // This flush retired onto a replacement connection
-                // whose own offline flush may already have drained
-                // past the empty queue while this work was held.
-                // One follow-up drain on the live connection picks
-                // the requeued users up; a failure there requeues
-                // under the live generation and wakes nothing.
-                spawn_pending_device_sync_flush(std::sync::Arc::clone(&client));
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if current != scope_generation {
+                resume_device_drain(client, current);
             } else if !followups.is_empty() {
                 spawn_offline_device_followups(client, followups, binding);
             }
@@ -19525,6 +19500,15 @@ mod tests {
     /// offline trigger.
     #[tokio::test]
     async fn pending_device_sync_requeued_work_wakes_replacement_flush() {
+        check_replacement_flush(true).await;
+    }
+
+    #[tokio::test]
+    async fn replacement_device_drain_does_not_wait_for_message_durability() {
+        check_replacement_flush(false).await;
+    }
+
+    async fn check_replacement_flush(durable: bool) {
         let (client, transport) = pds_iq_client().await;
         let user = Jid::pn("12025551044");
         pds_seed_record(&client, &user, &[0]).await;
@@ -19558,18 +19542,18 @@ mod tests {
             .connection_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let transport2 = pds_reconnect(&client).await;
-        client.flush_pending_device_sync().await;
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        client.flush_after_offline_delivery(generation).await;
         assert_eq!(
             transport2.sent_count(),
             0,
             "replacement flush found no queued work"
         );
-
-        // The replacement connection's offline drain completes, so
-        // the follow-up drain the requeue wakes may issue its query.
         client
             .offline_sync_completed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+            .store(durable, std::sync::atomic::Ordering::SeqCst);
         client.offline_sync_notifier.notify(usize::MAX);
         drop(registry_guard);
         tokio::time::timeout(std::time::Duration::from_secs(5), flush)

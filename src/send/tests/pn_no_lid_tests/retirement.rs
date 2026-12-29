@@ -1,6 +1,29 @@
 use super::*;
 
 #[tokio::test]
+async fn migrated_dm_uses_only_the_native_session_after_an_empty_live_reply() {
+    let (client, transport, phone) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &phone).await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLidMigrated(true))
+        .await;
+    crate::test_utils::seed_peer_session(&client, &phone).await;
+    let send = spawn_send(&client, phone.clone(), "RETIRED-NATIVE");
+    let id = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(&client, &id, &lid_answer(&id, &phone, None)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), send)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let message = crate::test_utils::decode_sent_iq(&transport, 1).await;
+    assert_eq!(message.get().tag, "message");
+    assert_eq!(message.get().attrs().optional_jid("to"), Some(phone));
+    assert_eq!(transport.sent_count(), 2);
+}
+
+#[tokio::test]
 async fn unmigrated_dm_requeries_the_number_behind_a_retired_alias() {
     let (client, transport, retired_phone) = pn_recipient_client(false).await;
     let lid = Jid::lid(PEER_LID);

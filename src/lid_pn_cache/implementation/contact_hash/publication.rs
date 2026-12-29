@@ -1,6 +1,43 @@
 use super::*;
 
 impl LidPnCache {
+    pub(crate) async fn phone_routing_evidence(
+        &self,
+        phone: &str,
+    ) -> (Option<LidPnEntry>, Option<(Arc<str>, i64)>) {
+        match self.pn_to_entry.get(phone).await {
+            Some(entry) if entry.is_retired_phone_observation() => {
+                (None, Some((entry.lid.clone(), entry.created_at)))
+            }
+            Some(entry) => (Some(entry.to_entry()), None),
+            None => (None, self.retired_phone_route(phone).await),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) async fn get_pair_entries_checked(
+        &self,
+        phone: &str,
+        lid: &str,
+    ) -> crate::cache_store::CacheResult<(Option<LidPnEntry>, Option<Arc<str>>, Option<i64>)> {
+        let (forward, reverse) = futures::try_join!(
+            self.pn_to_entry.get_checked(phone),
+            self.get_phone_number_checked(lid),
+        )?;
+        let forward = match forward {
+            Some(row) => Some(row),
+            None => self.retired_route_entry(phone).await,
+        };
+        if let Some(entry) = &forward
+            && entry.is_retired_phone_observation()
+        {
+            let mut historical = entry.to_entry();
+            historical.created_at = entry.last_active().unwrap_or(entry.created_at);
+            return Ok((Some(historical), reverse, Some(entry.created_at)));
+        }
+        Ok((forward.map(|entry| entry.to_entry()), reverse, None))
+    }
+
     pub(crate) async fn retired_phone_owner(&self, phone: &str) -> Option<Arc<str>> {
         self.retired_phone_evidence(phone).await.map(|(lid, _)| lid)
     }
@@ -18,20 +55,22 @@ impl LidPnCache {
         }
     }
 
-    pub(in super::super) async fn retired_phone_route(
-        &self,
-        phone: &str,
-    ) -> Option<(Arc<str>, i64)> {
+    async fn retired_phone_route(&self, phone: &str) -> Option<(Arc<str>, i64)> {
         self.retired_route_entry(phone)
             .await
             .map(|row| (row.lid.clone(), row.created_at))
     }
 
-    pub(in super::super) async fn retired_route_entry(
-        &self,
-        phone: &str,
-    ) -> Option<Arc<CachedMapping>> {
-        if !self.has_custom_store() {
+    async fn retired_route_entry(&self, phone: &str) -> Option<Arc<CachedMapping>> {
+        self.device_phone_entry(phone)
+            .await
+            .filter(|row| row.is_retired_phone_observation())
+    }
+
+    // An idle or bounded direction can disappear before the device hash.
+    // Only an exact phone match is evidence, never the hash itself.
+    async fn device_phone_entry(&self, phone: &str) -> Option<Arc<CachedMapping>> {
+        if self.is_unbounded_local() {
             return None;
         }
         let entry = self
@@ -39,17 +78,17 @@ impl LidPnCache {
             .get(&contact_hash_key(phone))
             .await?;
         match entry.device()? {
-            DeviceRoute::Phone(row)
-                if row.phone_number.as_ref() == phone && row.is_retired_phone_observation() =>
-            {
-                Some(row.clone())
-            }
+            DeviceRoute::Phone(row) if row.phone_number.as_ref() == phone => Some(row.clone()),
             _ => None,
         }
     }
 
     pub(super) async fn retire_forward_confirmation(&self, current: &CachedMapping, phone: &str) {
-        if let Some(previous) = self.pn_to_entry.get(phone).await
+        let previous = match self.pn_to_entry.get(phone).await {
+            Some(row) => Some(row),
+            None => self.device_phone_entry(phone).await,
+        };
+        if let Some(previous) = previous
             && previous.lid == current.lid
             && !previous.is_retired_phone_observation()
             && previous.created_at <= current.created_at
@@ -211,6 +250,7 @@ impl LidPnCache {
         hash: [u8; 3],
         lid: &str,
         phone: Option<&str>,
+        rejected: &[String],
     ) -> bool {
         let Some(ContactHashEntry::Picture(details)) =
             self.contact_hash_to_lid.get(&pack_contact_hash(hash)).await
@@ -221,11 +261,7 @@ impl LidPnCache {
             .first
             .iter()
             .chain(details.others.iter().flat_map(|other| other.iter()))
-            .filter(|binding| {
-                binding
-                    .phone_witness()
-                    .is_none_or(|witness| witness.is_current())
-            })
+            .filter(|binding| binding.survives(rejected))
             .all(|binding| match binding.phone() {
                 Some(alias) => Some(alias) == phone,
                 None => binding.lid.as_ref() == lid,

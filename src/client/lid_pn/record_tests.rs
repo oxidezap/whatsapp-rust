@@ -1,5 +1,6 @@
 mod confirmation;
 mod lookup_recovery;
+mod replay;
 mod retained_lookup;
 
 use super::*;

@@ -1,0 +1,282 @@
+use super::*;
+use crate::cache_config::{CacheConfig, CacheEntryConfig, CacheStores};
+use crate::cache_store::{CacheResult, CacheStore};
+use crate::test_utils::{FailingCacheStore, create_iq_test_client_with_runtime_and_config};
+use std::time::Duration;
+use wacore::crypto::contact_notification_hash;
+
+const FIRST: &str = "100000000000101";
+const NEXT: &str = "100000000000102";
+const PHONE: &str = "12025550101";
+const OTHER: &str = "12025550102";
+
+fn row(lid: &str, phone: &str, rank: i64) -> LidPnMappingEntry {
+    LidPnMappingEntry {
+        lid: lid.into(),
+        phone_number: phone.into(),
+        created_at: rank,
+        updated_at: rank,
+        learning_source: if rank < 0 {
+            LearningSource::MigrationSyncOld
+        } else {
+            LearningSource::Usync
+        }
+        .as_str()
+        .into(),
+    }
+}
+
+async fn configured(config: CacheConfig) -> Arc<Client> {
+    let (client, _) = create_iq_test_client_with_runtime_and_config(
+        Arc::new(InMemoryBackend::new()),
+        Arc::new(crate::TokioRuntime),
+        config,
+    )
+    .await;
+    wait_for_lid_pn_startup(&client).await;
+    client
+}
+
+async fn bounded() -> Arc<Client> {
+    configured(CacheConfig::default().with_lid_pn_cache(CacheEntryConfig::new(None, 16))).await
+}
+
+#[tokio::test]
+async fn retained_device_route_preserves_retirement_across_direction_eviction() {
+    for evict_before_move in [false, true] {
+        let client = bounded().await;
+        let cache = &client.lid_pn_cache;
+        for (phone, rank) in [(PHONE, 1), (OTHER, 2)] {
+            if phone == OTHER && evict_before_move {
+                cache.evict_forward_for_tests(PHONE).await;
+            }
+            cache
+                .add(&LidPnEntry::with_timestamp(
+                    FIRST,
+                    phone,
+                    rank,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        cache.evict_forward_for_tests(PHONE).await;
+        cache.evict_reverse_for_tests(FIRST).await;
+        cache.evict_contact_hash_for_tests(FIRST).await;
+        cache.evict_contact_hash_for_tests(OTHER).await;
+        assert_eq!(
+            cache
+                .lid_for_contact_hash(contact_notification_hash(PHONE))
+                .await
+                .as_deref(),
+            Some(FIRST)
+        );
+        assert!(
+            cache
+                .phone_alias_retired(&row(FIRST, PHONE, 1))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .phone_alias_retired(&row(FIRST, PHONE, 3))
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            client
+                .record_lid_pn_in_memory(NEXT, PHONE, LearningSource::Usync)
+                .await,
+            RecordOutcome::Written {
+                work: MigrationWork::None,
+                ..
+            }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn historical_replay_never_promotes_a_negative_rank_to_discovery() {
+    let client = bounded().await;
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_lid_mapping(&row(NEXT, PHONE, -1))
+        .await
+        .unwrap();
+    let cache = &client.lid_pn_cache;
+    for (phone, rank) in [(PHONE, 1), (OTHER, 2)] {
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                FIRST,
+                phone,
+                rank,
+                LearningSource::Usync,
+            ))
+            .await;
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            client
+                .record_lid_pn_in_memory(NEXT, PHONE, LearningSource::MigrationSyncOld)
+                .await,
+            RecordOutcome::Skipped
+        ));
+        assert_eq!(
+            cache.retired_phone_owner(PHONE).await.as_deref(),
+            Some(FIRST)
+        );
+        assert!(!cache.has_pending_discovery_migration(PHONE, NEXT).await);
+    }
+}
+
+#[tokio::test]
+async fn missing_reverse_evidence_uses_the_stored_reverse_row() {
+    for (phone, rank, expected) in [(PHONE, 1, NEXT), (OTHER, 4, FIRST)] {
+        let client = bounded().await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_lid_mapping(&row(NEXT, phone, rank))
+            .await
+            .unwrap();
+        backend
+            .put_lid_mapping(&row(FIRST, PHONE, 2))
+            .await
+            .unwrap();
+        let cache = &client.lid_pn_cache;
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                NEXT,
+                PHONE,
+                3,
+                LearningSource::Usync,
+            ))
+            .await;
+        cache.evict_reverse_for_tests(NEXT).await;
+        cache.evict_contact_hash_for_tests(NEXT).await;
+        cache.evict_contact_hash_for_tests(PHONE).await;
+        let owner = match client.read_durable_phone_hash_owner(PHONE).await.unwrap() {
+            DurablePhoneMatch::Stored(row) => row.lid,
+            DurablePhoneMatch::Live(lid) => lid.to_string(),
+            _ => panic!("the stored reverse row settles ownership"),
+        };
+        assert_eq!(owner, expected);
+    }
+}
+
+#[tokio::test]
+async fn an_evicted_retry_reports_cache_failure_before_downgrading_the_owner() {
+    let store = Arc::new(FailingCacheStore::default());
+    let client = configured(
+        CacheConfig::default()
+            .with_cache_stores(CacheStores::default().with_lid_pn_cache(store.clone())),
+    )
+    .await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, 1))
+        .await
+        .unwrap();
+    let guard = client.lid_pn_cache.lock_mutation().await;
+    store.fail_get.store(true, Ordering::Release);
+    assert!(matches!(
+        client
+            .record_evicted_forward_retry(NEXT, PHONE, LearningSource::Other, &guard)
+            .await,
+        Err(MappingLearningError::StoreRead(_))
+    ));
+}
+
+struct StalledWrite;
+
+#[async_trait::async_trait]
+impl CacheStore for StalledWrite {
+    async fn get(&self, _: &str, _: &str) -> CacheResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    async fn set(&self, _: &str, _: &str, _: &[u8], _: Option<Duration>) -> CacheResult<()> {
+        std::future::pending().await
+    }
+    async fn delete(&self, _: &str, _: &str) -> CacheResult<()> {
+        Ok(())
+    }
+    async fn clear(&self, _: &str) -> CacheResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn device_recovery_bounds_host_writes_and_releases_the_mapping_lock() {
+    let client = configured(
+        CacheConfig::default()
+            .with_cache_stores(CacheStores::default().with_lid_pn_cache(Arc::new(StalledWrite))),
+    )
+    .await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, 1))
+        .await
+        .unwrap();
+    let shutdown = client.connection_shutdown_signal();
+    let scope = crate::client::NotificationScope::new(
+        client.connection_generation.load(Ordering::Acquire),
+        &shutdown,
+    );
+    for _ in 0..2 {
+        let res = tokio::time::timeout(
+            Duration::from_secs(6),
+            client.recover_device_phone_hash(
+                PHONE,
+                scope,
+                &client.device_sync_account_and_revision(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(res.is_err());
+        assert!(client.lid_pn_cache.try_lock_mutation().is_some());
+        assert!(client.lid_pn_cache.mutation_generation().is_multiple_of(2));
+    }
+}
+
+#[tokio::test]
+async fn last_offline_hash_update_retries_even_after_the_preview_counter_clears() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use wacore_binary::builder::NodeBuilder;
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    probe.fail_before_method = Some((
+        "get_pn_mapping",
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    ));
+    let client = create_test_client_with_backend(Arc::new(probe)).await;
+    wait_for_lid_pn_startup(&client).await;
+    {
+        let guard = client.lid_pn_cache.lock_mutation().await;
+        client
+            .lid_pn_cache
+            .remember_unresolved_phone(PHONE.into(), &guard)
+            .await;
+    }
+    client
+        .offline_sync_metrics
+        .active
+        .store(false, Ordering::Release);
+    let node = NodeBuilder::new("notification")
+        .attr("type", "devices")
+        .attr("offline", "1")
+        .attr("from", "12025550103@s.whatsapp.net")
+        .children([NodeBuilder::new("update")
+            .attr("hash", STANDARD.encode(contact_notification_hash(PHONE)))
+            .build()])
+        .build();
+    assert!(
+        crate::handlers::notification::handle_devices_notification(&client, &node.as_node_ref())
+            .await
+    );
+    crate::test_utils::poll_until("offline phone retry", || {
+        client
+            .pending_device_sync
+            .contains_for_test(&Jid::pn(PHONE))
+    })
+    .await;
+}

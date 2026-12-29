@@ -146,12 +146,13 @@ impl LidPnCache {
             {
                 ReversePhoneEvidence::Retired => PicturePhoneOwner::Durable,
                 ReversePhoneEvidence::Conflicting => PicturePhoneOwner::Contradicted(replacement),
-                ReversePhoneEvidence::Matching => PicturePhoneOwner::Cached {
-                    lid: replacement,
-                    observed_at: observation.at,
-                    source: observation.source,
-                },
-                ReversePhoneEvidence::Missing => PicturePhoneOwner::Unsettled,
+                evidence @ (ReversePhoneEvidence::Matching | ReversePhoneEvidence::Missing) => {
+                    PicturePhoneOwner::Cached {
+                        lid: replacement,
+                        observed_at: observation.at,
+                        reverse_cached: matches!(evidence, ReversePhoneEvidence::Matching),
+                    }
+                }
             },
         )
     }

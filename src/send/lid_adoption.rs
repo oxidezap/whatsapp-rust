@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// Route evidence carried into DM preparation when the cache alone cannot
+/// supply an ordinary current pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ColdLidOutcome {
+    Resolved(wacore_binary::CompactString),
+    /// The old number still routes to this LID on a migrated sender.
+    RetiredAlias(wacore_binary::CompactString),
+    /// The server answered and returned no LID for the queried number.
+    AnsweredNoLid,
+    /// An empty server reply for a retired alias permits only native PN sessions.
+    NativePhone(wacore_binary::CompactString),
+    /// The query itself failed, so nothing is known.
+    Failed,
+}
+
 enum NativePhonePrecedence {
     Stable,
     Current(wacore_binary::CompactString),
@@ -52,14 +67,8 @@ impl Client {
                         .race_cold_lid_read(&scope, self.lid_pn_cache.retired_phone_owner(&to.user))
                         .await?
                     {
-                        // A retired number alone cannot authorize the old LID on
-                        // a migrated connection. Query its current owner first.
-                        Some(lid)
-                            if !self
-                                .race_cold_lid_read(&scope, self.is_lid_migrated())
-                                .await? =>
-                        {
-                            return Box::pin(self.resolve_cached_dm_lid(to, &lid, &scope)).await;
+                        Some(lid) => {
+                            return Box::pin(self.query_dm_phone(to, &scope, Some(&lid))).await;
                         }
                         _ => None,
                     },
@@ -74,9 +83,7 @@ impl Client {
             }
         };
         match cached {
-            None => Box::pin(self.cold_query_lid_for_pn(to, &scope))
-                .await
-                .map(Some),
+            None => Box::pin(self.query_dm_phone(to, &scope, None)).await,
             Some((lid, persisted, migration_pending)) => {
                 if !persisted || migration_pending {
                     let outcome = self
@@ -241,8 +248,22 @@ impl Client {
             }
             PairVerdict::Conflict | PairVerdict::Absent | PairVerdict::Unknown => {}
         }
-        let outcome = Box::pin(self.cold_query_lid_for_pn(to, scope)).await?;
-        if matches!(verdict, PairVerdict::RetiredPhone { .. })
+        self.query_dm_phone(
+            to,
+            scope,
+            matches!(verdict, PairVerdict::RetiredPhone { .. }).then_some(lid),
+        )
+        .await
+    }
+
+    async fn query_dm_phone(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+        retired: Option<&str>,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        let outcome = self.cold_query_lid_for_pn(to, scope).await?;
+        if let Some(lid) = retired
             && outcome == ColdLidOutcome::AnsweredNoLid
         {
             let replacement = self.recheck_native_phone_route(to, lid, scope).await?;
@@ -282,7 +303,14 @@ impl Client {
         &self,
         to: &Jid,
         scope: &ColdLidScopeRef<'_>,
+        outcome: Option<&ColdLidOutcome>,
     ) -> Result<Jid, SendError> {
+        // A live empty answer rules out routing through the old chat, even
+        // when a migrated account can still resolve that historical alias.
+        if matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
+            self.ensure_cold_lid_scope_ref_current(scope)?;
+            return Ok(to.to_non_ad());
+        }
         self.race_cold_lid_read(scope, self.resolve_dm_wire_jid(to))
             .await
     }

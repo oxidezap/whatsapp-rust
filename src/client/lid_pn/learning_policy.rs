@@ -4,7 +4,7 @@ use super::{
     mapping_to_entry,
 };
 use crate::lid_pn_cache::{
-    LidPnMutationGuard, PersistedPairState, PicturePhoneOwner, is_stale_source,
+    LidPnMutationGuard, PersistedPairState, is_historical_mapping, is_stale_source,
 };
 
 /// Per-mapping write policy, mirroring WhatsApp Web's `createLidPnMappings`
@@ -394,33 +394,18 @@ impl Client {
 
     async fn retry_confirmed_phone_owner(
         &self,
-        lid: &str,
+        mut entry: LidPnEntry,
         incumbent: &LidPnMappingEntry,
         saved: Option<&LidPnMappingEntry>,
         guard: &LidPnMutationGuard<'_>,
     ) -> Option<RecordOutcome> {
         let cache = &self.lid_pn_cache;
-        let Ok(PicturePhoneOwner::Cached {
-            lid: owner,
-            observed_at,
-            source,
-        }) = cache
-            .picture_phone_owner(&incumbent.phone_number, Some(incumbent))
-            .await
-        else {
-            return None;
-        };
-        if owner.as_ref() != lid
-            || (observed_at == incumbent.updated_at && saved.is_some())
-            || saved.is_some_and(|row| {
-                row.updated_at > observed_at
-                    || (row.updated_at == observed_at && row.phone_number != incumbent.phone_number)
-            })
+        if entry.created_at < incumbent.updated_at
+            || (entry.created_at == incumbent.updated_at && saved.is_some())
         {
             return None;
         }
-        let mut rank = observed_at;
-        if rank == incumbent.updated_at {
+        if entry.created_at == incumbent.updated_at {
             // A confirmed but unsaved correction can break the tie. Keep
             // the effective ordering stable across cache clear and restart.
             let Some(next_rank) = incumbent
@@ -430,10 +415,8 @@ impl Client {
             else {
                 return Some(RecordOutcome::NeedsUsync);
             };
-            rank = next_rank;
+            entry.created_at = next_rank;
         }
-        let entry =
-            LidPnEntry::with_timestamp(owner, incumbent.phone_number.as_str(), rank, source);
         cache.add_guarded(&entry, guard).await;
         cache
             .set_migration_pending(&entry.phone_number, &entry.lid, true)
@@ -466,9 +449,12 @@ impl Client {
             .get_lid_mapping(lid)
             .await
             .map_err(mapping_read_error)?;
-        if let Some(outcome) = self
-            .retry_confirmed_phone_owner(lid, &incumbent, saved.as_ref(), guard)
-            .await
+        if let Some(entry) = self
+            .newer_confirmed_phone_entry(lid, phone, saved.as_ref())
+            .await?
+            && let Some(outcome) = self
+                .retry_confirmed_phone_owner(entry, &incumbent, saved.as_ref(), guard)
+                .await
         {
             return Ok(Some(outcome));
         }
@@ -522,8 +508,14 @@ impl Client {
         let forward = cache.get_entry_by_phone(phone).await;
         let stored_owner = durable_forward.as_ref().filter(|row| row.lid != lid);
         if let Some(stored_owner) = stored_owner
+            && let Some(entry) = &retry
             && let Some(outcome) = self
-                .retry_confirmed_phone_owner(lid, stored_owner, durable_reverse.as_ref(), guard)
+                .retry_confirmed_phone_owner(
+                    entry.clone(),
+                    stored_owner,
+                    durable_reverse.as_ref(),
+                    guard,
+                )
                 .await
         {
             return outcome;
@@ -569,6 +561,9 @@ impl Client {
                         && reverse.updated_at == forward.updated_at
                 })
         });
+        if retry.is_none() && durable_owner.as_ref().is_some_and(is_historical_mapping) {
+            return RecordOutcome::Skipped;
+        }
         let verified_owner = durable_owner.is_some();
         let resume_migration = verified_owner
             && (cache.persisted_pair_state(phone, lid).await != PersistedPairState::Persisted

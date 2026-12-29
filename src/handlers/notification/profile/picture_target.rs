@@ -1,5 +1,5 @@
 use crate::client::{Client, DurablePhoneMatch, NotificationScope};
-use crate::lid_pn_cache::{LearningSource, PictureHashMatch, is_ranked_historical_alias};
+use crate::lid_pn_cache::{PictureHashMatch, is_historical_mapping};
 use std::time::Duration;
 use wacore::crypto::{contact_notification_hash, parse_contact_notification_hash};
 use wacore::store::error::Result as StoreResult;
@@ -101,8 +101,11 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             PictureHashMatch::Candidate(lid) => (Some(lid), false),
             PictureHashMatch::Missing => (None, false),
         };
-        let mut result = read_durable_picture_target(client, hash).await;
-        match cache.picture_hash_match(hash).await {
+        // A matching LID or another valid phone does not reinstate a rejected
+        // alias. Apply the exclusions before reconciling any cached hints.
+        let mut rejected = Vec::new();
+        let mut result = read_durable_picture_target(client, hash, &mut rejected).await;
+        match cache.picture_match_excluding(hash, &rejected).await {
             PictureHashMatch::Verified(lid) => {
                 return Ok(ColdTarget::Stable(Some(Jid::lid(lid.as_ref()))));
             }
@@ -114,11 +117,11 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
                 candidate = Some(lid);
                 ambiguous = false;
             }
+            PictureHashMatch::Missing if !rejected.is_empty() => {
+                candidate = None;
+                ambiguous = false;
+            }
             PictureHashMatch::Missing => {}
-        }
-        if let Ok(DurableHashMatch::RejectedPhones(phones)) = &result {
-            candidate = cache.surviving_picture_candidate(hash, phones).await;
-            result = Ok(DurableHashMatch::Missing);
         }
         if matches!(result, Ok(DurableHashMatch::Missing))
             && let Some(hint) = &candidate
@@ -134,7 +137,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
         let aliases_agree =
             if ambiguous && let Ok(DurableHashMatch::Unique { lid, phone }) = &result {
                 cache
-                    .picture_aliases_agree(hash, lid, phone.as_deref())
+                    .picture_aliases_agree(hash, lid, phone.as_deref(), &rejected)
                     .await
             } else {
                 !ambiguous
@@ -145,7 +148,7 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             let target = match result? {
                 DurableHashMatch::Unsettled => continue,
                 DurableHashMatch::Ambiguous => None,
-                DurableHashMatch::RejectedPhones(_) | DurableHashMatch::Missing => {
+                DurableHashMatch::Missing => {
                     candidate.map(|binding| Jid::lid(binding.lid.as_ref()))
                 }
                 DurableHashMatch::Unique { lid, phone }
@@ -174,7 +177,6 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
 
 enum DurableHashMatch {
     Missing,
-    RejectedPhones(Vec<String>),
     Unique { lid: String, phone: Option<String> },
     Ambiguous,
     Unsettled,
@@ -211,6 +213,7 @@ async fn revalidate_cached_phone(
 async fn read_durable_picture_target(
     client: &Client,
     hash: [u8; 3],
+    rejected: &mut Vec<String>,
 ) -> StoreResult<DurableHashMatch> {
     let backend = client.persistence_manager.backend();
     let mut lid = None;
@@ -229,13 +232,14 @@ async fn read_durable_picture_target(
     client
         .lid_pn_cache
         .append_retained_picture_phones(hash, &mut phones);
-    match (lid, read_durable_phone_candidates(client, phones).await?) {
+    match (
+        lid,
+        read_durable_phone_candidates(client, phones, rejected).await?,
+    ) {
         (Some(lid), DurableHashMatch::Unique { lid: phone_lid, .. }) if lid != phone_lid => {
             Ok(DurableHashMatch::Ambiguous)
         }
-        (Some(lid), DurableHashMatch::Missing | DurableHashMatch::RejectedPhones(_)) => {
-            Ok(DurableHashMatch::Unique { lid, phone: None })
-        }
+        (Some(lid), DurableHashMatch::Missing) => Ok(DurableHashMatch::Unique { lid, phone: None }),
         (_, result) => Ok(result),
     }
 }
@@ -243,11 +247,11 @@ async fn read_durable_picture_target(
 async fn read_durable_phone_candidates(
     client: &Client,
     mut phones: Vec<String>,
+    rejected: &mut Vec<String>,
 ) -> StoreResult<DurableHashMatch> {
     phones.sort_unstable();
     phones.dedup();
     let mut selected = DurableHashMatch::Missing;
-    let mut rejected = Vec::new();
     for phone in phones {
         // A retired alias left on disk must not turn an otherwise unique
         // live alias into a collision.
@@ -255,13 +259,11 @@ async fn read_durable_phone_candidates(
             DurablePhoneMatch::Unsettled => return Ok(DurableHashMatch::Unsettled),
             DurablePhoneMatch::Missing => continue,
             DurablePhoneMatch::Stored(row) => {
-                if is_ranked_historical_alias(
-                    LearningSource::parse(&row.learning_source),
-                    row.updated_at,
-                ) && client
-                    .confirmed_phone_entry(&row.lid, &phone)
-                    .await?
-                    .is_none_or(|entry| entry.created_at < row.updated_at)
+                if is_historical_mapping(&row)
+                    && client
+                        .confirmed_phone_entry(&row.lid, &phone)
+                        .await?
+                        .is_none_or(|entry| entry.created_at < row.updated_at)
                 {
                     // A surviving reverse alias can answer routing lookups but
                     // cannot identify a picture's subject without confirmation.
@@ -280,15 +282,13 @@ async fn read_durable_phone_candidates(
             phone: Some(phone),
         };
     }
-    if !rejected.is_empty() && matches!(selected, DurableHashMatch::Missing) {
-        return Ok(DurableHashMatch::RejectedPhones(rejected));
-    }
     Ok(selected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lid_pn_cache::LearningSource;
 
     #[tokio::test]
     async fn a_promoted_historical_alias_needs_live_confirmation_for_a_phone_picture() {
@@ -332,14 +332,16 @@ mod tests {
             backend.get_pn_mapping(phone).await.unwrap().unwrap().lid,
             alias
         );
+        let mut rejected = Vec::new();
         assert!(matches!(
-            read_durable_picture_target(&client, contact_notification_hash(phone))
+            read_durable_picture_target(&client, contact_notification_hash(phone), &mut rejected)
                 .await
                 .unwrap(),
-            DurableHashMatch::RejectedPhones(_)
+            DurableHashMatch::Missing
         ));
+        assert_eq!(rejected, [phone]);
         assert!(
-            matches!(read_durable_picture_target(&client, contact_notification_hash(alias)).await.unwrap(), DurableHashMatch::Unique { lid, phone: None } if lid == alias)
+            matches!(read_durable_picture_target(&client, contact_notification_hash(alias), &mut Vec::new()).await.unwrap(), DurableHashMatch::Unique { lid, phone: None } if lid == alias)
         );
 
         client.get_lid_pn_entry_by_user(phone, false).await.unwrap();
@@ -366,7 +368,7 @@ mod tests {
             ))
             .await;
         assert!(
-            matches!(read_durable_picture_target(&client, contact_notification_hash(phone)).await.unwrap(), DurableHashMatch::Unique { lid, .. } if lid == alias)
+            matches!(read_durable_picture_target(&client, contact_notification_hash(phone), &mut Vec::new()).await.unwrap(), DurableHashMatch::Unique { lid, .. } if lid == alias)
         );
     }
 
@@ -405,7 +407,7 @@ mod tests {
             ))
             .await;
         assert!(matches!(
-            read_durable_phone_candidates(&client, vec![retired.into(), surviving.into()]).await.unwrap(),
+            read_durable_phone_candidates(&client, vec![retired.into(), surviving.into()], &mut Vec::new()).await.unwrap(),
             DurableHashMatch::Unique { lid, phone: Some(phone) } if lid == owner && phone == surviving
         ));
     }

@@ -633,8 +633,6 @@ async fn sync_hashed_contact(
         );
         return;
     };
-    // Mirrors WA Web: an in-progress offline resume batches the refresh
-    // (`addUserToPendingDeviceSync`) instead of firing a usync mid-drain.
     client
         .queue_hashed_device_update(Jid::lid(lid.as_ref()), scope, binding, is_offline)
         .await;
@@ -685,10 +683,12 @@ pub(crate) async fn handle_devices_notification_scoped(
     ) && op.devices.is_empty();
     let hash_context = hash_only_update.then(|| {
         let binding = client.device_sync_account_and_revision();
-        let is_offline = client
-            .offline_sync_metrics
-            .active
-            .load(std::sync::atomic::Ordering::Acquire);
+        // The last preview item is dispatched after the active counter clears.
+        let is_offline = node.get_attr("offline").is_some()
+            || client
+                .offline_sync_metrics
+                .active
+                .load(std::sync::atomic::Ordering::Acquire);
         (binding, is_offline)
     });
 

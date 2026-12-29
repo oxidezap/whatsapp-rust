@@ -88,7 +88,10 @@ async fn persist_contact_observations(
             || by_phone.as_ref().is_some_and(|row| row.lid != lid)
         {
             reconcile.push(phone);
-        } else {
+        } else if !by_lid
+            .as_ref()
+            .is_some_and(crate::lid_pn_cache::is_historical_mapping)
+        {
             // An earlier batch can have saved this exact pair before its
             // final write failed. Re-enter learning to finish owed migration.
             seeds.push((lid, phone));
@@ -113,6 +116,32 @@ mod tests {
     use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
     use wacore::appstate_sync::AppStateMutationPersistence;
     use wacore::store::traits::LidPnMappingEntry;
+
+    #[tokio::test]
+    async fn replay_of_a_promoted_historical_alias_preserves_its_rank() {
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let backend = client.persistence_manager.backend();
+        let lid = "100000000000102";
+        let phone = "12025550101";
+        let row = LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: -1,
+            updated_at: -1,
+            learning_source: LearningSource::MigrationSyncOld.as_str().into(),
+        };
+        backend.put_lid_mapping(&row).await.unwrap();
+        for _ in 0..2 {
+            client.lid_pn_cache.clear().await;
+            persist_contact_observations(&client, vec![(lid.into(), phone.into())])
+                .await
+                .unwrap();
+            let stored = backend.get_lid_mapping(lid).await.unwrap().unwrap();
+            assert_eq!(stored.updated_at, row.updated_at);
+            assert_eq!(stored.learning_source, row.learning_source);
+        }
+    }
 
     #[tokio::test]
     async fn a_contact_batch_does_not_seed_a_pair_with_competing_claims() {

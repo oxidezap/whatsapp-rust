@@ -915,43 +915,6 @@ impl LidPnCache {
             .map(|entry| entry.to_entry())
     }
 
-    pub(crate) async fn phone_routing_evidence(
-        &self,
-        phone: &str,
-    ) -> (Option<LidPnEntry>, Option<(Arc<str>, i64)>) {
-        match self.pn_to_entry.get(phone).await {
-            Some(entry) if entry.is_retired_phone_observation() => {
-                (None, Some((entry.lid.clone(), entry.created_at)))
-            }
-            Some(entry) => (Some(entry.to_entry()), None),
-            None => (None, self.retired_phone_route(phone).await),
-        }
-    }
-
-    #[inline(never)]
-    pub(crate) async fn get_pair_entries_checked(
-        &self,
-        phone: &str,
-        lid: &str,
-    ) -> crate::cache_store::CacheResult<(Option<LidPnEntry>, Option<Arc<str>>, Option<i64>)> {
-        let (forward, reverse) = futures::try_join!(
-            self.pn_to_entry.get_checked(phone),
-            self.get_phone_number_checked(lid),
-        )?;
-        let forward = match forward {
-            Some(row) => Some(row),
-            None => self.retired_route_entry(phone).await,
-        };
-        if let Some(entry) = &forward
-            && entry.is_retired_phone_observation()
-        {
-            let mut historical = entry.to_entry();
-            historical.created_at = entry.last_active().unwrap_or(entry.created_at);
-            return Ok((Some(historical), reverse, Some(entry.created_at)));
-        }
-        Ok((forward.map(|entry| entry.to_entry()), reverse, None))
-    }
-
     pub(crate) async fn get_entry(&self, user: &str, is_lid: bool) -> Option<LidPnEntry> {
         if is_lid {
             self.get_entry_by_lid(user).await
@@ -1009,6 +972,28 @@ impl LidPnCache {
             return;
         }
         let previous_lid = self.lid_to_entry.get(&*entry.lid).await;
+        if live
+            && self.is_unbounded_local()
+            && self.startup_finished()
+            && let (Some(lid), Some(phone)) = (&previous_lid, &previous_pn)
+            && Arc::ptr_eq(lid, phone)
+            && !phone.is_retired_phone_observation()
+            && phone.created_at == entry.created_at
+            && phone.learning_source == entry.learning_source
+        {
+            // The shared row already owns both non-evicting keys. An exact
+            // confirmation can keep the compact startup index until a picture
+            // needs it, but must reconcile any previously published witnesses.
+            if !directed || phone.picture_correction_time().is_some() {
+                return;
+            }
+            if phone.is_persisted() && self.picture_state_if_initialized().is_none() {
+                phone
+                    .flags
+                    .fetch_or(FLAG_LIVE_PHONE_OBSERVATION, Ordering::AcqRel);
+                return;
+            }
+        }
         // A live PN row wins a tie until a newer snapshot row supersedes it.
         let prefer_live_pn = previous_pn
             .as_ref()
