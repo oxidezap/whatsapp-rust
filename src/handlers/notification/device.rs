@@ -49,6 +49,23 @@ pub(crate) async fn handle_encrypt_notification(client: &Arc<Client>, nr: &NodeR
     }
 }
 
+/// Whether `jid` is our own phone number or LID.
+///
+/// Phone numbers and LIDs are separate namespaces, so the user part alone is
+/// not enough: a LID that shares digits with our phone number, or a phone
+/// number that shares digits with our LID, belongs to someone else. WA Web's
+/// `isMeAccount` likewise keys on `isSameAccountAndAddressingMode`.
+fn is_own_account(device: &crate::store::Device, jid: &Jid) -> bool {
+    let own = if jid.server.is_pn_family() {
+        device.pn.as_ref()
+    } else if jid.server.is_lid_family() {
+        device.lid.as_ref()
+    } else {
+        None
+    };
+    own.is_some_and(|own| own.user == jid.user)
+}
+
 pub(crate) async fn handle_account_sync_notification(
     client: &Arc<Client>,
     nr: &NodeRef<'_>,
@@ -140,20 +157,7 @@ fn handle_account_sync_privacy(
         debug!(target: "Client/AccountSync", "account_sync privacy without a valid from");
         return;
     };
-    let is_own_account = if from_jid.server.is_pn_family() {
-        snapshot
-            .pn
-            .as_ref()
-            .is_some_and(|pn| pn.user == from_jid.user)
-    } else if from_jid.server.is_lid_family() {
-        snapshot
-            .lid
-            .as_ref()
-            .is_some_and(|lid| lid.user == from_jid.user)
-    } else {
-        false
-    };
-    if !is_own_account {
+    if !is_own_account(&snapshot, &from_jid) {
         warn!(
             target: "Client/AccountSync",
             "Received account_sync privacy for another account: {}",
@@ -300,15 +304,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
 
     // Self-identity changes use a different flow; clearing our own record would break sessions
     let device_snapshot = client.persistence_manager.get_device_snapshot();
-    let is_me = device_snapshot
-        .pn
-        .as_ref()
-        .is_some_and(|pn| pn.user == from_jid.user)
-        || device_snapshot
-            .lid
-            .as_ref()
-            .is_some_and(|lid| lid.user == from_jid.user);
-    if is_me {
+    if is_own_account(&device_snapshot, &from_jid) {
         debug!("Ignoring self-primary identity change");
         return;
     }
@@ -352,12 +348,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     // clearDeviceRecordForIdentityChange (which runs BEFORE the had-prior-identity
     // gate): drop companion device sessions + force a fresh usync of the peer's
     // device list on the next send.
-    if let Some(record) = client.load_device_record(&from_jid.user).await {
-        client
-            .clear_device_record(&from_jid.user, from_jid.server.as_str(), &record)
-            .await;
-    }
-    client.invalidate_device_cache(&from_jid.user).await;
+    client.clear_peer_device_record(&from_jid).await;
 
     // WA Web gates the heavy reset behind loadIdentityKey(addr) != null
     // (WAWebHandleIdentityChange: `if (!isStringNullOrEmpty(t))`). Read the stored
@@ -377,14 +368,17 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     // Reading only the resolved address would false-negative and skip a real reset.
     let backend = client.persistence_manager.backend();
 
-    let mut reset_addrs = vec![resolved.to_protocol_address()];
+    let mut reset_addrs = Vec::new();
     for candidate in [
+        Some(resolved),
         Some(from_jid.clone()),
         stanza_lid.clone(),
         alias.clone().filter(|_| reciprocal),
     ]
     .into_iter()
     .flatten()
+    // A stale mapping can resolve the peer to our own account.
+    .filter(|candidate| !is_own_account(&device_snapshot, candidate))
     {
         let cand_addr = candidate.to_protocol_address();
         if !reset_addrs.contains(&cand_addr) {
@@ -572,15 +566,7 @@ pub(crate) async fn handle_local_identity_change(
     // Self-identity changes use a separate flow; clearing our own record would
     // break our sessions.
     let device_snapshot = client.persistence_manager.get_device_snapshot();
-    let is_me = device_snapshot
-        .pn
-        .as_ref()
-        .is_some_and(|pn| pn.user == sender.user)
-        || device_snapshot
-            .lid
-            .as_ref()
-            .is_some_and(|lid| lid.user == sender.user);
-    if is_me {
+    if is_own_account(&device_snapshot, &sender) {
         return;
     }
 
@@ -589,15 +575,9 @@ pub(crate) async fn handle_local_identity_change(
         sender.observe()
     );
 
-    // Deletes non-primary sessions + all sender key device tracking.
-    if let Some(record) = client.load_device_record(&sender.user).await {
-        client
-            .clear_device_record(&sender.user, sender.server.as_str(), &record)
-            .await;
-    }
-
-    // Force a fresh usync on next send so we re-learn the peer's device list.
-    client.invalidate_device_cache(&sender.user).await;
+    // Deletes non-primary sessions and forces a fresh usync on next send so we
+    // re-learn the peer's device list.
+    client.clear_peer_device_record(&sender).await;
 
     // Re-issue an active trusted-contact token (no-op unless one is live).
     if !sender.is_bot() && !sender.is_status_broadcast() {
@@ -856,10 +836,7 @@ pub(crate) async fn handle_account_sync_devices(
 
     // Check if notification is about our own account
     // Matches WhatsApp Web's isSameAccountAndAddressingMode check
-    let is_own_account = own_pn.is_some_and(|pn| pn.is_same_user_as(&from_jid))
-        || own_lid.is_some_and(|lid| lid.is_same_user_as(&from_jid));
-
-    if !is_own_account {
+    if !is_own_account(&device_snapshot, &from_jid) {
         // WhatsApp Web logs "wid-is-not-self" error in this case
         warn!(
             target: "Client/AccountSync",

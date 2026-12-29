@@ -1335,14 +1335,6 @@ impl Client {
                 all_dm_jids.append(&mut own_devices);
             }
 
-            // Exclude exact sender device (WA Web: isMeDevice in getFanOutList)
-            // so ensure_e2e_sessions never creates a self-session
-            all_dm_jids.retain(|j| {
-                let is_sender = crate::retry::same_user_device(j, own_jid)
-                    || own_lid.is_some_and(|lid| crate::retry::same_user_device(j, lid));
-                !is_sender
-            });
-
             // own_cached is keyed by the bot's PN, so own devices come back
             // PN-addressed (either Server::Pn or Server::Hosted). The server rejects
             // a stanza that mixes PN and LID participants, so align own devices to LID
@@ -1352,7 +1344,11 @@ impl Client {
                 let lid =
                     own_lid.ok_or(crate::usync::DeviceSyncErrorKind::MissingOwnLidForLidDm)?;
                 for j in all_dm_jids.iter_mut() {
-                    if j.server.is_pn_family() && j.is_same_user_as(own_jid) {
+                    // Preserve the original sender address until the DM partition excludes it.
+                    if j.server.is_pn_family()
+                        && j.device != own_jid.device
+                        && j.is_same_user_as(own_jid)
+                    {
                         *j = lid.with_device_hosting(j.device, j.is_hosted());
                     }
                 }
@@ -3959,13 +3955,107 @@ impl Client {
     pub(crate) async fn clear_device_record(
         &self,
         user: &str,
-        _server: &str,
+        lookup: &UserLookupKeys,
         record: &wacore::store::traits::DeviceListRecord,
     ) {
         let _identity_change = self.signal_cache.identity_continuity.changing([user]);
-        self.clear_device_record_unflushed(user, record).await;
+        self.clear_device_record_for_lookup_unflushed(lookup, record)
+            .await;
         self.flush_signal_cache_batch_safe_logged("delete_sessions_for_devices", None)
             .await;
+    }
+
+    /// Drop a peer's companion sessions and device list after its primary
+    /// identity changed, so the next send runs a fresh usync.
+    ///
+    /// The registry is keyed by bare user, so a peer whose digits equal our own
+    /// PN or LID reaches our row. That row is never read or deleted here. The
+    /// peer's remaining roster may then be missing or partial, so its stored
+    /// Signal addresses supply companion IDs too.
+    pub(crate) async fn clear_peer_device_record(&self, peer: &Jid) {
+        let mut lookup = self.resolve_device_cleanup_keys(peer).await;
+        let resolved_keys = lookup.all_keys().count();
+        // A retired LID can still name a phone that now belongs to another LID.
+        let phone_moved = if let UserLookupKeys::LidWithPn { lid, pn } = &lookup {
+            let current = self.lid_pn_cache.get_current_lid(pn).await;
+            current.is_some_and(|current| current != *lid)
+        } else {
+            false
+        };
+        // Digits alone, or a stale mapping, can also resolve to our own account.
+        let device = self.persistence_manager.get_device_snapshot();
+        let names_us = [&device.pn, &device.lid]
+            .into_iter()
+            .flatten()
+            .any(|own| lookup.includes_account(own));
+        if phone_moved || names_us {
+            let user = peer.user.clone();
+            lookup = match peer.server.user_server() {
+                Server::Pn => UserLookupKeys::PnOnly { user },
+                Server::Lid => UserLookupKeys::LidOnly { user },
+                _ => return,
+            };
+        }
+        let registry = self.peer_registry_lookup(&lookup);
+        let usable_keys = registry.as_ref().map_or(0, |keys| keys.all_keys().count());
+        let mut record = None;
+        if let Some(registry) = &registry {
+            match self.load_device_record_in(registry, None).await {
+                Ok(found) => record = found,
+                Err(error) => warn!("clear_peer_device_record: DB lookup failed: {error}"),
+            }
+        }
+        if usable_keys < resolved_keys {
+            match self
+                .recover_device_cleanup_record_with_lookup(peer, &lookup)
+                .await
+            {
+                Ok(mut scanned) => {
+                    if let Some(roster) = &record {
+                        let mut devices = std::mem::take(&mut scanned.devices).into_vec();
+                        merge_cleanup_devices(&mut devices, &roster.devices);
+                        scanned.devices = devices.into_boxed_slice();
+                    }
+                    record = Some(scanned);
+                }
+                Err(error) => warn!("clear_peer_device_record: address scan failed: {error:#}"),
+            }
+        }
+        if let Some(record) = record {
+            self.clear_device_record(&peer.user, &lookup, &record).await;
+        }
+        let Some(registry) = registry else {
+            return;
+        };
+        let guard = self.device_topology.lock_registry().await;
+        // Best effort: the callee logs each failed key.
+        let _ = self
+            .try_invalidate_device_cache_for_lookup_guarded(&peer.user, &registry, &guard)
+            .await;
+    }
+
+    /// `lookup` without the registry keys that belong to our own account.
+    fn peer_registry_lookup(&self, lookup: &UserLookupKeys) -> Option<UserLookupKeys> {
+        let device = self.persistence_manager.get_device_snapshot();
+        let is_own = |key: &str| {
+            [&device.pn, &device.lid]
+                .into_iter()
+                .flatten()
+                .any(|own| own.user == key)
+        };
+        match lookup {
+            UserLookupKeys::LidWithPn { lid, pn } | UserLookupKeys::PnWithLid { lid, pn } => {
+                match (is_own(lid), is_own(pn)) {
+                    (false, false) => Some(lookup.clone()),
+                    (true, false) => Some(UserLookupKeys::PnOnly { user: pn.clone() }),
+                    (false, true) => Some(UserLookupKeys::LidOnly { user: lid.clone() }),
+                    (true, true) => None,
+                }
+            }
+            UserLookupKeys::Unknown { user }
+            | UserLookupKeys::PnOnly { user }
+            | UserLookupKeys::LidOnly { user } => (!is_own(user)).then(|| lookup.clone()),
+        }
     }
 
     pub(crate) async fn clear_device_record_unflushed(
@@ -6321,7 +6411,7 @@ mod tests {
             .await
             .expect("resolve should succeed");
         assert!(
-            std::sync::Arc::ptr_eq(&stale, &first),
+            Arc::ptr_eq(&stale, &first),
             "same Arc + same generation must be a memo hit"
         );
 
@@ -6393,7 +6483,7 @@ mod tests {
             .await
             .expect("resolve");
         assert!(
-            std::sync::Arc::ptr_eq(&stale, &first),
+            Arc::ptr_eq(&stale, &first),
             "non-member changes must re-stamp, not recompute"
         );
 
@@ -8753,7 +8843,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("15551234567:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         let elem = make_device_element(3, Some(5));
@@ -8797,7 +8887,7 @@ mod tests {
         ]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         // Re-add device 3 (already exists) — should NOT invalidate cache
@@ -10724,7 +10814,7 @@ mod tests {
         let map = SenderKeyDeviceMap::from_db_rows(&[(format!("{user}:5@s.whatsapp.net"), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         client.patch_device_remove(user, 5).await;
@@ -10732,7 +10822,7 @@ mod tests {
         let reloaded = client
             .sender_key_device_cache
             .get_or_init(group, async {
-                std::sync::Arc::new(SenderKeyDeviceMap::from_db_rows(
+                Arc::new(SenderKeyDeviceMap::from_db_rows(
                     &client
                         .persistence_manager
                         .get_sender_key_devices(group)
@@ -10865,7 +10955,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("99999999999:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         let elem = make_device_element(3, Some(5));
@@ -10892,7 +10982,7 @@ mod tests {
             SenderKeyDeviceMap::from_db_rows(&[("99999999999:0@s.whatsapp.net".into(), true)]);
         client
             .sender_key_device_cache
-            .get_or_init(group, async { std::sync::Arc::new(map) })
+            .get_or_init(group, async { Arc::new(map) })
             .await;
 
         client.patch_device_remove("15551234567", 5).await;
@@ -10968,10 +11058,11 @@ mod tests {
         assert!(rows.is_empty(), "sender_key_devices must be cleared");
     }
 
-    /// No rotation when removed participants never received an SKDM — there
-    /// is nothing for them to decrypt forward, so don't pay the redistribute cost.
+    /// A retry cools the row of a device that may already hold the key, so a
+    /// cold row still rotates. Only an untracked participant, who was never
+    /// sent the key, skips the redistribute cost.
     #[tokio::test]
-    async fn participant_remove_skips_rotation_when_none_had_key() {
+    async fn participant_remove_skips_rotation_only_when_untracked() {
         use std::str::FromStr;
         use wacore::libsignal::protocol::SenderKeyRecord;
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
@@ -11000,20 +11091,18 @@ mod tests {
             .await
             .unwrap();
 
-        client
-            .rotate_sender_key_on_participant_remove(&group, &["271060335329480"])
-            .await;
-
         let device_snapshot = client.persistence_manager.get_device_snapshot();
-        let key = client
-            .signal_cache
-            .get_sender_key(&sk_name, &*device_snapshot.backend)
-            .await
-            .unwrap();
-        assert!(
-            key.is_some(),
-            "sender key must survive when removed had no key"
-        );
+        for (removed, survives) in [("271060335329499", true), ("271060335329480", false)] {
+            client
+                .rotate_sender_key_on_participant_remove(&group, &[removed])
+                .await;
+            let key = client
+                .signal_cache
+                .get_sender_key(&sk_name, &*device_snapshot.backend)
+                .await
+                .unwrap();
+            assert_eq!(key.is_some(), survives, "removed {removed}");
+        }
     }
 
     #[tokio::test]
@@ -11309,11 +11398,11 @@ mod tests {
     /// returns Ok: the durable row is the truth from here on.
     #[tokio::test]
     async fn single_publish_cache_failure_evicts_shadow_and_records_topology_once() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -11321,7 +11410,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "single_publish_cache_failure",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -11368,11 +11457,11 @@ mod tests {
     /// advance, and reads see the committed LID roster.
     #[tokio::test]
     async fn migration_cache_failure_evicts_stale_lid_and_records_both_aliases() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -11380,7 +11469,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "migration_cache_failure",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -11473,11 +11562,11 @@ mod tests {
     /// companions; with eviction itself failing it returns Err.
     #[tokio::test]
     async fn single_publish_cache_failure_evicts_alias_shadow() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -11485,7 +11574,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "single_publish_alias_shadow",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -11640,11 +11729,11 @@ mod tests {
             (false, false, 0usize),
             (true, true, 1usize),
         ] {
-            let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+            let store = Arc::new(crate::test_utils::FailingCacheStore::default());
             let config = crate::cache_config::CacheConfig {
                 cache_stores: crate::cache_config::CacheStores {
                     device_registry_cache: Some(
-                        store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                        store.clone() as Arc<dyn crate::cache_store::CacheStore>
                     ),
                     ..Default::default()
                 },
@@ -11653,8 +11742,8 @@ mod tests {
             let (mut probe, _dropped) = ProbeBackend::new();
             probe.fail_device_lists_after = Some(backend_after);
             let (client, _transport) = create_iq_test_client_with_runtime_and_config(
-                std::sync::Arc::new(probe),
-                std::sync::Arc::new(crate::runtime_impl::TokioRuntime),
+                Arc::new(probe),
+                Arc::new(crate::runtime_impl::TokioRuntime),
                 config,
             )
             .await;
@@ -11829,11 +11918,11 @@ mod tests {
     /// ride the retained stale entry.
     #[tokio::test]
     async fn guarded_invalidate_records_topology_once_when_cache_delete_fails() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = crate::cache_config::CacheConfig {
             cache_stores: crate::cache_config::CacheStores {
                 device_registry_cache: Some(
-                    store.clone() as std::sync::Arc<dyn crate::cache_store::CacheStore>
+                    store.clone() as Arc<dyn crate::cache_store::CacheStore>
                 ),
                 ..Default::default()
             },
@@ -11841,7 +11930,7 @@ mod tests {
         };
         let client = crate::test_utils::create_test_client_with_config(
             "guarded_invalidate_topology",
-            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+            Arc::new(crate::test_utils::MockHttpClient),
             config,
         )
         .await;
@@ -12218,30 +12307,7 @@ mod tests {
         );
     }
 
-    /// A message to our own chat addresses each own device exactly once and
-    /// never the sending device itself.
-    #[tokio::test]
-    async fn dm_devices_memo_self_dm_stays_correct() {
-        let client = create_test_client().await;
-        setup_device_record(&client, DM_OWN_PN, &[0, 1, 2, 4]).await;
-        let recipient = Jid::pn(DM_OWN_PN);
-
-        let first = resolve_dm(&client, &recipient, crate::cache::Freshness::CachePreferred)
-            .await
-            .expect("self-DM resolve");
-        assert_eq!(
-            device_ids_of(first.devices(), DM_OWN_PN),
-            vec![0, 2, 4],
-            "the sending device is excluded and no device is addressed twice"
-        );
-        assert_eq!(first.devices().len(), 3, "no cross-namespace duplicates");
-
-        let second = resolve_dm(&client, &recipient, crate::cache::Freshness::CachePreferred)
-            .await
-            .expect("repeat self-DM resolve");
-        assert_eq!(dm_recomputes(&client), 1, "a repeat self-DM hits the memo");
-        assert!(Arc::ptr_eq(&first, &second));
-    }
+    mod dm_identity;
 
     /// Hosted devices are included in 1:1 DM fan-out for WhatsApp Business Coexistence
     /// (WA Web: WAWebSendUserMsgJob and WAWebDBDeviceListFanout), on the memoized

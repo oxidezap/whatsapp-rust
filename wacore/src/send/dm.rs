@@ -3,10 +3,11 @@
 use super::*;
 use std::future::Future;
 
-fn is_exact_dm_sender_device(device_jid: &Jid, own_jid: &Jid, own_lid: Option<&Jid>) -> bool {
-    (device_jid.is_same_user_as(own_jid) && device_jid.device == own_jid.device)
-        || own_lid
-            .is_some_and(|lid| device_jid.is_same_user_as(lid) && device_jid.device == lid.device)
+fn dm_sender_address<'a>(jid: &Jid, own_jid: &'a Jid, own_lid: Option<&'a Jid>) -> Option<&'a Jid> {
+    let matches = |own: &&Jid| crate::types::jid::same_account_user(jid, own);
+    Some(own_jid)
+        .filter(matches)
+        .or_else(|| own_lid.filter(matches))
 }
 
 #[cfg_attr(
@@ -25,14 +26,17 @@ pub(crate) fn partition_dm_devices(
     let mut recipient_count = 0;
     let mut device_index = 0;
     while device_index < all_devices.len() {
-        if is_exact_dm_sender_device(&all_devices[device_index], own_jid, own_lid) {
-            all_devices.swap_remove(device_index);
-            continue;
-        }
-
-        if !all_devices[device_index].matches_user_or_lid(own_jid, own_lid) {
-            all_devices.swap(device_index, recipient_count);
-            recipient_count += 1;
+        let device = &all_devices[device_index];
+        match dm_sender_address(device, own_jid, own_lid) {
+            Some(sender) if sender.device == device.device => {
+                all_devices.swap_remove(device_index);
+                continue;
+            }
+            Some(_) => {}
+            None => {
+                all_devices.swap(device_index, recipient_count);
+                recipient_count += 1;
+            }
         }
         device_index += 1;
     }
@@ -497,7 +501,7 @@ async fn prepare_dm_stanza_inner(
             )
             .into());
         }
-    } else if !to_jid.matches_user_or_lid(own_jid, own_lid)
+    } else if dm_sender_address(to_jid, own_jid, own_lid).is_none()
         && (audience == DmAudience::RecipientRequired || own_other_devices.is_empty())
     {
         return Err(NoRecipientDeviceError::Unresolved.into());
@@ -940,54 +944,4 @@ where
 }
 
 #[cfg(test)]
-mod partition_tests {
-    use super::*;
-
-    /// Classification is in place, so a fan-out that drops nothing keeps the
-    /// caller's allocation: the freeze into a boxed slice is a no-op when the
-    /// input was already exact, and no per-partition `Vec` is ever built.
-    #[test]
-    fn partition_dm_devices_reuses_an_exact_input_allocation() {
-        let own_jid = Jid::lid_device("123456789".to_owned(), 7);
-        // `vec![]` allocates exactly three slots, so the freeze below has no
-        // slack to hand back and must leave the buffer where it is.
-        let devices = vec![
-            Jid::lid_device("987654321".to_owned(), 0),
-            Jid::lid_device("123456789".to_owned(), 0),
-            Jid::lid_device("987654321".to_owned(), 1),
-        ];
-        let allocation = devices.as_ptr();
-
-        let partitioned = partition_dm_devices(devices, &own_jid, None);
-
-        assert_eq!(partitioned.devices.as_ptr(), allocation);
-        assert_eq!(partitioned.devices.len(), 3);
-    }
-
-    #[test]
-    fn partition_dm_devices_splits_recipients_from_own_devices() {
-        let own_jid = Jid::lid_device("123456789".to_owned(), 7);
-        let devices = vec![
-            Jid::lid_device("987654321".to_owned(), 0),
-            Jid::lid_device("123456789".to_owned(), 0),
-            own_jid.clone(),
-            Jid::lid_device("987654321".to_owned(), 1),
-        ];
-
-        let partitioned = partition_dm_devices(devices, &own_jid, None);
-
-        // The sending device is dropped, so the frozen slice holds exactly the
-        // three survivors rather than the four slots it was built in.
-        assert_eq!(partitioned.devices.len(), 3);
-        assert_eq!(partitioned.valid_devices().len(), 3);
-        assert_eq!(partitioned.recipient_devices().len(), 2);
-        assert_eq!(partitioned.own_other_devices().len(), 1);
-        assert!(
-            partitioned
-                .recipient_devices()
-                .iter()
-                .all(|device| device.user == "987654321")
-        );
-        assert_eq!(partitioned.own_other_devices()[0].device, 0);
-    }
-}
+mod partition_tests;
