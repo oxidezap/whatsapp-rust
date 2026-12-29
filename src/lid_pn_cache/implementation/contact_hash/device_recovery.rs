@@ -1,0 +1,170 @@
+use super::*;
+
+impl LidPnCache {
+    pub(crate) async fn remember_unresolved_phone(
+        &self,
+        phone: Arc<str>,
+        _guard: &LidPnMutationGuard<'_>,
+    ) {
+        let key = contact_hash_key(&phone);
+        if self
+            .contact_hash_to_lid
+            .get(&key)
+            .await
+            .is_some_and(|entry| entry.device().is_some())
+        {
+            return;
+        }
+        let phones = Arc::clone(
+            self.mapping_aux
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert_default()
+                .unresolved_device_phones
+                .get_or_insert_with(|| Arc::new(self.contact_hash_to_lid.empty_sibling())),
+        );
+        phones.insert(key, phone).await;
+    }
+
+    pub(in super::super) fn unresolved_device_phones(
+        &self,
+    ) -> Option<Arc<super::super::Cache<u32, Arc<str>>>> {
+        self.mapping_aux
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()?
+            .unresolved_device_phones
+            .clone()
+    }
+
+    pub(crate) async fn remember_recovered_lid_hash(
+        &self,
+        lid: &Arc<str>,
+        _guard: &LidPnMutationGuard<'_>,
+    ) {
+        self.remember_device_hash(contact_hash_key(lid), lid).await;
+    }
+
+    pub(crate) async fn unresolved_phone_for_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
+        self.unresolved_device_phones()?
+            .get(&pack_contact_hash(hash))
+            .await
+    }
+
+    pub(crate) async fn forget_unresolved_phone(
+        &self,
+        phone: &str,
+        lid: &str,
+        _guard: &LidPnMutationGuard<'_>,
+    ) {
+        let key = contact_hash_key(phone);
+        if self
+            .contact_hash_to_lid
+            .get(&key)
+            .await
+            .is_some_and(|entry| {
+                entry
+                    .device()
+                    .is_some_and(|route| route.names_phone(phone) && route.lid().as_ref() == lid)
+            })
+            && let Some(phones) = self.unresolved_device_phones()
+            && phones
+                .get(&key)
+                .await
+                .is_some_and(|value| value.as_ref() == phone)
+        {
+            phones.invalidate(&key).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wacore::crypto::contact_notification_hash;
+
+    #[tokio::test]
+    async fn finishing_startup_keeps_the_only_pending_phone_hint() {
+        let cache = LidPnCache::new();
+        let phone = "12025550111";
+        let startup = cache.warm_up_guard();
+        {
+            let guard = cache.lock_mutation().await;
+            cache.remember_unresolved_phone(phone.into(), &guard).await;
+        }
+        drop(startup);
+        assert_eq!(
+            cache
+                .unresolved_phone_for_hash(contact_notification_hash(phone))
+                .await
+                .as_deref(),
+            Some(phone)
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_picture_entries_leave_device_retry_hints_available() {
+        let cache = LidPnCache::new();
+        let phone = "12025550111";
+        let hash = contact_notification_hash(phone);
+        {
+            let guard = cache.lock_mutation().await;
+            cache.remember_unresolved_phone(phone.into(), &guard).await;
+        }
+        cache
+            .store_picture_details(pack_contact_hash(hash), ContactHashDetails::default())
+            .await;
+        cache
+            .mark_picture_hash_checked(
+                hash,
+                "111111111111111",
+                cache.mutation_generation(),
+                cache.durable_mapping_generation(),
+            )
+            .await;
+        assert!(matches!(
+            cache.picture_hash_match(hash).await,
+            PictureHashMatch::Verified(_)
+        ));
+        assert_eq!(
+            cache.unresolved_phone_for_hash(hash).await.as_deref(),
+            Some(phone)
+        );
+    }
+
+    #[tokio::test]
+    async fn device_retry_memory_includes_unshared_phone_strings() {
+        let mut bytes = Vec::new();
+        for phone in ["1202555011", "120255501123456"] {
+            let cache = LidPnCache::new();
+            let guard = cache.lock_mutation().await;
+            cache.remember_unresolved_phone(phone.into(), &guard).await;
+            let stats = cache.contact_hash_stats().await;
+            assert_eq!(stats.entries, 1);
+            bytes.push(stats.bytes);
+        }
+        assert_eq!(bytes[1] - bytes[0], 5);
+    }
+
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn maintenance_expires_unresolved_phones_on_the_contact_clock() {
+        use crate::cache_config::CacheEntryConfig;
+        use std::time::Duration;
+        use wacore::time::{Instant, VirtualClock};
+
+        let idle = Duration::from_secs(30);
+        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let mut cache = LidPnCache::with_config(&CacheEntryConfig::new(Some(idle), u64::MAX), None);
+        cache.contact_hash_to_lid = cache.contact_hash_to_lid.with_clock(Some(clock.clone()));
+        for phone in ["12025550111", "12025550112"] {
+            let guard = cache.lock_mutation().await;
+            cache.remember_unresolved_phone(phone.into(), &guard).await;
+            drop(guard);
+            assert_eq!(cache.contact_hash_stats().await.entries, 1);
+            clock.advance(idle).unwrap();
+            cache.run_pending_tasks().await;
+            assert_eq!(cache.contact_hash_stats().await.entries, 0);
+        }
+    }
+}

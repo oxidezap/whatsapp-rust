@@ -3507,6 +3507,7 @@ impl Client {
     /// the refresh by the whole connection, and a user who added a second
     /// new device weeks later would never get another refresh. WA Web's
     /// `syncDeviceListJob` is likewise keyed only while the job runs.
+    #[cfg(test)]
     pub(crate) async fn schedule_unknown_device_sync(
         self: &Arc<Self>,
         user_jid: Jid,
@@ -3542,6 +3543,14 @@ impl Client {
                 log::debug!(
                     "Queueing {} for pending device sync (offline)",
                     user_jid.observe()
+                );
+            }
+            let generation = self.connection_generation.load(Ordering::Acquire);
+            if self.pending_device_sync.offline_flush_started(generation) {
+                crate::usync::spawn_offline_device_followups(
+                    self.clone(),
+                    vec![user_jid],
+                    (account, account_revision),
                 );
             }
             return;

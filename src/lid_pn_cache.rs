@@ -5,9 +5,32 @@
 
 mod implementation;
 
-pub(crate) use implementation::{LidPnMutationGuard, yield_once};
+pub(crate) use implementation::{
+    LidPnMutationGuard, PictureHashCandidate, PictureHashMatch, PicturePhoneOwner, yield_once,
+};
 
 pub use wacore::types::{LearningSource, LidPnEntry};
+
+pub(crate) fn is_stale_source(source: LearningSource) -> bool {
+    matches!(
+        source,
+        LearningSource::MigrationSyncOld | LearningSource::BlocklistInactive
+    )
+}
+
+pub(crate) fn is_ranked_historical_alias(source: LearningSource, rank: i64) -> bool {
+    rank < 0 && is_stale_source(source)
+}
+
+pub(crate) fn is_live_phone_authority(source: LearningSource) -> bool {
+    matches!(
+        source,
+        LearningSource::Usync
+            | LearningSource::RecipientLatestLid
+            | LearningSource::MigrationSyncLatest
+            | LearningSource::BlocklistActive
+    )
+}
 
 #[cfg(feature = "bench-harness")]
 #[doc(hidden)]

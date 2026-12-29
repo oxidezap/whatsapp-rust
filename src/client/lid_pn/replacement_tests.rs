@@ -10,14 +10,26 @@ async fn test_record_replacement_inherits_pending_migration() {
     let lid_new = "200000000000043";
     let guard = client.lid_pn_cache.lock_mutation().await;
     let _ = client
-        .record_lid_pn_in_memory_guarded(lid_old, phone, LearningSource::Other, Some(100), &guard)
+        .record_lid_pn_in_memory_guarded(
+            lid_old,
+            phone,
+            LearningSource::Other,
+            LearnKind::Fresh,
+            &guard,
+        )
         .await;
     client
         .lid_pn_cache
         .set_migration_pending(phone, lid_old, true)
         .await;
     let outcome = client
-        .record_lid_pn_in_memory_guarded(lid_new, phone, LearningSource::Usync, Some(200), &guard)
+        .record_lid_pn_in_memory_guarded(
+            lid_new,
+            phone,
+            LearningSource::Usync,
+            LearnKind::Fresh,
+            &guard,
+        )
         .await;
     drop(guard);
     assert!(matches!(
@@ -25,7 +37,7 @@ async fn test_record_replacement_inherits_pending_migration() {
         RecordOutcome::Written {
             work: MigrationWork::Full,
             ref entry,
-        } if entry.created_at == 200
+        } if entry.lid.as_ref() == lid_new
     ));
     assert_eq!(
         client

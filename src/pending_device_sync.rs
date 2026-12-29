@@ -4,8 +4,8 @@
 //! `MemoryReport.pending_device_sync` adds up queued offline users, online
 //! refresh claims and retained cleanup records. Each collection deduplicates
 //! by user independently. A user with a queued refresh and unfinished cleanup
-//! contributes two entries. A flush temporarily owns the offline entries it
-//! takes, so they leave the count until requeued.
+//! contributes two entries. Offline claims remain counted until the flush
+//! retires or requeues them.
 //!
 //! Offline work and unfinished cleanup survive an ordinary disconnect.
 //! Online claims belong to one connection generation and binding epoch.
@@ -76,9 +76,15 @@ pub(crate) struct RetainedIdentityReset {
     pub(crate) invalidate_registry: bool,
 }
 
+enum OfflineClaim {
+    InFlight,
+    NotifiedAgain,
+}
+
 #[derive(Default)]
 struct PendingQueueState {
     offline: HashSet<Jid>,
+    offline_in_flight: HashMap<Jid, OfflineClaim>,
     /// One claim per user, storing its `(connection generation,
     /// binding epoch)`. A claim from a newer generation replaces the
     /// stored one in place; a caller whose sampled generation has
@@ -148,23 +154,41 @@ pub(crate) struct PendingDeviceSync {
     /// identity/binding checks only — no I/O, no callbacks into this
     /// queue, short holds.
     state: std::sync::Mutex<Option<Box<PendingQueueState>>>,
-    /// Terminal seal, set under the lock by [`Self::clear_all`] even
-    /// when no state was ever allocated. Admission checks it under the
-    /// same lock, so work arriving after shutdown is rejected instead
-    /// of resurrecting state a dead client will never flush.
-    sealed: std::sync::atomic::AtomicBool,
+    // Zero precedes the first flush. A terminal seal wins even against
+    // a late flush from a retired connection, since publication uses fetch_max.
+    offline_phase: portable_atomic::AtomicU64,
+}
+
+enum OfflineTake<'a> {
+    Claim(Option<&'a Jid>),
+    #[cfg(test)]
+    Unclaimed,
 }
 
 impl PendingDeviceSync {
     pub(crate) fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(None),
-            sealed: std::sync::atomic::AtomicBool::new(false),
+            offline_phase: portable_atomic::AtomicU64::new(0),
         }
     }
 
+    const SEALED: u64 = u64::MAX;
+
+    pub(crate) fn mark_offline_flush_started(&self, generation: u64) {
+        if let Some(phase) = generation.checked_add(1).filter(|&n| n != Self::SEALED) {
+            self.offline_phase
+                .fetch_max(phase, portable_atomic::Ordering::Release);
+        }
+    }
+
+    pub(crate) fn offline_flush_started(&self, generation: u64) -> bool {
+        let phase = self.offline_phase.load(portable_atomic::Ordering::Acquire);
+        phase != Self::SEALED && phase.checked_sub(1) == Some(generation)
+    }
+
     fn is_sealed(&self) -> bool {
-        self.sealed.load(std::sync::atomic::Ordering::SeqCst)
+        self.offline_phase.load(portable_atomic::Ordering::Acquire) == Self::SEALED
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<PendingQueueState>>> {
@@ -217,12 +241,10 @@ impl PendingDeviceSync {
         }
         let state = guard.get_or_insert_with(Box::default);
         Self::bind(state, current.as_ref(), current_revision);
-        if state.offline.contains(jid) {
-            false
-        } else {
-            state.offline.insert(jid.clone());
-            true
+        if let Some(claim) = state.offline_in_flight.get_mut(jid) {
+            *claim = OfflineClaim::NotifiedAgain;
         }
+        state.offline.insert(jid.clone())
     }
 
     /// Claim a user for one online refresh on one connection under one
@@ -334,11 +356,46 @@ impl PendingDeviceSync {
     /// discarded through the one [`Self::bind`] path and nothing is
     /// taken.
     #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn take_offline_scoped(
         &self,
         expected_account: Option<&Jid>,
         expected_epoch: u64,
         expected_revision: u64,
+        current_identity: impl FnOnce() -> (Option<Jid>, u64),
+    ) -> Option<Vec<Jid>> {
+        self.take_offline_work(
+            expected_account,
+            expected_epoch,
+            expected_revision,
+            OfflineTake::Unclaimed,
+            current_identity,
+        )
+    }
+
+    pub(crate) fn claim_offline_scoped(
+        &self,
+        expected_account: Option<&Jid>,
+        expected_epoch: u64,
+        expected_revision: u64,
+        only: Option<&Jid>,
+        current_identity: impl FnOnce() -> (Option<Jid>, u64),
+    ) -> Option<Vec<Jid>> {
+        self.take_offline_work(
+            expected_account,
+            expected_epoch,
+            expected_revision,
+            OfflineTake::Claim(only),
+            current_identity,
+        )
+    }
+
+    fn take_offline_work(
+        &self,
+        expected_account: Option<&Jid>,
+        expected_epoch: u64,
+        expected_revision: u64,
+        mode: OfflineTake<'_>,
         current_identity: impl FnOnce() -> (Option<Jid>, u64),
     ) -> Option<Vec<Jid>> {
         let mut guard = self.lock();
@@ -354,7 +411,56 @@ impl PendingDeviceSync {
             Self::bind(state, current.as_ref(), current_revision);
             return None;
         }
-        Some(std::mem::take(&mut state.offline).into_iter().collect())
+        let work: Vec<_> = match mode {
+            OfflineTake::Claim(Some(user)) if state.offline_in_flight.contains_key(user) => {
+                Vec::new()
+            }
+            OfflineTake::Claim(Some(user)) => state.offline.take(user).into_iter().collect(),
+            OfflineTake::Claim(None) if state.offline_in_flight.is_empty() => {
+                std::mem::take(&mut state.offline).into_iter().collect()
+            }
+            OfflineTake::Claim(None) => state
+                .offline
+                .extract_if(|user| !state.offline_in_flight.contains_key(user))
+                .collect(),
+            #[cfg(test)]
+            OfflineTake::Unclaimed => {
+                return Some(std::mem::take(&mut state.offline).into_iter().collect());
+            }
+        };
+        crate::client::release_after_burst(&mut state.offline);
+        state.offline_in_flight.extend(
+            work.iter()
+                .cloned()
+                .map(|jid| (jid, OfflineClaim::InFlight)),
+        );
+        Some(work)
+    }
+
+    pub(crate) fn complete_offline_chunk(
+        &self,
+        requested: &[Jid],
+        resolved: &HashSet<Jid>,
+        epoch: u64,
+        revision: u64,
+    ) -> Vec<Jid> {
+        let mut guard = self.lock();
+        let mut followups = Vec::new();
+        if let Some(state) = guard.as_mut()
+            && state.epoch == epoch
+            && state.account_revision == revision
+        {
+            for user in requested.iter().filter(|user| resolved.contains(*user)) {
+                if matches!(
+                    state.offline_in_flight.remove(user),
+                    Some(OfflineClaim::NotifiedAgain)
+                ) {
+                    followups.push(user.clone());
+                }
+            }
+            crate::client::release_after_burst_map(&mut state.offline_in_flight);
+        }
+        followups
     }
 
     #[cfg(test)]
@@ -382,31 +488,9 @@ impl PendingDeviceSync {
         }
     }
 
-    /// Return entries a failed or cancelled flush already took. Entries
-    /// carrying a stale binding are dropped: their account was rebound or
-    /// the client shut down while the flush ran, so putting them back
-    /// would queue one account's users under another, or resurrect work
-    /// after terminal clearing.
-    ///
-    /// The stored binding alone cannot prove the flush is still live.
-    /// The paired identity can move (including an A to B to A round
-    /// trip) while a flush holds its entries and before any queue
-    /// call rebinds the stored state, so the epoch and revision the
-    /// flush carries can still match the stored copies after the
-    /// account moved. Like [`Self::take_offline_scoped`], this reads
-    /// the live identity under the lock and accepts the entries only
-    /// when the stored epoch and revision still match the flush and
-    /// the live account and revision still match the stored binding
-    /// (the epoch match pins the stored account to the flush binding,
-    /// since every rebind advances it). A mismatch drops the held
-    /// entries without rebinding: the queue, whatever binding it now
-    /// holds, is left for the next admission or take to bind on its
-    /// own path, so a retiring flush cannot clear a replacement
-    /// binding's work or wake a replacement connection over dropped
-    /// work.
-    /// Returns whether the entries were accepted back under the live
-    /// binding, so a retiring flush can tell requeued work (which a
-    /// replacement connection still owes a drain) from dropped work.
+    /// Validate the live binding under the queue lock. Only a new notification
+    /// owes a follow-up. Retaining unfinished cleanup also queues the user, but
+    /// treating it as fresh input would retry a persistent failure forever.
     #[inline(never)]
     pub(crate) fn requeue_offline(
         &self,
@@ -414,16 +498,14 @@ impl PendingDeviceSync {
         epoch: u64,
         revision: u64,
         current_identity: impl FnOnce() -> (Option<Jid>, u64),
-    ) -> bool {
+    ) -> Option<Vec<Jid>> {
         let mut guard = self.lock();
         if self.is_sealed() {
-            return false;
+            return None;
         }
-        let Some(state) = guard.as_mut() else {
-            return false;
-        };
+        let state = guard.as_mut()?;
         if state.epoch != epoch || state.account_revision != revision {
-            return false;
+            return None;
         }
         // The cached binding alone is not proof the account still
         // stands: a paired-identity change during the flush advances
@@ -432,10 +514,20 @@ impl PendingDeviceSync {
         // report work requeued under a dead binding.
         let (current, current_revision) = current_identity();
         if state.account != current || current_revision != revision {
-            return false;
+            return None;
         }
-        state.offline.extend(jids.iter().cloned());
-        true
+        let mut came_after_claim = Vec::new();
+        for jid in jids {
+            state.offline.insert(jid.clone());
+            if matches!(
+                state.offline_in_flight.remove(jid),
+                Some(OfflineClaim::NotifiedAgain)
+            ) {
+                came_after_claim.push(jid.clone());
+            }
+        }
+        crate::client::release_after_burst_map(&mut state.offline_in_flight);
+        Some(came_after_claim)
     }
 
     /// Retain unfinished post-commit cleanup under its originating
@@ -696,18 +788,21 @@ impl PendingDeviceSync {
     /// flush this queue.
     pub(crate) fn clear_all(&self) {
         let mut guard = self.lock();
-        self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Terminal: drop the whole state so burst-sized tables are
-        // released instead of retained for the process lifetime.
-        // Admission checks the seal first, so no state can resurrect.
+        self.offline_phase
+            .store(Self::SEALED, portable_atomic::Ordering::Release);
         *guard = None;
     }
 
-    /// Total entries across all three collections, without allocating state.
+    /// Total queued work, in-flight claims and cleanup records.
     pub(crate) fn len(&self) -> usize {
         let guard = self.lock();
         match guard.as_deref() {
-            Some(state) => state.offline.len() + state.online.len() + state.cleanup.len(),
+            Some(state) => {
+                state.offline.len()
+                    + state.offline_in_flight.len()
+                    + state.online.len()
+                    + state.cleanup.len()
+            }
             None => 0,
         }
     }
@@ -716,6 +811,8 @@ impl PendingDeviceSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod offline_claims;
 
     #[test]
     fn stale_scoped_take_preserves_newer_binding_entries() {
@@ -807,7 +904,11 @@ mod tests {
         let pending = PendingDeviceSync::new();
         let account = Jid::pn("12025550801");
         let user = Jid::pn("12025550811");
+        pending.mark_offline_flush_started(7);
         pending.clear_all();
+        pending.mark_offline_flush_started(8);
+        assert!(!pending.offline_flush_started(7));
+        assert!(!pending.offline_flush_started(8));
 
         assert!(!pending.add_offline(&user, Some(&account), 0, || (Some(account.clone()), 0)));
         assert!(
@@ -820,9 +921,11 @@ mod tests {
                 .is_none()
         );
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), 0, 0, || {
-                (Some(account.clone()), 0)
-            })
+            pending
+                .requeue_offline(std::slice::from_ref(&user), 0, 0, || {
+                    (Some(account.clone()), 0)
+                })
+                .is_none()
         );
         assert_eq!(pending.len(), 0);
         assert!(
@@ -1032,10 +1135,12 @@ mod tests {
 
         // A requeue carrying the old epoch and revision is rejected.
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), epoch_a, revision_a, || (
-                Some(account_a.clone()),
-                2
-            ))
+            pending
+                .requeue_offline(std::slice::from_ref(&user), epoch_a, revision_a, || (
+                    Some(account_a.clone()),
+                    2
+                ))
+                .is_none()
         );
         assert_eq!(pending.len(), 0);
 
@@ -1353,10 +1458,12 @@ mod tests {
         // not rebind (queued_during_flush stays put under the stored
         // binding until the next admission binds).
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
-                Some(account_b.clone()),
-                0
-            )),
+            pending
+                .requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                    Some(account_b.clone()),
+                    0
+                ))
+                .is_none(),
             "requeue under a moved account is rejected even without a rebind"
         );
         assert!(pending.contains_for_test(&queued_during_flush));
@@ -1374,10 +1481,12 @@ mod tests {
             (Some(account_b.clone()), 0)
         }));
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
-                Some(account_b.clone()),
-                0
-            ))
+            pending
+                .requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                    Some(account_b.clone()),
+                    0
+                ))
+                .is_none()
         );
         assert!(pending.contains_for_test(&user_b));
         assert!(!pending.contains_for_test(&user));
@@ -1402,10 +1511,12 @@ mod tests {
         // with no queue call. Stored epoch and revision still read
         // the first binding, so only the live read can reject this.
         assert!(
-            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
-                Some(account_a.clone()),
-                2
-            )),
+            pending
+                .requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                    Some(account_a.clone()),
+                    2
+                ))
+                .is_none(),
             "requeue under a moved revision is rejected even without a rebind"
         );
         assert_eq!(pending.len(), 0);
@@ -1426,8 +1537,9 @@ mod tests {
         assert_eq!(taken, vec![user.clone()]);
         // Ordinary reconnect on the same account and revision: the
         // cancelled flush resumes as queued work for the next flush.
-        assert!(
-            pending.requeue_offline(&taken, epoch, revision, || { (Some(account_a.clone()), 3) })
+        assert_eq!(
+            pending.requeue_offline(&taken, epoch, revision, || (Some(account_a.clone()), 3)),
+            Some(Vec::new()),
         );
         assert!(pending.contains_for_test(&user));
         let taken_again = pending

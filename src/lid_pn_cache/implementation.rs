@@ -17,15 +17,13 @@ use crate::cache_config::{CacheConfig, CacheEntryConfig};
 use crate::cache_store::TypedCache;
 use wacore::types::{LearningSource, LidPnEntry};
 
+mod contact_hash;
+use contact_hash::{ContactHashEntry, PictureMappingState, contact_hash_key, pack_contact_hash};
+pub(crate) use contact_hash::{PictureHashCandidate, PictureHashMatch, PicturePhoneOwner};
+
 /// Namespaces used in the custom store.
 const NS_LID: &str = "lid_pn_by_lid";
 const NS_PN: &str = "lid_pn_by_pn";
-
-/// An integer key allocates nothing and stays `Display` for the store path.
-#[inline]
-fn pack_contact_hash(hash: [u8; 3]) -> u32 {
-    u32::from_be_bytes([0, hash[0], hash[1], hash[2]])
-}
 
 fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
     let prefix = b"pending:";
@@ -36,11 +34,6 @@ fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
     buf[..prefix.len()].copy_from_slice(prefix);
     buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
     Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
-}
-
-#[inline]
-fn contact_hash_key(user: &str) -> u32 {
-    pack_contact_hash(wacore::crypto::contact_notification_hash(user))
 }
 
 const STATE_UNPERSISTED: u8 = 0;
@@ -92,52 +85,25 @@ struct PersistedValue {
     state: PersistedPairState,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(from = "LidPnEntry")]
-struct CachedMapping {
-    lid: Arc<str>,
-    phone_number: Arc<str>,
-    created_at: i64,
-    learning_source: LearningSource,
-    /// Flags byte: persisted, migration-pending and registry-pending are
-    /// independent bits (a pair can owe both moves at once); one byte
-    /// keeps the entry's padding, pinned by the layout test.
-    #[serde(skip)]
-    flags: AtomicU8,
-    #[cfg(target_pointer_width = "64")]
-    #[serde(skip)]
-    lid_hash: LidHash,
-    #[cfg(target_pointer_width = "64")]
-    #[serde(skip)]
-    phone_hash: PhoneHash,
-}
-
-impl From<LidPnEntry> for CachedMapping {
-    fn from(entry: LidPnEntry) -> Self {
-        #[cfg(target_pointer_width = "64")]
-        {
-            Self {
-                lid: entry.lid,
-                phone_number: entry.phone_number,
-                created_at: entry.created_at,
-                learning_source: entry.learning_source,
-                flags: AtomicU8::new(STATE_UNPERSISTED),
-                lid_hash: LidHash::from_bytes([0; 3]),
-                phone_hash: PhoneHash::from_bytes([0; 3]),
-            }
-        }
-        #[cfg(not(target_pointer_width = "64"))]
-        {
-            Self::new(entry, STATE_UNPERSISTED, None, None)
-        }
-    }
-}
+mod mapping;
+use mapping::{CachedMapping, MappingData};
 
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
 const FLAG_REGISTRY_PENDING: u8 = 4;
+const FLAG_LIVE_PHONE_OBSERVATION: u8 = 8;
+const FLAG_RETIRED_PHONE_OBSERVATION: u8 = 16;
 
 impl CachedMapping {
+    fn is_retired_phone_observation(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_RETIRED_PHONE_OBSERVATION != 0
+    }
+
+    fn retire_phone_observation(&self) {
+        self.flags
+            .fetch_or(FLAG_RETIRED_PHONE_OBSERVATION, Ordering::AcqRel);
+    }
+
     fn is_persisted(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_PERSISTED != 0
     }
@@ -177,8 +143,8 @@ impl CachedMapping {
         previous_pn: Option<&Self>,
     ) -> Self {
         #[cfg(not(target_pointer_width = "64"))]
-        let _ = (previous_lid, previous_pn);
-        Self {
+        let _ = previous_lid;
+        let data = MappingData {
             #[cfg(target_pointer_width = "64")]
             lid_hash: previous_lid
                 .filter(|previous| {
@@ -207,6 +173,13 @@ impl CachedMapping {
             created_at: entry.created_at,
             learning_source: entry.learning_source,
             flags: AtomicU8::new(flags),
+        };
+        if flags & FLAG_RETIRED_PHONE_OBSERVATION != 0
+            && let Some(previous) = previous_pn
+        {
+            Self::Retired(Box::new(data), previous.created_at)
+        } else {
+            Self::Current(data)
         }
     }
 
@@ -252,7 +225,7 @@ impl CachedMapping {
 
 impl wacore::stats::HeapSize for CachedMapping {
     fn heap_bytes(&self) -> usize {
-        self.lid.len() + self.phone_number.len()
+        self.lid.len() + self.phone_number.len() + self.extra_bytes()
     }
 }
 
@@ -280,16 +253,14 @@ pub struct LidPnCache {
     mutation: async_lock::Mutex<()>,
     #[cfg(test)]
     mutation_waiters: std::sync::atomic::AtomicUsize,
-    // Startup writes break bootstrap ties; dropped after bootstrap, and
-    // allocated only on the first live startup write.
-    startup_writes: std::sync::Mutex<Option<Box<StartupWrites>>>,
+    // Startup provenance and picture ownership are allocated on demand.
+    mapping_aux: std::sync::Mutex<Option<Box<MappingAux>>>,
     /// Bit 0: startup finished; bits 1..: direction-write seqlock (no retained cost).
     startup_and_generation: portable_atomic::AtomicU32,
     mapping_writes: wacore::store::signal_cache::IdentityContinuity,
     /// Device-topology tracker, recorded at the write chokepoint.
     topology: std::sync::OnceLock<Arc<crate::client::device_topology::DeviceTopology>>,
-    /// Contact hash -> LID for `<devices>` hash updates, in-process.
-    contact_hash_to_lid: TypedCache<u32, Arc<str>>,
+    contact_hash_to_lid: Cache<u32, ContactHashEntry>,
     /// PN -> durably persisted pair plus registry status, in-memory.
     persisted: Option<Cache<Arc<str>, PersistedValue>>,
 }
@@ -301,7 +272,7 @@ pub struct LidPnMemory {
     pub lid: wacore::stats::CollectionStats,
     /// PN → entry; bytes cover only entries the LID map no longer shares.
     pub pn: wacore::stats::CollectionStats,
-    /// Contact hash → LID, structural bytes only (the LID is the entry's).
+    /// Contact hash index, including an upper bound on alias bytes when maps can evict.
     pub contact_hash: wacore::stats::CollectionStats,
     /// Persisted pairs and any separate marker table bytes.
     pub persisted: wacore::stats::CollectionStats,
@@ -314,16 +285,19 @@ pub struct LidPnMemory {
 pub(crate) struct LidPnMutationGuard<'a> {
     _guard: async_lock::MutexGuard<'a, ()>,
     generation: &'a portable_atomic::AtomicU32,
+    cache: &'a LidPnCache,
     dirty: AtomicBool,
 }
 impl<'a> LidPnMutationGuard<'a> {
     fn new(
         guard: async_lock::MutexGuard<'a, ()>,
         generation: &'a portable_atomic::AtomicU32,
+        cache: &'a LidPnCache,
     ) -> Self {
         Self {
             _guard: guard,
             generation,
+            cache,
             dirty: AtomicBool::new(false),
         }
     }
@@ -337,6 +311,7 @@ impl<'a> LidPnMutationGuard<'a> {
     pub(crate) fn mark_visible(&self) {
         if self.dirty.swap(false, Ordering::AcqRel) {
             self.generation.fetch_add(2, Ordering::AcqRel);
+            self.cache.notify_mapping_visible();
         }
     }
 }
@@ -344,6 +319,7 @@ impl Drop for LidPnMutationGuard<'_> {
     fn drop(&mut self) {
         if self.dirty.load(Ordering::Acquire) {
             self.generation.fetch_add(2, Ordering::AcqRel);
+            self.cache.notify_mapping_visible();
         }
     }
 }
@@ -352,6 +328,13 @@ impl Drop for LidPnMutationGuard<'_> {
 struct StartupWrites {
     lids: HashMap<Arc<str>, Arc<CachedMapping>>,
     phones: HashMap<Arc<str>, Arc<CachedMapping>>,
+}
+
+#[derive(Default)]
+struct MappingAux {
+    startup: Option<Box<StartupWrites>>,
+    picture: Option<Arc<PictureMappingState>>,
+    unresolved_device_phones: Option<Arc<Cache<u32, Arc<str>>>>,
 }
 
 pub(crate) struct LidPnWarmUpGuard<'a>(&'a LidPnCache);
@@ -371,9 +354,14 @@ fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
 
 enum MappingWrite {
     Live,
+    RestoreOwner,
+    RestoreObservation,
+    RestoreReverse,
+    Replay,
     WarmUp {
         preserve_lid: bool,
         live_pn_created_at: Option<i64>,
+        owner: bool,
     },
 }
 
@@ -403,13 +391,13 @@ impl LidPnCache {
                 mutation: async_lock::Mutex::new(()),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
-                startup_writes: std::sync::Mutex::new(None),
+                mapping_aux: std::sync::Mutex::new(None),
                 startup_and_generation: portable_atomic::AtomicU32::new(0),
                 mapping_writes: Default::default(),
                 // Always in-memory: tracks per-process persist state, never the
                 // mapping itself, so it must not go through the shared store.
                 persisted: Some(config.build_with_tti()),
-                contact_hash_to_lid: TypedCache::from_local(config.build_with_tti()),
+                contact_hash_to_lid: config.build_with_tti(),
                 topology: std::sync::OnceLock::new(),
             },
             None => Self {
@@ -418,12 +406,12 @@ impl LidPnCache {
                 mutation: async_lock::Mutex::new(()),
                 #[cfg(test)]
                 mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
-                startup_writes: std::sync::Mutex::new(None),
+                mapping_aux: std::sync::Mutex::new(None),
                 startup_and_generation: portable_atomic::AtomicU32::new(0),
                 mapping_writes: Default::default(),
                 persisted: (config.timeout.is_some() || config.capacity != u64::MAX)
                     .then(|| config.build_with_tti()),
-                contact_hash_to_lid: TypedCache::from_local(config.build_with_tti()),
+                contact_hash_to_lid: config.build_with_tti(),
                 topology: std::sync::OnceLock::new(),
             },
         }
@@ -445,28 +433,6 @@ impl LidPnCache {
     /// Releases transient startup provenance on success, read error, or cancellation.
     pub(crate) fn warm_up_guard(&self) -> LidPnWarmUpGuard<'_> {
         LidPnWarmUpGuard(self)
-    }
-
-    fn take_startup_writes(&self) -> Option<StartupWrites> {
-        self.startup_and_generation.fetch_or(1, Ordering::AcqRel);
-        self.startup_writes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .map(|writes| *writes)
-    }
-
-    fn track_startup_write(&self, record: impl FnOnce(&mut StartupWrites)) {
-        let mut writes = self
-            .startup_writes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        // A caller can pass the fast-path check before warm-up takes the maps.
-        // Check under the lock before lazily creating them, or that late writer
-        // would recreate provenance after bootstrap has already released it.
-        if !self.startup_finished() {
-            record(writes.get_or_insert_default());
-        }
     }
 
     /// Attach the device-topology tracker; earlier writes are not scoped.
@@ -493,7 +459,7 @@ impl LidPnCache {
             Waiter(&self.mutation_waiters)
         };
         let guard = self.mutation.lock().await;
-        LidPnMutationGuard::new(guard, &self.startup_and_generation)
+        self.mutation_guard(guard)
     }
 
     #[cfg(test)]
@@ -549,7 +515,7 @@ impl LidPnCache {
     pub(crate) fn try_lock_mutation(&self) -> Option<LidPnMutationGuard<'_>> {
         self.mutation
             .try_lock()
-            .map(|guard| LidPnMutationGuard::new(guard, &self.startup_and_generation))
+            .map(|guard| self.mutation_guard(guard))
     }
 
     #[cfg(test)]
@@ -616,13 +582,7 @@ impl LidPnCache {
                 }
             })
             .await;
-        // Both side maps hold only `Arc<str>`s the entries above already own
-        // (`contact_hash_to_lid` clones the entry's LID; `persisted` takes the
-        // entry's own pair), so their payload is charged once, at the entry.
-        // What they add is table structure, which `memory_stats` charges
-        // itself — and that is the part that grows with the contact count for
-        // the whole process lifetime, which is why they are reported at all.
-        let contact_hash = self.contact_hash_to_lid.structural_stats().await;
+        let contact_hash = self.contact_hash_stats().await;
         let persisted = match &self.persisted {
             // Persisted markers share the entry's strings, but
             // migration-pending markers allocate their own prefixed
@@ -657,6 +617,9 @@ impl LidPnCache {
         self.lid_to_entry.run_pending_tasks().await;
         self.pn_to_entry.run_pending_tasks().await;
         self.contact_hash_to_lid.run_pending_tasks().await;
+        if let Some(phones) = self.unresolved_device_phones() {
+            phones.run_pending_tasks().await;
+        }
         if let Some(cache) = &self.persisted {
             cache.run_pending_tasks().await;
         }
@@ -676,10 +639,11 @@ impl LidPnCache {
         self.pn_to_entry
             .get(phone)
             .await
+            .filter(|entry| !entry.is_retired_phone_observation())
             .map(|e| CompactString::from(&*e.lid))
     }
 
-    pub(crate) async fn get_current_lid_checked(
+    pub(crate) async fn get_forward_candidate_checked(
         &self,
         phone: &str,
     ) -> crate::cache_store::CacheResult<Option<CompactString>> {
@@ -699,7 +663,11 @@ impl LidPnCache {
         &self,
         phone: &str,
     ) -> Option<(CompactString, bool, bool)> {
-        let entry = self.pn_to_entry.get(phone).await?;
+        let entry = self
+            .pn_to_entry
+            .get(phone)
+            .await
+            .filter(|entry| !entry.is_retired_phone_observation())?;
         let (persisted, value_pending) = match &self.persisted {
             Some(cache) => cache.get(phone).await.map_or((false, false), |stored| {
                 let matches = stored.lid.as_ref() == &*entry.lid;
@@ -771,9 +739,32 @@ impl LidPnCache {
         }
     }
 
+    pub(crate) async fn has_pending_discovery_migration(&self, phone: &str, lid: &str) -> bool {
+        self.pn_to_entry
+            .get(phone)
+            .await
+            .is_some_and(|entry| &*entry.lid == lid && entry.is_migration_pending())
+            || self.migration_pending_marker(phone, lid).await
+    }
+
     /// Skip re-recording only when durably persisted AND resolvable both
     /// ways, so the reverse lookup (no backend fallback) never goes cold.
     pub(crate) async fn can_skip_relearn(&self, phone: &str, lid: &str) -> bool {
+        self.can_skip_mapping_learn(phone, lid, false).await
+    }
+
+    pub(crate) async fn can_skip_mapping_learn(
+        &self,
+        phone: &str,
+        lid: &str,
+        fresh_authority: bool,
+    ) -> bool {
+        let is_current = |entry: &CachedMapping| {
+            entry.lid.as_ref() == lid
+                && !entry.is_retired_phone_observation()
+                && !(fresh_authority
+                    && super::is_ranked_historical_alias(entry.learning_source, entry.created_at))
+        };
         let (persisted, pending) = match &self.persisted {
             Some(cache) => {
                 let state = cache
@@ -781,16 +772,16 @@ impl LidPnCache {
                     .await
                     .filter(|value| value.lid.as_ref() == lid)
                     .map(|value| value.state);
-                let forward = state.is_some()
+                let forward = state.is_some_and(|state| state != PersistedPairState::Unpersisted)
                     && self
                         .pn_to_entry
                         .get(phone)
                         .await
-                        .is_some_and(|entry| &*entry.lid == lid);
+                        .is_some_and(|entry| is_current(&entry));
                 (forward, state == Some(PersistedPairState::RegistryPending))
             }
             None => match self.pn_to_entry.get(phone).await {
-                Some(entry) if &*entry.lid == lid => {
+                Some(entry) if is_current(&entry) => {
                     let state = PersistedPairState::from_u8(entry.flags.load(Ordering::Acquire));
                     (
                         state != PersistedPairState::Unpersisted,
@@ -800,15 +791,9 @@ impl LidPnCache {
                 _ => (false, false),
             },
         };
-        let migration_pending = self
-            .pn_to_entry
-            .get(phone)
-            .await
-            .is_some_and(|entry| &*entry.lid == lid && entry.is_migration_pending())
-            || self.migration_pending_marker(phone, lid).await;
         persisted
             && !pending
-            && !migration_pending
+            && !self.has_pending_discovery_migration(phone, lid).await
             && self
                 .lid_to_entry
                 .get(lid)
@@ -923,7 +908,24 @@ impl LidPnCache {
 
     /// Get the full entry for a phone number.
     pub async fn get_entry_by_phone(&self, phone: &str) -> Option<LidPnEntry> {
-        self.pn_to_entry.get(phone).await.map(|e| e.to_entry())
+        self.pn_to_entry
+            .get(phone)
+            .await
+            .filter(|entry| !entry.is_retired_phone_observation())
+            .map(|entry| entry.to_entry())
+    }
+
+    pub(crate) async fn phone_routing_evidence(
+        &self,
+        phone: &str,
+    ) -> (Option<LidPnEntry>, Option<(Arc<str>, i64)>) {
+        match self.pn_to_entry.get(phone).await {
+            Some(entry) if entry.is_retired_phone_observation() => {
+                (None, Some((entry.lid.clone(), entry.created_at)))
+            }
+            Some(entry) => (Some(entry.to_entry()), None),
+            None => (None, self.retired_phone_route(phone).await),
+        }
     }
 
     #[inline(never)]
@@ -931,12 +933,23 @@ impl LidPnCache {
         &self,
         phone: &str,
         lid: &str,
-    ) -> crate::cache_store::CacheResult<(Option<LidPnEntry>, Option<Arc<str>>)> {
+    ) -> crate::cache_store::CacheResult<(Option<LidPnEntry>, Option<Arc<str>>, Option<i64>)> {
         let (forward, reverse) = futures::try_join!(
             self.pn_to_entry.get_checked(phone),
             self.get_phone_number_checked(lid),
         )?;
-        Ok((forward.map(|entry| entry.to_entry()), reverse))
+        let forward = match forward {
+            Some(row) => Some(row),
+            None => self.retired_route_entry(phone).await,
+        };
+        if let Some(entry) = &forward
+            && entry.is_retired_phone_observation()
+        {
+            let mut historical = entry.to_entry();
+            historical.created_at = entry.last_active().unwrap_or(entry.created_at);
+            return Ok((Some(historical), reverse, Some(entry.created_at)));
+        }
+        Ok((forward.map(|entry| entry.to_entry()), reverse, None))
     }
 
     pub(crate) async fn get_entry(&self, user: &str, is_lid: bool) -> Option<LidPnEntry> {
@@ -945,18 +958,6 @@ impl LidPnCache {
         } else {
             self.get_entry_by_phone(user).await
         }
-    }
-
-    /// Add or update a mapping: LID direction always, PN direction only
-    /// for newer-or-equal `created_at` (WA Web behavior), under the guard.
-    pub async fn add(&self, entry: &LidPnEntry) {
-        let guard = self.lock_mutation().await;
-        self.add_guarded(entry, &guard).await;
-    }
-
-    pub(crate) async fn add_guarded(&self, entry: &LidPnEntry, guard: &LidPnMutationGuard<'_>) {
-        self.add_guarded_impl(entry, guard, MappingWrite::Live)
-            .await;
     }
 
     /// The write behind [`add_guarded`](Self::add_guarded). `record_topology`
@@ -970,23 +971,49 @@ impl LidPnCache {
         guard: &LidPnMutationGuard<'_>,
         write: MappingWrite,
     ) {
+        let live = matches!(write, MappingWrite::Live);
+        let replay = matches!(write, MappingWrite::Replay);
+        let hydration = matches!(
+            write,
+            MappingWrite::RestoreOwner
+                | MappingWrite::RestoreObservation
+                | MappingWrite::RestoreReverse
+        );
         let (write_lid, live_pn_created_at, record_topology) = match write {
-            MappingWrite::Live => (true, None, true),
+            MappingWrite::Live
+            | MappingWrite::RestoreOwner
+            | MappingWrite::RestoreObservation
+            | MappingWrite::RestoreReverse
+            | MappingWrite::Replay => (true, None, true),
             MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at,
+                ..
             } => (!preserve_lid, live_pn_created_at, false),
         };
         let previous_pn = self.pn_to_entry.get(&*entry.phone_number).await;
+        let durable_owner = matches!(
+            write,
+            MappingWrite::RestoreOwner | MappingWrite::WarmUp { owner: true, .. }
+        );
+        let directed = live && super::is_live_phone_authority(entry.learning_source);
+        if let Some(previous) = previous_pn.as_ref()
+            && previous.lid == entry.lid
+            && previous.is_retired_phone_observation()
+            && !(durable_owner && entry.created_at > previous.created_at)
+            && !directed
+        {
+            if matches!(write, MappingWrite::WarmUp { .. }) {
+                self.remember_hydrated_phone(previous).await;
+            }
+            return;
+        }
         let previous_lid = self.lid_to_entry.get(&*entry.lid).await;
-        // Live writes break equal-timestamp ties, never defeat newer PN rows.
-        // Once a newer snapshot row wins, later snapshot ties keep their usual
-        // input ordering rather than inheriting the original live preference.
+        // A live PN row wins a tie until a newer snapshot row supersedes it.
         let prefer_live_pn = previous_pn
             .as_ref()
             .is_some_and(|previous| live_pn_created_at == Some(previous.created_at));
-        // A protected pair also supplies metadata when repairing its missing
-        // counterpart. Unprotected external-cache rows follow durable timestamps.
+        // A protected pair supplies metadata when repairing its missing counterpart.
         let entry = if !write_lid
             && let Some(existing) = &previous_lid
             && existing.phone_number == entry.phone_number
@@ -1002,13 +1029,27 @@ impl LidPnCache {
         } else {
             Cow::Borrowed(entry)
         };
-        let should_update_pn = match &previous_pn {
-            Some(existing) => {
-                existing.created_at < entry.created_at
-                    || (existing.created_at == entry.created_at && !prefer_live_pn)
-            }
-            None => true,
+        let ranked_alias =
+            super::is_ranked_historical_alias(entry.learning_source, entry.created_at);
+        let reverse_only = match write {
+            MappingWrite::WarmUp { owner, .. } => !owner,
+            MappingWrite::RestoreReverse => true,
+            MappingWrite::Live
+            | MappingWrite::Replay
+            | MappingWrite::RestoreOwner
+            | MappingWrite::RestoreObservation => false,
         };
+        let should_update_pn = !reverse_only
+            && ((entry.created_at != 0 && !ranked_alias)
+                || !self.retained_phone_owner_conflicts(&entry.lid, &entry.phone_number))
+            && match &previous_pn {
+                Some(existing) => {
+                    existing.is_retired_phone_observation()
+                        || existing.created_at < entry.created_at
+                        || (existing.created_at == entry.created_at && !prefer_live_pn)
+                }
+                None => true,
+            };
         let reverse_changed = write_lid
             && previous_lid
                 .as_ref()
@@ -1053,19 +1094,36 @@ impl LidPnCache {
             self.invalidate_persisted(phone, owner.as_deref()).await;
         }
         let track_startup = record_topology && !self.startup_finished();
+        let confirm_authority = directed
+            && previous_pn
+                .as_ref()
+                .and_then(|previous| previous.picture_correction_time())
+                .is_none_or(|at| at < entry.created_at);
+        let refresh_hash = mapping_changed || confirm_authority || !self.is_unbounded_local();
+        let picture_alias = (live || replay) && refresh_hash;
         // One shared copy of the entry; the keys clone the entry's own
         // Arc<str> allocations, so each identifier lives once per mapping.
+        let mut lid_published = false;
+        let mut pn_published = false;
         if write_lid || should_update_pn {
             let carried_flags = previous_pn.as_ref().map_or(STATE_UNPERSISTED, |previous| {
-                if mapping_changed {
+                if mapping_changed || (should_update_pn && previous.is_retired_phone_observation())
+                {
                     STATE_UNPERSISTED
                 } else {
                     previous.flags.load(Ordering::Acquire)
                 }
             });
+            let flags = if live {
+                carried_flags | FLAG_LIVE_PHONE_OBSERVATION
+            } else {
+                carried_flags
+            };
             let shared = match (&previous_lid, &previous_pn) {
                 (Some(lid), Some(phone))
                     if !mapping_changed
+                        && !confirm_authority
+                        && !phone.is_retired_phone_observation()
                         && Arc::ptr_eq(lid, phone)
                         && phone.lid == entry.lid
                         && phone.phone_number == entry.phone_number
@@ -1076,12 +1134,29 @@ impl LidPnCache {
                 }
                 _ => Arc::new(CachedMapping::new(
                     entry.as_ref().clone(),
-                    carried_flags,
+                    flags,
                     previous_lid.as_deref(),
                     previous_pn.as_deref(),
                 )),
             };
-            if write_lid {
+            lid_published = write_lid
+                && self
+                    .lid_to_entry
+                    .try_insert(shared.lid.clone(), Arc::clone(&shared))
+                    .await
+                    .is_ok();
+            // A failed replacement invalidates startup protection for its
+            // predecessor. Warm-up must be able to repair that direction.
+            if track_startup && write_lid && !lid_published {
+                self.track_startup_write(|writes| {
+                    writes.lids.remove(&shared.lid);
+                });
+            }
+            if lid_published {
+                if directed || durable_owner {
+                    self.retire_contact_phone_hash(&shared, previous_lid.as_deref())
+                        .await;
+                }
                 if track_startup {
                     self.track_startup_write(|writes| {
                         writes
@@ -1089,17 +1164,31 @@ impl LidPnCache {
                             .insert(Arc::clone(&shared.lid), Arc::clone(&shared));
                     });
                 }
-                self.lid_to_entry
-                    .insert(shared.lid.clone(), Arc::clone(&shared))
-                    .await;
-                self.contact_hash_to_lid
-                    .insert(shared.lid_hash_key(), Arc::clone(&shared.lid))
-                    .await;
+                if refresh_hash {
+                    self.publish_contact_hash(&shared, true, picture_alias)
+                        .await;
+                }
             }
-            if should_update_pn {
-                self.contact_hash_to_lid
-                    .insert(shared.phone_hash_key(), Arc::clone(&shared.lid))
-                    .await;
+            pn_published = should_update_pn
+                && self
+                    .pn_to_entry
+                    .try_insert(shared.phone_number.clone(), Arc::clone(&shared))
+                    .await
+                    .is_ok();
+            if track_startup && should_update_pn && !pn_published {
+                self.track_startup_write(|writes| {
+                    writes.phones.remove(&shared.phone_number);
+                });
+            }
+            if pn_published {
+                if refresh_hash {
+                    if hydration {
+                        self.remember_hydrated_phone(&shared).await;
+                    } else {
+                        self.publish_contact_hash(&shared, false, picture_alias && lid_published)
+                            .await;
+                    }
+                }
                 if track_startup {
                     self.track_startup_write(|writes| {
                         writes
@@ -1107,40 +1196,18 @@ impl LidPnCache {
                             .insert(Arc::clone(&shared.phone_number), Arc::clone(&shared));
                     });
                 }
-                self.pn_to_entry
-                    .insert(shared.phone_number.clone(), shared)
-                    .await;
             }
         }
 
         // Custom stores may survive this process; their winning entries still
         // need the always-local hash index rebuilt, without rewriting either map.
         if !record_topology {
-            if !write_lid && let Some(existing) = &previous_lid {
-                self.contact_hash_to_lid
-                    .insert(existing.lid_hash_key(), Arc::clone(&existing.lid))
-                    .await;
-                if existing.phone_number != entry.phone_number {
-                    let owner = self.pn_to_entry.get(&*existing.phone_number).await;
-                    self.contact_hash_to_lid
-                        .insert(
-                            existing.phone_hash_key(),
-                            owner.as_ref().map_or_else(
-                                || Arc::clone(&existing.lid),
-                                |owner| Arc::clone(&owner.lid),
-                            ),
-                        )
-                        .await;
-                }
-            }
-            if !should_update_pn && let Some(existing) = &previous_pn {
-                self.contact_hash_to_lid
-                    .insert(existing.lid_hash_key(), Arc::clone(&existing.lid))
-                    .await;
-                self.contact_hash_to_lid
-                    .insert(existing.phone_hash_key(), Arc::clone(&existing.lid))
-                    .await;
-            }
+            self.restore_warm_hashes(
+                &entry,
+                previous_lid.filter(|_| !lid_published),
+                previous_pn.filter(|_| !pn_published),
+            )
+            .await;
         }
 
         // Re-adding the already-known pair changes nothing, so it must
@@ -1153,11 +1220,6 @@ impl LidPnCache {
             topology.record([&*entry.lid, &*entry.phone_number]);
         }
         guard.mark_visible();
-    }
-
-    /// Resolve the contact a `<devices>` `<update hash>` refers to.
-    pub(crate) async fn lid_for_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
-        self.contact_hash_to_lid.get(&pack_contact_hash(hash)).await
     }
 
     /// Whether this process has durably persisted exactly `phone -> lid`.
@@ -1196,11 +1258,8 @@ impl LidPnCache {
         }
     }
 
-    /// Transition one persisted pair to registry-pending. Serialized
-    /// with mapping writers, and pair-checked, so a superseded pair
-    /// can neither gain nor lose pending status through stale work.
-    /// One pair-checked status transition. Callers hold the mapping
-    /// guard, so a remap cannot interleave between check and write.
+    /// Change the status of the current pair under the mapping guard.
+    /// A superseded pair cannot gain or lose pending status through stale work.
     pub(crate) async fn transition_persisted_pair_state_guarded(
         &self,
         _guard: &LidPnMutationGuard<'_>,
@@ -1236,7 +1295,7 @@ impl LidPnCache {
                         .flags
                         .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
                             (flags & STATE_MASK == from_mask)
-                                .then_some((flags & FLAG_MIGRATION_PENDING) | to_mask)
+                                .then_some((flags & !STATE_MASK) | to_mask)
                         });
                 }
             }
@@ -1277,12 +1336,16 @@ impl LidPnCache {
     /// timestamps still win. Local hashes are rebuilt from the winning entries.
     #[cfg(any(test, feature = "bench-harness"))]
     pub async fn warm_up(&self, entries: impl IntoIterator<Item = LidPnEntry>) {
-        self.warm_up_impl(entries, WarmPending::Empty).await;
+        self.warm_up_impl(
+            entries.into_iter().map(|entry| (entry, true)),
+            WarmPending::Empty,
+        )
+        .await;
     }
 
     pub(crate) async fn warm_up_impl(
         &self,
-        entries: impl IntoIterator<Item = LidPnEntry>,
+        entries: impl IntoIterator<Item = (LidPnEntry, bool)>,
         pending: WarmPending<'_>,
     ) {
         let mut saw_entry = false;
@@ -1318,11 +1381,13 @@ impl LidPnCache {
             }
         }
 
-        for entry in entries {
-            let preserve_lid = live_lids.contains(&entry.lid);
+        for (entry, owner) in entries {
+            let preserve_lid = live_lids.contains(&entry.lid)
+                || self.retained_phone_conflicts(&entry.lid, &entry.phone_number);
             let write = MappingWrite::WarmUp {
                 preserve_lid,
                 live_pn_created_at: live_phones.get(&entry.phone_number).copied(),
+                owner,
             };
             self.add_guarded_impl(&entry, &guard, write).await;
             if let Some(touched) = &mut touched {
@@ -1332,7 +1397,7 @@ impl LidPnCache {
             // Local, non-evicting storage just installed this LID under the
             // mutation guard. mark_persisted checks the PN winner itself.
             // Protected LIDs and other stores still need both directions checked.
-            if (!preserve_lid && self.is_unbounded_local())
+            if (owner && !preserve_lid && self.is_unbounded_local())
                 || (self
                     .pn_to_entry
                     .get(&*entry.phone_number)
@@ -1385,6 +1450,12 @@ impl LidPnCache {
             cache.clear().await;
         }
         self.contact_hash_to_lid.clear().await;
+        if let Some(phones) = self.unresolved_device_phones() {
+            phones.clear().await;
+        }
+        if let Some(state) = self.picture_state_if_initialized() {
+            state.witnesses.clear();
+        }
         if let Some(topology) = self.topology.get() {
             topology.record_global();
         }
@@ -1710,9 +1781,9 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct SharedCacheStore {
+    pub(super) struct SharedCacheStore {
         entries: std::sync::Mutex<HashMap<(String, String), Vec<u8>>>,
-        fail_namespace: std::sync::Mutex<Option<&'static str>>,
+        pub(super) fail_namespace: std::sync::Mutex<Option<&'static str>>,
     }
 
     #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -1743,7 +1814,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|blocked| *blocked == namespace)
+                .is_some_and(|blocked| *blocked == namespace || *blocked == "*")
             {
                 return Err(std::io::Error::other("synthetic cache write failure").into());
             }
@@ -1877,15 +1948,25 @@ mod tests {
         for complete in [false, true] {
             let store = Arc::new(SharedCacheStore::default());
             let cache = LidPnCache::with_config(&CacheConfig::default().lid_pn_cache, Some(store));
-            assert!(cache.startup_writes.lock().unwrap().is_none());
+            assert!(cache.mapping_aux.lock().unwrap().is_none());
             let entry = LidPnEntry::with_timestamp("lid1", "pn1", 10, LearningSource::Usync);
-            // The custom store keeps bytes, and the local hash index keeps LIDs.
-            // Only transient startup provenance can retain this phone allocation.
-            let phone = Arc::downgrade(&entry.phone_number);
             cache.add(&entry).await;
-            assert!(cache.startup_writes.lock().unwrap().is_some());
+            // The device route also retains the mapping. Isolate the startup owner.
+            cache.evict_contact_hash_for_tests("pn1").await;
+            let observed = Arc::downgrade(
+                &cache
+                    .mapping_aux
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .startup
+                    .as_ref()
+                    .unwrap()
+                    .phones["pn1"],
+            );
             drop(entry);
-            assert!(phone.upgrade().is_some());
+            assert!(observed.upgrade().is_some());
             if complete {
                 cache
                     .warm_up([LidPnEntry::with_timestamp(
@@ -1899,18 +1980,34 @@ mod tests {
                 let scope = cache.warm_up_guard();
                 drop(scope);
             }
-            assert!(phone.upgrade().is_none());
+            assert!(observed.upgrade().is_none());
 
             // Model a writer that passed the outer fast-path check before the
             // warm-up completed, then acquired the provenance lock afterwards.
             cache.track_startup_write(|_| panic!("finished startup must reject late writers"));
-            assert!(cache.startup_writes.lock().unwrap().is_none());
+            assert!(
+                cache
+                    .mapping_aux
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .startup
+                    .is_none()
+            );
 
             let later = LidPnEntry::with_timestamp("lid2", "pn2", 20, LearningSource::Usync);
-            let phone = Arc::downgrade(&later.phone_number);
             cache.add(&later).await;
-            drop(later);
-            assert!(phone.upgrade().is_none());
+            assert!(
+                cache
+                    .mapping_aux
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .startup
+                    .is_none()
+            );
         }
     }
 
@@ -2473,127 +2570,5 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unbounded_table_resolves_all_four_indexes() {
-        let cache = LidPnCache::new();
-        let entry = LidPnEntry::with_timestamp(
-            "100000012345678".to_string(),
-            "559980000001".to_string(),
-            1000,
-            LearningSource::Usync,
-        );
-        cache.add(&entry).await;
-        cache.mark_persisted(&entry.phone_number, &entry.lid).await;
-
-        assert_eq!(
-            cache.get_current_lid("559980000001").await.as_deref(),
-            Some("100000012345678")
-        );
-        assert_eq!(
-            cache.get_phone_number("100000012345678").await.as_deref(),
-            Some("559980000001")
-        );
-        for user in ["100000012345678", "559980000001"] {
-            let hash = wacore::crypto::contact_notification_hash(user);
-            assert_eq!(
-                cache.lid_for_contact_hash(hash).await.as_deref(),
-                Some("100000012345678")
-            );
-        }
-        assert!(cache.is_persisted("559980000001", "100000012345678").await);
-        assert!(
-            cache
-                .can_skip_relearn("559980000001", "100000012345678")
-                .await
-        );
-        assert_eq!(cache.lid_count().await, 1);
-        assert_eq!(cache.pn_count().await, 1);
-        cache.run_pending_tasks().await;
-        assert_eq!(cache.lid_count().await, 1);
-        assert_eq!(
-            cache.get_current_lid("559980000001").await.as_deref(),
-            Some("100000012345678"),
-            "maintenance must not drop unbounded entries"
-        );
-    }
-
-    #[tokio::test]
-    async fn bounded_table_still_evicts_and_expiring_table_still_expires() {
-        let evicting = LidPnCache::with_config(&CacheEntryConfig::new(None, 1), None);
-        evicting
-            .add(&LidPnEntry::with_timestamp(
-                "100000000000001".to_string(),
-                "15550000001".to_string(),
-                1,
-                LearningSource::Usync,
-            ))
-            .await;
-        evicting
-            .add(&LidPnEntry::with_timestamp(
-                "100000000000002".to_string(),
-                "15550000002".to_string(),
-                2,
-                LearningSource::Usync,
-            ))
-            .await;
-        assert_eq!(
-            evicting.lid_count().await,
-            1,
-            "capacity-1 LID map keeps the managed eviction policy"
-        );
-
-        let expiring = LidPnCache::with_config(
-            &CacheEntryConfig::new(Some(std::time::Duration::from_millis(50)), 1_000),
-            None,
-        );
-        expiring
-            .add(&LidPnEntry::new(
-                "100000000000003".to_string(),
-                "15550000003".to_string(),
-                LearningSource::Usync,
-            ))
-            .await;
-        assert!(expiring.get_current_lid("15550000003").await.is_some());
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert!(
-            expiring.get_current_lid("15550000003").await.is_none(),
-            "idle expiry still applies on the managed path"
-        );
-    }
-
-    #[tokio::test]
-    async fn unbounded_replacement_keeps_pn_winner_rule() {
-        let cache = LidPnCache::new();
-        cache
-            .add(&LidPnEntry::with_timestamp(
-                "100000000000001".to_string(),
-                "15550000004".to_string(),
-                2000,
-                LearningSource::Usync,
-            ))
-            .await;
-        cache
-            .add(&LidPnEntry::with_timestamp(
-                "100000000000002".to_string(),
-                "15550000004".to_string(),
-                1000,
-                LearningSource::Other,
-            ))
-            .await;
-        assert_eq!(
-            cache.get_current_lid("15550000004").await.as_deref(),
-            Some("100000000000001"),
-            "an older PN mapping must not displace the winner"
-        );
-        let phone_hash = wacore::crypto::contact_notification_hash("15550000004");
-        assert_eq!(
-            cache.lid_for_contact_hash(phone_hash).await.as_deref(),
-            Some("100000000000001")
-        );
-        assert_eq!(
-            cache.get_phone_number("100000000000002").await.as_deref(),
-            Some("15550000004"),
-            "the losing LID stays resolvable"
-        );
-    }
+    mod index_capacity;
 }

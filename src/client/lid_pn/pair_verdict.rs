@@ -15,6 +15,32 @@ pub(crate) enum PairVerdict {
 }
 
 impl Client {
+    pub(super) async fn cold_dm_wire_lid(
+        &self,
+        phone: &str,
+    ) -> Option<wacore_binary::CompactString> {
+        let stored = self
+            .persistence_manager
+            .backend()
+            .get_pn_mapping(phone)
+            .await
+            .ok()?;
+        if let Some(entry) = stored {
+            return (!self.lid_pn_cache.phone_alias_retired(&entry).await.ok()?)
+                .then(|| entry.lid.into());
+        }
+
+        // A retired number can name a migrated chat only while storage and cache
+        // still agree on the LID's current phone. It cannot restore a forward mapping.
+        let lid = self.lid_pn_cache.retired_phone_owner(phone).await?;
+        // Keep the retired-pair check out of every DM send future.
+        matches!(
+            Box::pin(self.pair_verdict(phone, &lid)).await,
+            PairVerdict::RetiredPhone { .. }
+        )
+        .then(|| lid.as_ref().into())
+    }
+
     /// The single cache-versus-durable precedence verdict for a
     /// PN/LID pair. Read the cached pair after storage so a remap during
     /// a pending durable read cannot reuse the previously cached pair.
@@ -38,7 +64,6 @@ impl Client {
         let Ok(snapshot) = backend.get_lid_pn_mapping_snapshot(pn, lid).await else {
             return PairVerdict::Unknown;
         };
-        let by_pn = snapshot.by_phone;
         let by_lid = snapshot.by_lid;
         let generation = self.lid_pn_cache.mutation_generation();
         let epoch = self.lid_pn_cache.mapping_write_snapshot();
@@ -48,11 +73,21 @@ impl Client {
                     .lid_pn_cache
                     .mapping_writes_unchanged_for(epoch, users.iter().copied())
         };
-        let Ok((cached, reverse)) = self.lid_pn_cache.get_pair_entries_checked(pn, lid).await
+        let Ok((cached, reverse, retired_at)) =
+            self.lid_pn_cache.get_pair_entries_checked(pn, lid).await
         else {
             return PairVerdict::Unknown;
         };
+        let by_pn = snapshot.by_phone.filter(|row| {
+            retired_at
+                .zip(cached.as_ref())
+                .is_none_or(|(at, old)| old.lid.as_ref() != row.lid || row.updated_at > at)
+        });
+        let retired = retired_at
+            .zip(cached.as_ref())
+            .filter(|(_, entry)| entry.lid.as_ref() == lid);
         let cached_precedence = if let Some(entry) = &cached
+            && (retired_at.is_none() || by_lid.as_ref().is_some_and(|row| row.phone_number != pn))
             && let Some(candidate) = &by_pn
             && candidate.lid != entry.lid.as_ref()
         {
@@ -129,7 +164,7 @@ impl Client {
             let Ok(owner_forward) = backend.get_pn_mapping(&owner.phone_number).await else {
                 return PairVerdict::Unknown;
             };
-            let Ok((current, reverse)) = self
+            let Ok((current, reverse, retirement)) = self
                 .lid_pn_cache
                 .get_pair_entries_checked(&owner.phone_number, lid)
                 .await
@@ -139,7 +174,9 @@ impl Client {
             if !cache_unchanged(&[pn, lid, owner.phone_number.as_str()]) {
                 return PairVerdict::Unknown;
             }
-            let Some(current) = current.filter(|entry| entry.lid.as_ref() == lid) else {
+            let Some(current) =
+                current.filter(|entry| retirement.is_none() && entry.lid.as_ref() == lid)
+            else {
                 return PairVerdict::Conflict;
             };
             if reverse.as_deref() != Some(owner.phone_number.as_str())
@@ -153,6 +190,20 @@ impl Client {
             return PairVerdict::RetiredPhone {
                 current: owner.phone_number.clone(),
             };
+        }
+        if let Some((at, _)) = retired
+            && !by_pn
+                .as_ref()
+                .zip(by_lid.as_ref())
+                .is_some_and(|(forward, reverse)| {
+                    forward.lid == lid
+                        && reverse.lid == lid
+                        && reverse.phone_number == pn
+                        && forward.updated_at == reverse.updated_at
+                        && forward.updated_at > at
+                })
+        {
+            return PairVerdict::Conflict;
         }
         if reverse.as_deref().is_some_and(|owner| owner != pn)
             || by_lid
@@ -170,9 +221,10 @@ impl Client {
         {
             return PairVerdict::Conflict;
         }
-        let cache_current = cached
-            .as_ref()
-            .is_some_and(|entry| entry.lid.as_ref() == lid)
+        let cache_current = retired_at.is_none()
+            && cached
+                .as_ref()
+                .is_some_and(|entry| entry.lid.as_ref() == lid)
             && reverse.as_deref() == Some(pn);
         // An outranked PN row cannot supply ownership proof for this LID.
         let durable_current = other_durable_lid.is_none()
@@ -206,6 +258,118 @@ mod tests {
         .await
         .expect("mapping warm-up should finish");
         client
+    }
+
+    #[tokio::test]
+    async fn a_retired_forward_row_cannot_route_a_dm_or_outweigh_a_new_stored_owner() {
+        use crate::lid_pn_cache::LidPnEntry;
+        use crate::test_utils::wait_for_lid_pn_startup;
+        use wacore::store::commands::DeviceCommand;
+        use wacore_binary::Jid;
+
+        let client = create_test_client().await;
+        wait_for_lid_pn_startup(&client).await;
+        let old = "111111111111111";
+        let new = "111111111111112";
+        let phone = "12025550111";
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLidMigrated(true))
+            .await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: old.into(),
+                phone_number: phone.into(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: LearningSource::Usync.as_str().into(),
+            })
+            .await
+            .unwrap();
+        let cache = &client.lid_pn_cache;
+        for (number, at) in [(phone, 10), ("12025550112", 11)] {
+            cache
+                .add(&LidPnEntry::with_timestamp(
+                    old,
+                    number,
+                    at,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        let pn = Jid::pn(phone);
+        assert_eq!(cache.retired_phone_owner(phone).await.as_deref(), Some(old));
+        assert!(cache.get_current_lid_and_persisted(phone).await.is_none());
+        assert_eq!(client.pair_verdict(phone, old).await, PairVerdict::Conflict);
+        assert!(!matches!(
+            client.pair_verdict(phone, new).await,
+            PairVerdict::Superseded { .. }
+        ));
+        assert_eq!(client.resolve_dm_wire_jid(&pn).await, pn);
+
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: new.into(),
+                phone_number: phone.into(),
+                created_at: 2,
+                updated_at: 2,
+                learning_source: LearningSource::Usync.as_str().into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client.pair_verdict(phone, old).await,
+            PairVerdict::Superseded { lid: new.into() }
+        );
+        assert_eq!(client.resolve_dm_wire_jid(&pn).await, Jid::lid(new));
+    }
+
+    #[tokio::test]
+    async fn a_newer_durable_return_can_replace_retired_phone_history() {
+        let client = create_test_client().await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        let cache = &client.lid_pn_cache;
+        let lid = "111111111111111";
+        let phone = "12025550111";
+        for (number, at) in [(phone, 1), ("12025550112", 3)] {
+            cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid,
+                    number,
+                    at,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        cache.evict_reverse_for_tests(lid).await;
+        let backend = client.persistence_manager.backend();
+        for (rank, verdict) in [
+            (2, PairVerdict::Conflict),
+            (3, PairVerdict::Conflict),
+            (4, PairVerdict::Current),
+        ] {
+            let row = LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: 1,
+                updated_at: rank,
+                learning_source: "usync".into(),
+            };
+            backend.put_lid_mapping(&row).await.unwrap();
+            assert_eq!(cache.phone_alias_retired(&row).await.unwrap(), rank <= 3);
+            assert_eq!(client.pair_verdict(phone, lid).await, verdict);
+        }
+        assert!(
+            matches!(client.read_durable_phone_hash_owner(phone).await.unwrap(), super::super::DurablePhoneMatch::Stored(row) if row.lid == lid)
+        );
+        let stored = client
+            .get_lid_pn_entry_by_user(phone, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.lid.as_ref(), lid);
+        assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(lid));
     }
 
     #[tokio::test]
@@ -439,6 +603,10 @@ mod tests {
             .put_lid_mapping(&durable_row(alternative, retired, 150))
             .await
             .unwrap();
+        client
+            .lid_pn_cache
+            .evict_contact_hash_for_tests(retired)
+            .await;
         assert_eq!(
             client.pair_verdict(retired, lid).await,
             PairVerdict::Superseded {

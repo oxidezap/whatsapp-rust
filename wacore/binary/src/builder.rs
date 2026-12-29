@@ -10,6 +10,7 @@ pub struct NodeBuilder {
 }
 
 impl NodeBuilder {
+    #[inline(never)]
     pub fn new(tag: &'static str) -> Self {
         Self {
             tag: Cow::Borrowed(tag),
@@ -25,6 +26,7 @@ impl NodeBuilder {
         }
     }
 
+    #[inline(never)]
     pub fn attr(mut self, key: &'static str, value: impl Into<NodeValue>) -> Self {
         self.attrs.insert(Cow::Borrowed(key), value.into());
         self
@@ -41,6 +43,7 @@ impl NodeBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn children(mut self, children: impl IntoIterator<Item = Node>) -> Self {
         self.content = Some(NodeContent::Nodes(children.into_iter().collect()));
         self
@@ -61,6 +64,7 @@ impl NodeBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn build(self) -> Node {
         Node {
             tag: self.tag,

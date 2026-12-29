@@ -1,4 +1,6 @@
+mod contact_mapping;
 pub mod preparation;
+pub use contact_mapping::pn_for_lid_chat_pair;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -273,6 +275,13 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     ) -> crate::store::error::Result<()> {
         Ok(())
     }
+    /// Persist LID/PN observations from validated contact SETs before advancing the cursor.
+    async fn persist_contact_lid_pn_mappings(
+        &self,
+        _mappings: Vec<(String, String)>,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
 
     /// Persist validated `wasa_root_secret` mutations before advancing the collection cursor.
     /// The default preserves compatibility with adapters that ignore WASA root secrets.
@@ -415,40 +424,6 @@ pub fn primary_link_preview_flags_action(mutation: &Mutation) -> Option<(bool, b
         flags.iter().any(|flag| flag == "link_preview_hq_thumbnail"),
         at_ms,
     ))
-}
-
-/// A validated pnForLidChat SET pair, with user addresses in LID and PN namespaces.
-// WAWebPnForLidChatSync uses createUserLidOrThrow/createUserWidOrThrow.
-// Reject other namespaces and device addresses rather than turning them into
-// a pair of bare user strings that the ledger would accept without validation.
-pub fn pn_for_lid_chat_pair(m: &Mutation) -> Option<(wacore_binary::Jid, wacore_binary::Jid)> {
-    let [command, lid] = m.index.as_slice() else {
-        return None;
-    };
-    if command != crate::appstate::schemas::PN_FOR_LID_CHAT.name
-        || m.operation != wa::syncd_mutation::SyncdOperation::Set
-    {
-        return None;
-    }
-    let lid: wacore_binary::Jid = lid.parse().ok()?;
-    let pn: wacore_binary::Jid = m
-        .action_value
-        .as_ref()?
-        .pn_for_lid_chat_action
-        .as_option()?
-        .pn_jid
-        .as_ref()?
-        .parse()
-        .ok()?;
-    let valid_user = |jid: &wacore_binary::Jid| {
-        !jid.user.is_empty()
-            && jid.user != "0"
-            && jid.user.bytes().all(|byte| byte.is_ascii_digit())
-            && jid.device == 0
-            && jid.agent == 0
-            && jid.integrator == 0
-    };
-    (lid.is_lid() && pn.is_pn() && valid_user(&lid) && valid_user(&pn)).then_some((lid, pn))
 }
 
 /// Extract a validated `wasa_root_secret` SET action along with the bot JID it targets.
@@ -1349,14 +1324,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                 .persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
                 .await?;
         }
-        let mappings: Vec<_> = mutations
-            .iter()
-            .filter_map(pn_for_lid_chat_pair)
-            .map(|(lid, pn)| (lid.user.to_string(), pn.user.to_string()))
-            .collect();
-        if !mappings.is_empty() {
-            persistence.persist_lid_pn_mappings(mappings).await?;
-        }
+        contact_mapping::persist(persistence.as_ref(), collection, mutations).await?;
         let directory = if collection == WAPatchName::Regular.as_str()
             && (replace
                 || mutations.iter().any(|m| {

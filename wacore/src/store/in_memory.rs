@@ -29,6 +29,8 @@ use bytes::Bytes;
 use wacore_appstate::processor::{AppStateIndexMac, AppStateMutationMAC, AppStateValueMac};
 use waproto::whatsapp::ADVEncryptionType;
 
+mod lid_pn_index;
+
 /// Key for the sent-message store: `(chat_jid, message_id)`.
 type SentMessageKey = (String, String);
 
@@ -2090,19 +2092,15 @@ impl ProtocolStore for InMemoryBackend {
     }
 
     async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
-        let mut s = self.state.lock().await;
-        // Remove stale reverse entry if the LID was previously mapped to a different phone number
-        if let Some(old_phone) = s
-            .lid_mappings
-            .get(&entry.lid)
-            .filter(|old| old.phone_number != entry.phone_number)
-            .map(|old| old.phone_number.clone())
-        {
-            s.pn_to_lid.remove(&old_phone);
+        self.state.lock().await.store_lid_mapping(entry);
+        Ok(())
+    }
+
+    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
+        let mut state = self.state.lock().await;
+        for entry in entries {
+            state.store_lid_mapping(entry);
         }
-        s.pn_to_lid
-            .insert(entry.phone_number.clone(), entry.lid.clone());
-        s.lid_mappings.insert(entry.lid.clone(), entry.clone());
         Ok(())
     }
 

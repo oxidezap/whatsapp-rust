@@ -572,6 +572,19 @@ impl Client {
             return;
         };
 
+        let refresh_client = Arc::clone(&client);
+        let shutdown = self.connection_shutdown_signal();
+        self.runtime.spawn_detached(Box::pin(async move {
+            // WA Web starts the two-second device delay at offline completion
+            // admission, independently of the message durability tail.
+            futures::select_biased! {
+                _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {},
+                _ = refresh_client.runtime.sleep(Duration::from_secs(2)).fuse() => {
+                    refresh_client.flush_after_offline_delivery(generation).await;
+                }
+            }
+        }));
+
         // The `ib` offline end marker is processed INLINE on the read loop, and
         // the tail commit awaits the processing permit plus the durable write,
         // Signal flush and the consumer's durability hook. Parking the read

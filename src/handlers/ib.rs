@@ -4,7 +4,6 @@ use crate::types::events::{
     ClientExpirationChanged, DirtyState, Event, EventKind, OfflineSyncPreview,
 };
 use async_trait::async_trait;
-use futures::FutureExt;
 use log::{debug, info, warn};
 use std::sync::Arc;
 use wacore::appstate::patch_decode::WAPatchName;
@@ -173,24 +172,6 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
 
                 debug!(target: "Client/OfflineSync", "Offline sync completed, received {} items", count);
                 client.complete_offline_sync(count).await;
-
-                let client_clone = Arc::clone(&client);
-                // Per-connection: the offline flush is tied to THIS connection.
-                // A reconnect fires the per-connection signal; the old task exits
-                // and the new connection spawns a fresh flush.
-                let shutdown = client_clone.connection_shutdown_signal();
-                client
-                    .runtime
-                    .spawn(Box::pin(async move {
-                        // WA Web: OFFLINE_DEVICE_SYNC_DELAY = 2000ms
-                        futures::select! {
-                            _ = client_clone.runtime.sleep(std::time::Duration::from_secs(2)).fuse() => {
-                                client_clone.flush_pending_device_sync().await;
-                            }
-                            _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {}
-                        }
-                    }))
-                    .detach();
             }
             InfoBulletinType::ClientExpiration => {
                 handle_client_expiration(&client, child).await;

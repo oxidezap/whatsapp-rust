@@ -1,0 +1,234 @@
+use super::*;
+
+impl LidPnCache {
+    pub(crate) async fn retired_phone_owner(&self, phone: &str) -> Option<Arc<str>> {
+        self.retired_phone_evidence(phone).await.map(|(lid, _)| lid)
+    }
+
+    pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> bool {
+        self.retired_phone_owner(phone).await.as_deref() == Some(lid)
+    }
+
+    pub(super) async fn retired_phone_evidence(&self, phone: &str) -> Option<(Arc<str>, i64)> {
+        match self.pn_to_entry.get(phone).await {
+            Some(entry) => entry
+                .is_retired_phone_observation()
+                .then(|| (entry.lid.clone(), entry.created_at)),
+            None => self.retired_phone_route(phone).await,
+        }
+    }
+
+    pub(in super::super) async fn retired_phone_route(
+        &self,
+        phone: &str,
+    ) -> Option<(Arc<str>, i64)> {
+        self.retired_route_entry(phone)
+            .await
+            .map(|row| (row.lid.clone(), row.created_at))
+    }
+
+    pub(in super::super) async fn retired_route_entry(
+        &self,
+        phone: &str,
+    ) -> Option<Arc<CachedMapping>> {
+        if !self.has_custom_store() {
+            return None;
+        }
+        let entry = self
+            .contact_hash_to_lid
+            .get(&contact_hash_key(phone))
+            .await?;
+        match entry.device()? {
+            DeviceRoute::Phone(row)
+                if row.phone_number.as_ref() == phone && row.is_retired_phone_observation() =>
+            {
+                Some(row.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) async fn retire_forward_confirmation(&self, current: &CachedMapping, phone: &str) {
+        if let Some(previous) = self.pn_to_entry.get(phone).await
+            && previous.lid == current.lid
+            && !previous.is_retired_phone_observation()
+            && previous.created_at <= current.created_at
+            && self
+                .cached_correction_time(&previous)
+                .is_none_or(|at| at <= current.created_at)
+        {
+            // Keep the former owner for migration admission. Its observation
+            // can no longer attest current ownership or be retried as a write.
+            let _identity_change = self.mapping_writes.changing([phone]);
+            self.invalidate_persisted(phone, Some(&previous)).await;
+            previous.retire_phone_observation();
+            let mut entry = previous.to_entry();
+            entry.created_at = current.created_at;
+            let retired = Arc::new(CachedMapping::new(
+                entry,
+                super::super::FLAG_RETIRED_PHONE_OBSERVATION,
+                Some(&previous),
+                Some(&previous),
+            ));
+            if self
+                .pn_to_entry
+                .try_insert(retired.phone_number.clone(), retired.clone())
+                .await
+                .is_err()
+                && self.pn_to_entry.try_invalidate(phone).await.is_err()
+            {
+                self.pn_to_entry.suppress_key(phone);
+            }
+            self.remember_hydrated_phone(&retired).await;
+            if let Some(topology) = self.topology.get() {
+                topology.record([phone]);
+            }
+        }
+    }
+
+    pub(super) async fn remember_device_hash(&self, key: u32, lid: &Arc<str>) {
+        self.remember_device_route(key, DeviceRoute::Lid(Arc::clone(lid)))
+            .await;
+    }
+
+    pub(in super::super) async fn remember_hydrated_phone(&self, mapping: &Arc<CachedMapping>) {
+        self.remember_device_route(
+            mapping.phone_hash_key(),
+            DeviceRoute::Phone(Arc::clone(mapping)),
+        )
+        .await;
+    }
+
+    async fn remember_device_route(&self, key: u32, route: DeviceRoute) {
+        let existing = self.contact_hash_to_lid.get(&key).await;
+        if let DeviceRoute::Phone(mapping) = &route
+            && mapping.is_retired_phone_observation()
+            && let Some(current) = existing.as_ref().and_then(ContactHashEntry::device)
+            && (!current.names_phone(&mapping.phone_number) || current.lid() != &mapping.lid)
+        {
+            return;
+        }
+        if let Some(ContactHashEntry::Picture(details)) = existing {
+            let mut details = Arc::unwrap_or_clone(details);
+            details.device = Some(route);
+            self.store_picture_details(key, details).await;
+        } else {
+            self.contact_hash_to_lid
+                .insert(key, ContactHashEntry::Device(route))
+                .await;
+        }
+    }
+
+    pub(super) async fn remember_device_phone(&self, mapping: &Arc<CachedMapping>) {
+        if mapping.is_retired_phone_observation() {
+            return self.remember_hydrated_phone(mapping).await;
+        }
+        let key = mapping.phone_hash_key();
+        let route = DeviceRoute::Phone(Arc::clone(mapping));
+        let entry = match self.contact_hash_to_lid.get(&key).await {
+            Some(ContactHashEntry::Picture(details)) => {
+                let mut details = Arc::unwrap_or_clone(details);
+                details.remove_bindings(|binding| {
+                    binding.lid != mapping.lid
+                        && binding.phone() == Some(mapping.phone_number.as_ref())
+                });
+                details.device = Some(route);
+                ContactHashEntry::Picture(Arc::new(details))
+            }
+            _ => ContactHashEntry::Device(route),
+        };
+        self.contact_hash_to_lid.insert(key, entry).await;
+    }
+
+    pub(in super::super) async fn restore_warm_hashes(
+        &self,
+        durable: &LidPnEntry,
+        previous_lid: Option<Arc<CachedMapping>>,
+        previous_pn: Option<Arc<CachedMapping>>,
+    ) {
+        if let Some(existing) = previous_lid {
+            self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
+                .await;
+            if let Some(owner) = self.pn_to_entry.get(&*existing.phone_number).await {
+                self.remember_device_phone(&owner).await;
+            } else if self
+                .contact_hash_to_lid
+                .get(&existing.phone_hash_key())
+                .await
+                .as_ref()
+                .and_then(ContactHashEntry::device)
+                .is_none_or(|route| !route.names_phone(&existing.phone_number))
+            {
+                self.remember_hydrated_phone(&existing).await;
+            }
+        }
+        if let Some(existing) = previous_pn {
+            if self.has_custom_store()
+                && existing.lid != durable.lid
+                && self
+                    .lid_to_entry
+                    .get(&*existing.lid)
+                    .await
+                    .is_some_and(|reverse| reverse.phone_number == existing.phone_number)
+            {
+                self.remember_lid_hash(&existing).await;
+                self.remember_phone_hash(&existing).await;
+            } else {
+                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
+                    .await;
+                self.remember_device_phone(&existing).await;
+            }
+        }
+    }
+
+    pub(crate) fn retained_phone_owner_conflicts(&self, lid: &str, phone: &str) -> bool {
+        self.retained_phone_owner_rank(phone)
+            .is_some_and(|(owner, _)| owner.as_ref() != lid)
+    }
+
+    pub(crate) fn retained_phone_owner_rank(&self, phone: &str) -> Option<(Arc<str>, i64)> {
+        if self.has_custom_store() {
+            return None;
+        }
+        self.picture_state_if_initialized()?
+            .witnesses
+            .phone_owner(phone, i64::MIN)
+            .map(|(owner, observation)| (owner, observation.at))
+    }
+
+    pub(crate) fn retained_lid_phone_rank(&self, lid: &str) -> Option<(Arc<str>, i64)> {
+        if self.has_custom_store() {
+            return None;
+        }
+        let state = self.picture_state_if_initialized()?;
+        let phone = state.witnesses.phone(lid)?;
+        let at = state.witnesses.correction_time_for(lid, &phone)?;
+        Some((phone, at))
+    }
+
+    pub(crate) async fn picture_aliases_agree(
+        &self,
+        hash: [u8; 3],
+        lid: &str,
+        phone: Option<&str>,
+    ) -> bool {
+        let Some(ContactHashEntry::Picture(details)) =
+            self.contact_hash_to_lid.get(&pack_contact_hash(hash)).await
+        else {
+            return false;
+        };
+        details
+            .first
+            .iter()
+            .chain(details.others.iter().flat_map(|other| other.iter()))
+            .filter(|binding| {
+                binding
+                    .phone_witness()
+                    .is_none_or(|witness| witness.is_current())
+            })
+            .all(|binding| match binding.phone() {
+                Some(alias) => Some(alias) == phone,
+                None => binding.lid.as_ref() == lid,
+            })
+    }
+}

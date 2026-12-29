@@ -460,6 +460,7 @@ where
     /// Insert or update a value (takes ownership of key and value).
     /// Best-effort: failures are logged inside
     /// [`try_insert`](Self::try_insert) and discarded.
+    #[cfg(any(test, feature = "bench-harness"))]
     pub async fn insert(&self, key: K, value: V) {
         let _ = self.try_insert(key, value).await;
     }
@@ -606,17 +607,6 @@ where
     ) -> wacore::stats::CollectionStats {
         match &self.inner {
             Inner::Local(cache) => cache.memory_stats(per_entry).await,
-            Inner::Custom { .. } => wacore::stats::CollectionStats::default(),
-        }
-    }
-
-    /// Entry count plus table bytes only (see
-    /// [`PortableCache::structural_stats`]). Custom stores report zero.
-    ///
-    /// [`PortableCache::structural_stats`]: crate::portable_cache::PortableCache::structural_stats
-    pub async fn structural_stats(&self) -> wacore::stats::CollectionStats {
-        match &self.inner {
-            Inner::Local(cache) => cache.structural_stats().await,
             Inner::Custom { .. } => wacore::stats::CollectionStats::default(),
         }
     }

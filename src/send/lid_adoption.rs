@@ -9,6 +9,100 @@ enum NativePhonePrecedence {
 }
 
 impl Client {
+    /// PN-to-LID resolution for one DM send. Outlined from
+    /// `send_dm_branch` so the cold path's locals do not live across
+    /// the whole send state machine.
+    #[inline(never)]
+    pub(super) async fn resolve_cold_lid_for_dm_send(
+        &self,
+        to: &Jid,
+        device_snapshot: &crate::store::Device,
+        account_revision: u64,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        // The scope is bound to the snapshot the send branch already
+        // read, before the cache await, and revalidated after it: a
+        // stale cache hit must not proceed with this sender after a
+        // move.
+        let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+        // Race the cache read against retirement like the cold
+        // query: a host-supplied remote cache can stall, and a
+        // retired scope must not wait on it. The post-read
+        // check still runs on both hits and misses.
+        let cached = self
+            .race_cold_lid_read(
+                &scope,
+                self.lid_pn_cache.get_current_lid_and_persisted(&to.user),
+            )
+            .await?;
+        // A storage-only pair (cache eviction, retired caller number)
+        // resumes here, under the send scope: the owned resume worker
+        // records, persists and migrates it, so wire resolution never
+        // addresses the LID slot ahead of discovery migration and a
+        // retired send cannot leave a half-written cache pair behind.
+        let cached = match cached {
+            Some(cached) => Some(cached),
+            None => {
+                let backend = self.persistence_manager.backend();
+                let entry = self
+                    .race_cold_lid_read(&scope, backend.get_pn_mapping(&to.user))
+                    .await?;
+                match entry {
+                    Ok(Some(entry)) => Some((entry.lid.into(), false, true)),
+                    Ok(None) => match self
+                        .race_cold_lid_read(&scope, self.lid_pn_cache.retired_phone_owner(&to.user))
+                        .await?
+                    {
+                        // A retired number alone cannot authorize the old LID on
+                        // a migrated connection. Query its current owner first.
+                        Some(lid)
+                            if !self
+                                .race_cold_lid_read(&scope, self.is_lid_migrated())
+                                .await? =>
+                        {
+                            return Box::pin(self.resolve_cached_dm_lid(to, &lid, &scope)).await;
+                        }
+                        _ => None,
+                    },
+                    Err(e) => {
+                        // Not absence: the cold query below re-resolves
+                        // from the server instead of trusting a failed
+                        // durable read as an unmapped peer.
+                        log::warn!("Durable LID lookup for {} failed: {e:?}", to.observe());
+                        None
+                    }
+                }
+            }
+        };
+        match cached {
+            None => Box::pin(self.cold_query_lid_for_pn(to, &scope))
+                .await
+                .map(Some),
+            Some((lid, persisted, migration_pending)) => {
+                if !persisted || migration_pending {
+                    let outcome = self
+                        .race_cold_lid_read(
+                            &scope,
+                            self.resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned()),
+                        )
+                        .await?;
+                    match outcome {
+                        Ok(()) => {}
+                        Err(crate::client::ScopedLearnError::Stale) => {
+                            return Err(ClientError::StaleConnectionGeneration.into());
+                        }
+                        Err(crate::client::ScopedLearnError::Learn(e)) => {
+                            log::warn!(
+                                "Failed to resume LID migration for {}: {e:?}",
+                                to.observe()
+                            );
+                        }
+                    }
+                }
+                Box::pin(self.resolve_cached_dm_lid(to, &lid, &scope)).await
+            }
+        }
+    }
+
     #[inline(never)]
     pub(super) async fn scoped_pair_verdict(
         &self,
@@ -107,7 +201,10 @@ impl Client {
                     .server
                     .is_lid_family()
                     .then(|| Jid::pn(to.user.as_str()))),
-                PairVerdict::RetiredPhone { current } if wire.server.is_lid_family() => {
+                PairVerdict::RetiredPhone { current }
+                    if wire.server.is_lid_family()
+                        && !matches!(outcome, Some(ColdLidOutcome::AnsweredNoLid)) =>
+                {
                     Ok(Some(Jid::pn(&current)))
                 }
                 _ => Err(conflict.into()),
@@ -162,8 +259,11 @@ impl Client {
         scope: &ColdLidScopeRef<'_>,
     ) -> Result<crate::cache_store::CacheResult<Option<wacore_binary::CompactString>>, SendError>
     {
-        self.race_cold_lid_read(scope, self.lid_pn_cache.get_current_lid_checked(&to.user))
-            .await
+        self.race_cold_lid_read(
+            scope,
+            self.lid_pn_cache.get_forward_candidate_checked(&to.user),
+        )
+        .await
     }
 
     async fn scoped_dm_durable_lid(
