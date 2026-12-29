@@ -3800,7 +3800,7 @@ impl Client {
                     .pn
                     .iter()
                     .chain(snapshot.lid.iter())
-                    .any(|own| own.is_same_user_as(participant))
+                    .any(|own| wacore::types::jid::same_account_user(own, participant))
             });
             // Sender revokes use the authenticated sender's perspective of fromMe.
             // Admin revokes name the original author explicitly.
