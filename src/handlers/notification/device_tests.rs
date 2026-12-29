@@ -113,10 +113,21 @@ async fn client_with_own_ids(name: &str) -> Arc<Client> {
 }
 
 async fn set_own_ids(client: Arc<Client>) -> Arc<Client> {
-    for command in [
-        DeviceCommand::SetId(Some("5511999999999@s.whatsapp.net".parse().unwrap())),
-        DeviceCommand::SetLid(Some("100000000000001@lid".parse().unwrap())),
-    ] {
+    set_ids(
+        client,
+        [
+            DeviceCommand::SetId(Some("5511999999999@s.whatsapp.net".parse().unwrap())),
+            DeviceCommand::SetLid(Some("100000000000001@lid".parse().unwrap())),
+        ],
+    )
+    .await
+}
+
+async fn set_ids(
+    client: Arc<Client>,
+    commands: impl IntoIterator<Item = DeviceCommand>,
+) -> Arc<Client> {
+    for command in commands {
         client.persistence_manager.process_command(command).await;
     }
     // Mappings a test adds must not race the background startup warm-up.
@@ -437,5 +448,58 @@ async fn colliding_peer_cleanup_uses_its_alias_roster_without_signal_enumeration
         for companion in companions {
             assert_eq!(has_companion(&client, companion).await, (false, false));
         }
+    }
+}
+
+#[tokio::test]
+async fn identity_change_never_resets_our_account_through_a_bad_alias() {
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+
+    const OWN: [&str; 2] = [
+        "5511999999999@s.whatsapp.net",
+        "5511999999999:7@s.whatsapp.net",
+    ];
+    for server_push in [false, true] {
+        // Another namespace falls back to digits, which name our pair.
+        let client = client_with_own_ids(&format!("identity_other_namespace_{server_push}")).await;
+        seed_roster(&client, "5511999999999").await;
+        for own in OWN {
+            seed_companion(&client, own).await;
+        }
+        change_identity(&client, "5511999999999@msgr", server_push).await;
+        assert!(has_roster(&client, "5511999999999").await);
+        for own in OWN {
+            assert_eq!(has_companion(&client, own).await, (true, true), "{own}");
+        }
+
+        // Our LID is not known yet, so nothing rejects a mapping to our PN.
+        let client = crate::test_utils::create_test_client_with_name(&format!(
+            "identity_without_own_lid_{server_push}"
+        ))
+        .await;
+        let client = set_ids(
+            client,
+            [DeviceCommand::SetId(Some(OWN[0].parse().unwrap()))],
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new(
+                "5511999999999",
+                "5511999999999",
+                LearningSource::Usync,
+            ))
+            .await;
+        seed_roster(&client, "5511999999999").await;
+        let peer = ["5511999999999@lid", "5511999999999:7@lid"];
+        for address in OWN.into_iter().chain(peer) {
+            seed_companion(&client, address).await;
+        }
+        change_identity(&client, peer[0], server_push).await;
+        assert!(has_roster(&client, "5511999999999").await);
+        for own in OWN {
+            assert_eq!(has_companion(&client, own).await, (true, true), "{own}");
+        }
+        assert_eq!(has_companion(&client, peer[1]).await, (false, false));
     }
 }

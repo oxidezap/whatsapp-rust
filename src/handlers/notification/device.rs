@@ -368,14 +368,17 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
     // Reading only the resolved address would false-negative and skip a real reset.
     let backend = client.persistence_manager.backend();
 
-    let mut reset_addrs = vec![resolved.to_protocol_address()];
+    let mut reset_addrs = Vec::new();
     for candidate in [
+        Some(resolved),
         Some(from_jid.clone()),
         stanza_lid.clone(),
         alias.clone().filter(|_| reciprocal),
     ]
     .into_iter()
     .flatten()
+    // A stale mapping can resolve the peer to our own account.
+    .filter(|candidate| !is_own_account(&device_snapshot, candidate))
     {
         let cand_addr = candidate.to_protocol_address();
         if !reset_addrs.contains(&cand_addr) {

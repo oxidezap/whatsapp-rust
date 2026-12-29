@@ -3976,11 +3976,25 @@ impl Client {
         let mut lookup = self.resolve_device_cleanup_keys(peer).await;
         let resolved_keys = lookup.all_keys().count();
         // A retired LID can still name a phone that now belongs to another LID.
-        if let UserLookupKeys::LidWithPn { lid, pn } = &lookup
-            && let Some(current) = self.lid_pn_cache.get_current_lid(pn).await
-            && current != *lid
-        {
-            lookup = UserLookupKeys::LidOnly { user: lid.clone() };
+        let phone_moved = if let UserLookupKeys::LidWithPn { lid, pn } = &lookup {
+            let current = self.lid_pn_cache.get_current_lid(pn).await;
+            current.is_some_and(|current| current != *lid)
+        } else {
+            false
+        };
+        // Digits alone, or a stale mapping, can also resolve to our own account.
+        let device = self.persistence_manager.get_device_snapshot();
+        let names_us = [&device.pn, &device.lid]
+            .into_iter()
+            .flatten()
+            .any(|own| lookup.includes_account(own));
+        if phone_moved || names_us {
+            let user = peer.user.clone();
+            lookup = match peer.server.user_server() {
+                Server::Pn => UserLookupKeys::PnOnly { user },
+                Server::Lid => UserLookupKeys::LidOnly { user },
+                _ => return,
+            };
         }
         let registry = self.peer_registry_lookup(&lookup);
         let usable_keys = registry.as_ref().map_or(0, |keys| keys.all_keys().count());
