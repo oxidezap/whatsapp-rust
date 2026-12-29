@@ -701,3 +701,77 @@ fn pid_migration_rule_is_shared_by_receiver_and_mixer_updates() {
     assert!(pid_migrated(Some(7), Some(8)));
     assert!(pid_migrated(Some(7), None));
 }
+
+#[test]
+fn group_local_device_compares_phone_numbers_and_lids_in_their_own_namespace() {
+    use crate::types::group_call::{GroupCallDevice, GroupCallParticipant};
+
+    let local = Jid::new("15550001111", Server::Lid).with_device(1);
+    let participant = |jid: Jid, pn: Option<Jid>, device: Jid| GroupCallParticipant {
+        jid,
+        pn,
+        state: Some("connected".to_string()),
+        participant_type: None,
+        error: None,
+        devices: vec![GroupCallDevice {
+            jid: device,
+            platform: None,
+            pid: Some(3),
+            capability_version: None,
+            capability: Vec::new(),
+        }],
+    };
+    let is_local = |p: &GroupCallParticipant| group_device_is_local(p, &p.devices[0], &local);
+
+    // Our own LID device.
+    let own = participant(local.to_non_ad(), None, local.clone());
+    assert!(is_local(&own));
+
+    // Our LID participant with our device listed under its PN alias.
+    let own_pn = Jid::new("12025550111", Server::Pn);
+    let own_alias = participant(
+        local.to_non_ad(),
+        Some(own_pn.clone()),
+        own_pn.with_device(1),
+    );
+    assert!(is_local(&own_alias));
+
+    // Another device of our account is not this device.
+    let own_other_device = participant(local.to_non_ad(), None, local.with_device(2));
+    assert!(!is_local(&own_other_device));
+
+    // A peer whose phone number has the digits of our LID is not us.
+    let peer_lid = Jid::new("200000000000002", Server::Lid);
+    let colliding_pn = Jid::new("15550001111", Server::Pn);
+    let peer_by_pn = participant(
+        peer_lid.clone(),
+        Some(colliding_pn.clone()),
+        colliding_pn.with_device(1),
+    );
+    assert!(!is_local(&peer_by_pn));
+
+    // A peer whose participant JID is a phone number with the digits of our LID is not us.
+    let peer_pn_jid = participant(colliding_pn.clone(), None, colliding_pn.with_device(1));
+    assert!(!is_local(&peer_pn_jid));
+
+    // When we are addressed by phone number, our PN alias identifies us.
+    let local_pn = own_pn.clone().with_device(1);
+    assert!(group_device_is_local(
+        &own_alias,
+        &own_alias.devices[0],
+        &local_pn
+    ));
+
+    // A peer whose LID has the digits of our phone number is not us either.
+    let colliding_lid = Jid::new("12025550111", Server::Lid);
+    let peer_by_lid = participant(colliding_lid.clone(), None, colliding_lid.with_device(1));
+    assert!(!group_device_is_local(
+        &peer_by_lid,
+        &peer_by_lid.devices[0],
+        &local_pn
+    ));
+
+    // A device listed under our participant must still belong to that participant.
+    let mismatched = participant(local.to_non_ad(), None, colliding_pn.with_device(1));
+    assert!(!is_local(&mismatched));
+}
