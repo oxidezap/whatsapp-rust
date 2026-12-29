@@ -168,7 +168,7 @@ async fn handle_notification_scoped(
             Box::pin(handle_business_notification(client, nr)).await
         }
         Some(NotificationType::Picture) => {
-            return Box::pin(handle_picture(client, nr, scope)).await;
+            return handle_picture(client, nr, scope).await;
         }
         Some(NotificationType::PrivacyToken) => {
             Box::pin(handle_privacy_token_notification(client, nr)).await

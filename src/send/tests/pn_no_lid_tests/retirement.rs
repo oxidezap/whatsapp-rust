@@ -78,3 +78,31 @@ async fn migrated_dm_requeries_a_retired_phone_with_no_durable_owner() {
         Some(ColdLidOutcome::Resolved(next.into()))
     );
 }
+
+#[tokio::test]
+async fn empty_live_answer_cannot_authorize_a_retired_chat() {
+    let (client, _, phone) = pn_recipient_client(false).await;
+    retire_peer_alias(&client, &phone).await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLidMigrated(true))
+        .await;
+    let (snapshot, revision) = client
+        .persistence_manager
+        .get_device_snapshot_and_account_revision();
+    let scope = client.cold_lid_scope_from_snapshot(&snapshot, revision);
+    let wire = client.resolve_dm_wire_jid(&phone).await;
+    assert_eq!(wire, Jid::lid(PEER_LID));
+    let devices = std::slice::from_ref(&wire);
+    let route = client
+        .confirm_dm_phone_route(
+            &phone,
+            &wire,
+            Some(&ColdLidOutcome::AnsweredNoLid),
+            devices,
+            devices,
+            &scope,
+        )
+        .await;
+    assert!(route.is_err());
+}

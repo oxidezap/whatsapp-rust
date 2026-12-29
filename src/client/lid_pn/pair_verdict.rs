@@ -15,6 +15,31 @@ pub(crate) enum PairVerdict {
 }
 
 impl Client {
+    pub(super) async fn cold_dm_wire_lid(
+        &self,
+        phone: &str,
+    ) -> Option<wacore_binary::CompactString> {
+        let stored = self
+            .persistence_manager
+            .backend()
+            .get_pn_mapping(phone)
+            .await
+            .ok()?;
+        if let Some(entry) = stored {
+            return (!self.lid_pn_cache.phone_alias_retired(&entry).await.ok()?)
+                .then(|| entry.lid.into());
+        }
+
+        // A retired number can name a migrated chat only while storage and cache
+        // still agree on the LID's current phone. It cannot restore a forward mapping.
+        let lid = self.lid_pn_cache.retired_phone_owner(phone).await?;
+        matches!(
+            self.pair_verdict(phone, &lid).await,
+            PairVerdict::RetiredPhone { .. }
+        )
+        .then(|| lid.as_ref().into())
+    }
+
     /// The single cache-versus-durable precedence verdict for a
     /// PN/LID pair. Read the cached pair after storage so a remap during
     /// a pending durable read cannot reuse the previously cached pair.

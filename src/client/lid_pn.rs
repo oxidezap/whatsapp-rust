@@ -1553,17 +1553,10 @@ impl Client {
         if self.is_lid_migrated().await {
             let resolved = self.resolve_encryption_jid(to).await;
             if resolved.server.is_pn_family()
-                && let Ok(Some(entry)) = self
-                    .persistence_manager
-                    .backend()
-                    .get_pn_mapping(&to.user)
-                    .await
-                && self.lid_pn_cache.phone_alias_retired(&entry).await.ok() == Some(false)
+                && let Some(lid) = self.cold_dm_wire_lid(&to.user).await
             {
-                // Cold resolution owns precedence and adoption. This
-                // read only provides the namespace on a cache miss.
                 return Jid::new(
-                    &entry.lid,
+                    lid,
                     wacore_binary::Server::Lid
                         .with_hosting(to.server == wacore_binary::Server::Hosted),
                 );

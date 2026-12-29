@@ -19,8 +19,20 @@ impl Client {
         &self,
         phone: &str,
     ) -> StoreResult<DurablePhoneMatch> {
+        let mapping = self
+            .persistence_manager
+            .backend()
+            .get_pn_mapping(phone)
+            .await?;
+        self.select_phone_owner(phone, mapping).await
+    }
+
+    async fn select_phone_owner(
+        &self,
+        phone: &str,
+        mapping: Option<LidPnMappingEntry>,
+    ) -> StoreResult<DurablePhoneMatch> {
         let backend = self.persistence_manager.backend();
-        let mapping = backend.get_pn_mapping(phone).await?;
         let cache = &self.lid_pn_cache;
         let owner = cache
             .picture_phone_owner(phone, mapping.as_ref())
@@ -426,10 +438,18 @@ impl Client {
             && current.as_ref() != mapping.lid
             && at >= mapping.updated_at
         {
-            if !is_lid {
-                return self.confirmed_phone_entry(&current, user).await;
+            let phone = mapping.phone_number.as_str();
+            match self
+                .select_phone_owner(phone, Some(mapping.clone()))
+                .await?
+            {
+                DurablePhoneMatch::Stored(_) => {}
+                DurablePhoneMatch::Live(lid) if !is_lid => {
+                    return self.confirmed_phone_entry(&lid, phone).await;
+                }
+                _ if is_lid => owner = Some(false),
+                _ => return Ok(None),
             }
-            owner = Some(false);
         }
         if self.lid_pn_cache.phone_alias_retired(&mapping).await? {
             return Ok(if is_lid {

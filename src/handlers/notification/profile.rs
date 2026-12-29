@@ -30,14 +30,16 @@ use picture_target::resolve_contact_target;
 ///   <delete jid="user@s.whatsapp.net"/>
 /// </notification>
 /// ```
-pub(super) async fn handle_picture(
-    client: &Arc<Client>,
+pub(super) fn handle_picture<'a>(
+    client: &'a Arc<Client>,
     node: &NodeRef<'_>,
-    scope: crate::client::NotificationScope<'_>,
-) -> bool {
+    scope: crate::client::NotificationScope<'a>,
+) -> futures::future::Either<std::future::Ready<bool>, wacore::runtime::BoxFuture<'a, bool>> {
+    use futures::future::Either::{Left, Right};
+    use std::future::ready;
     let Some(from) = node.attrs().optional_jid("from") else {
         warn!(target: "Client/Picture", "Picture notification missing required 'from' attribute");
-        return true;
+        return Left(ready(true));
     };
 
     let timestamp = notification_timestamp(node, || client.runtime.wall_time_utc());
@@ -46,19 +48,15 @@ pub(super) async fn handle_picture(
         .get_optional_child("set")
         .map(|child| (child, false))
         .or_else(|| node.get_optional_child("delete").map(|child| (child, true)));
-    let (jid, author, removed, picture_id) = if let Some((child, removed)) = child {
-        let jid = match resolve_contact_target(client, scope, Some(&from), child).await {
-            Ok(Some(jid)) => jid,
-            Ok(None) => return true,
-            Err(()) => return false,
-        };
+    let (target, author, removed, picture_id) = if let Some((child, removed)) = child {
+        let target = resolve_contact_target(client, scope, Some(&from), child);
         let mut attrs = child.attrs();
         let picture_id = if removed {
             None
         } else {
             attrs.optional_string("id").map(|id| id.into_owned())
         };
-        (jid, attrs.optional_jid("author"), removed, picture_id)
+        (target, attrs.optional_jid("author"), removed, picture_id)
     } else {
         // No <set> or <delete> child. Check if notification has no children at all,
         // which WhatsApp uses as a deletion signal (bare notification).
@@ -69,7 +67,7 @@ pub(super) async fn handle_picture(
                 .optional_jid("jid")
                 .unwrap_or_else(|| from.clone());
             let author = node.attrs().optional_jid("author");
-            (jid, author, true, None)
+            (Left(ready(Ok(Some(jid)))), author, true, None)
         } else {
             // Unknown child type (e.g., "request", "set_avatar") — log and skip
             let child_tag = node
@@ -79,31 +77,43 @@ pub(super) async fn handle_picture(
                 target: "Client/Picture",
                 "Ignoring picture notification with child {:?} from {}", child_tag, from.observe()
             );
-            return true;
+            return Left(ready(true));
         }
     };
 
-    debug!(
-        target: "Client/Picture",
-        "Picture {}: jid={}, author={:?}, pic_id={:?}",
-        if removed { "removed" } else { "updated" },
-        jid.observe(), author, picture_id
-    );
+    let publish = move |result: Result<Option<Jid>, ()>| {
+        let jid = match result {
+            Ok(Some(jid)) => jid,
+            Ok(None) => return true,
+            Err(()) => return false,
+        };
+        debug!(
+            target: "Client/Picture",
+            "Picture {}: jid={}, author={:?}, pic_id={:?}",
+            if removed { "removed" } else { "updated" },
+            jid.observe(), author, picture_id
+        );
 
-    if !scope.is_current(client) {
-        return false;
+        if !scope.is_current(client) {
+            return false;
+        }
+        let event = Event::PictureUpdate(
+            PictureUpdate::builder()
+                .jid(jid)
+                .maybe_author(author)
+                .timestamp(timestamp)
+                .removed(removed)
+                .maybe_picture_id(picture_id)
+                .build(),
+        );
+        client.core.event_bus.dispatch(event);
+        true
+    };
+    // Only hash resolution suspends. Explicit and bare JIDs need no boxed handler.
+    match target {
+        Left(result) => Left(ready(publish(result.into_inner()))),
+        Right(lookup) => Right(Box::pin(async move { publish(lookup.await) })),
     }
-    let event = Event::PictureUpdate(
-        PictureUpdate::builder()
-            .jid(jid)
-            .maybe_author(author)
-            .timestamp(timestamp)
-            .removed(removed)
-            .maybe_picture_id(picture_id)
-            .build(),
-    );
-    client.core.event_bus.dispatch(event);
-    true
 }
 
 /// Handle status/about text change notifications.

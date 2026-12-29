@@ -79,18 +79,7 @@ impl LidPnCache {
             {
                 self.pn_to_entry.suppress_key(phone);
             }
-            let key = retired.phone_hash_key();
-            if self
-                .contact_hash_to_lid
-                .get(&key)
-                .await
-                .as_ref()
-                .and_then(ContactHashEntry::device)
-                .is_none_or(|route| route.names_phone(phone) && route.lid() == &retired.lid)
-            {
-                self.remember_device_route(key, DeviceRoute::Phone(retired))
-                    .await;
-            }
+            self.remember_hydrated_phone(&retired).await;
             if let Some(topology) = self.topology.get() {
                 topology.record([phone]);
             }
@@ -111,7 +100,15 @@ impl LidPnCache {
     }
 
     async fn remember_device_route(&self, key: u32, route: DeviceRoute) {
-        if let Some(ContactHashEntry::Picture(details)) = self.contact_hash_to_lid.get(&key).await {
+        let existing = self.contact_hash_to_lid.get(&key).await;
+        if let DeviceRoute::Phone(mapping) = &route
+            && mapping.is_retired_phone_observation()
+            && let Some(current) = existing.as_ref().and_then(ContactHashEntry::device)
+            && (!current.names_phone(&mapping.phone_number) || current.lid() != &mapping.lid)
+        {
+            return;
+        }
+        if let Some(ContactHashEntry::Picture(details)) = existing {
             let mut details = Arc::unwrap_or_clone(details);
             details.device = Some(route);
             self.store_picture_details(key, details).await;
@@ -123,6 +120,9 @@ impl LidPnCache {
     }
 
     pub(super) async fn remember_device_phone(&self, mapping: &Arc<CachedMapping>) {
+        if mapping.is_retired_phone_observation() {
+            return self.remember_hydrated_phone(mapping).await;
+        }
         let key = mapping.phone_hash_key();
         let route = DeviceRoute::Phone(Arc::clone(mapping));
         let entry = match self.contact_hash_to_lid.get(&key).await {

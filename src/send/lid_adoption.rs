@@ -201,7 +201,10 @@ impl Client {
                     .server
                     .is_lid_family()
                     .then(|| Jid::pn(to.user.as_str()))),
-                PairVerdict::RetiredPhone { current } if wire.server.is_lid_family() => {
+                PairVerdict::RetiredPhone { current }
+                    if wire.server.is_lid_family()
+                        && !matches!(outcome, Some(ColdLidOutcome::AnsweredNoLid)) =>
+                {
                     Ok(Some(Jid::pn(&current)))
                 }
                 _ => Err(conflict.into()),

@@ -186,15 +186,18 @@ impl ContactHashDetails {
         self.checked = None;
     }
 
-    fn unique_binding(&self) -> Result<Option<&ContactHashBinding>, ()> {
+    fn unique_binding(&self, rejected: &[String]) -> Result<Option<&ContactHashBinding>, ()> {
         let mut live = self
             .first
             .iter()
             .chain(self.others.iter().flat_map(|others| others.iter()))
             .filter(|binding| {
-                binding
-                    .phone_witness()
-                    .is_none_or(|witness| witness.is_current())
+                binding.phone_witness().is_none_or(|witness| {
+                    witness.is_current()
+                        && !rejected
+                            .iter()
+                            .any(|phone| phone.as_str() == witness.phone.as_ref())
+                })
             });
         let Some(first) = live.next() else {
             return Ok(None);
@@ -217,7 +220,11 @@ impl ContactHashDetails {
         {
             return PictureHashMatch::Verified(Arc::clone(lid));
         }
-        match self.unique_binding() {
+        self.unverified_match(&[])
+    }
+
+    fn unverified_match(&self, rejected: &[String]) -> PictureHashMatch {
+        match self.unique_binding(rejected) {
             Ok(Some(binding)) => PictureHashMatch::Candidate(PictureHashCandidate {
                 lid: Arc::clone(&binding.lid),
                 phone: binding.phone_witness().cloned(),
@@ -526,7 +533,6 @@ impl LidPnCache {
             .contact_hash_to_lid
             .memory_stats(|_, entry| match entry {
                 ContactHashEntry::Device(route) if include_identifiers => route.heap_bytes(),
-                ContactHashEntry::Device(DeviceRoute::Phone(mapping)) => mapping.extra_bytes(),
                 ContactHashEntry::Device(_) => 0,
                 ContactHashEntry::Picture(details) => details.heap_bytes(include_identifiers),
             })
@@ -723,11 +729,11 @@ impl LidPnCache {
             })
     }
 
-    pub(crate) async fn picture_lid_hash_match(
+    pub(crate) async fn surviving_picture_candidate(
         &self,
         hash: [u8; 3],
-        rejected_phones: &[String],
-    ) -> Option<Arc<str>> {
+        rejected: &[String],
+    ) -> Option<PictureHashCandidate> {
         let ContactHashEntry::Picture(details) = self
             .contact_hash_to_lid
             .get(&pack_contact_hash(hash))
@@ -735,24 +741,10 @@ impl LidPnCache {
         else {
             return None;
         };
-        let mut eligible = details
-            .first
-            .iter()
-            .chain(details.others.iter().flat_map(|bindings| bindings.iter()))
-            .filter(|binding| {
-                binding.phone_witness().is_none_or(|witness| {
-                    witness.is_current()
-                        && !rejected_phones
-                            .iter()
-                            .any(|phone| phone.as_str() == witness.phone.as_ref())
-                })
-            });
-        let first = eligible
-            .clone()
-            .find(|binding| binding.phone_witness().is_none())?;
-        eligible
-            .all(|binding| binding.lid == first.lid)
-            .then(|| Arc::clone(&first.lid))
+        match details.unverified_match(rejected) {
+            PictureHashMatch::Candidate(hint) => Some(hint),
+            _ => None,
+        }
     }
 
     pub(crate) async fn mark_picture_hash_checked(

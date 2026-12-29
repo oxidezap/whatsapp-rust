@@ -5,25 +5,32 @@ use wacore::crypto::{contact_notification_hash, parse_contact_notification_hash}
 use wacore::store::error::Result as StoreResult;
 use wacore_binary::{Jid, NodeRef};
 
-pub(super) async fn resolve_contact_target(
-    client: &Client,
-    scope: NotificationScope<'_>,
+pub(super) type ContactTarget<'a> = futures::future::Either<
+    std::future::Ready<Result<Option<Jid>, ()>>,
+    wacore::runtime::BoxFuture<'a, Result<Option<Jid>, ()>>,
+>;
+
+pub(super) fn resolve_contact_target<'a>(
+    client: &'a Client,
+    scope: NotificationScope<'a>,
     fallback: Option<&Jid>,
     child: &NodeRef<'_>,
-) -> Result<Option<Jid>, ()> {
+) -> ContactTarget<'a> {
+    use futures::future::Either::{Left, Right};
+    use std::future::ready;
     let mut attrs = child.attrs();
     // WAWebHandleContactNotification checks attribute presence before parsing the JID.
     if child.get_attr("jid").is_some() {
-        return Ok(attrs.optional_jid("jid"));
+        return Left(ready(Ok(attrs.optional_jid("jid"))));
     }
     let Some(hash) = attrs.optional_string("hash") else {
-        return Ok(fallback.cloned());
+        return Left(ready(Ok(fallback.cloned())));
     };
     let Some(hash) = parse_contact_notification_hash(&hash) else {
         log::debug!(target: "Client/ContactHash", "Ignoring unusable contact hash");
-        return Ok(None);
+        return Left(ready(Ok(None)));
     };
-    resolve_contact_hash(client, scope, hash).await
+    Right(resolve_contact_hash(client, scope, hash))
 }
 
 #[inline(never)]
@@ -109,6 +116,10 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             }
             PictureHashMatch::Missing => {}
         }
+        if let Ok(DurableHashMatch::RejectedPhones(phones)) = &result {
+            candidate = cache.surviving_picture_candidate(hash, phones).await;
+            result = Ok(DurableHashMatch::Missing);
+        }
         if matches!(result, Ok(DurableHashMatch::Missing))
             && let Some(hint) = &candidate
             && !hint.has_lid
@@ -128,19 +139,13 @@ async fn read_stable_picture_target(client: &Client, hash: [u8; 3]) -> StoreResu
             } else {
                 !ambiguous
             };
-        let direct_lid = if let Ok(DurableHashMatch::RejectedPhones(phones)) = &result {
-            cache.picture_lid_hash_match(hash, phones).await
-        } else {
-            None
-        };
         if cache.mutation_generation() == generation
             && cache.durable_mapping_generation() == durable_generation
         {
             let target = match result? {
                 DurableHashMatch::Unsettled => continue,
                 DurableHashMatch::Ambiguous => None,
-                DurableHashMatch::RejectedPhones(_) => direct_lid.map(|lid| Jid::lid(lid.as_ref())),
-                DurableHashMatch::Missing => {
+                DurableHashMatch::RejectedPhones(_) | DurableHashMatch::Missing => {
                     candidate.map(|binding| Jid::lid(binding.lid.as_ref()))
                 }
                 DurableHashMatch::Unique { lid, phone }

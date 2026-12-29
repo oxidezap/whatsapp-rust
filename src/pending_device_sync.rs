@@ -76,10 +76,15 @@ pub(crate) struct RetainedIdentityReset {
     pub(crate) invalidate_registry: bool,
 }
 
+enum OfflineClaim {
+    InFlight,
+    NotifiedAgain,
+}
+
 #[derive(Default)]
 struct PendingQueueState {
     offline: HashSet<Jid>,
-    offline_in_flight: HashSet<Jid>,
+    offline_in_flight: HashMap<Jid, OfflineClaim>,
     /// One claim per user, storing its `(connection generation,
     /// binding epoch)`. A claim from a newer generation replaces the
     /// stored one in place; a caller whose sampled generation has
@@ -236,12 +241,10 @@ impl PendingDeviceSync {
         }
         let state = guard.get_or_insert_with(Box::default);
         Self::bind(state, current.as_ref(), current_revision);
-        if state.offline.contains(jid) {
-            false
-        } else {
-            state.offline.insert(jid.clone());
-            true
+        if let Some(claim) = state.offline_in_flight.get_mut(jid) {
+            *claim = OfflineClaim::NotifiedAgain;
         }
+        state.offline.insert(jid.clone())
     }
 
     /// Claim a user for one online refresh on one connection under one
@@ -409,14 +412,16 @@ impl PendingDeviceSync {
             return None;
         }
         let work: Vec<_> = match mode {
-            OfflineTake::Claim(Some(user)) if state.offline_in_flight.contains(user) => Vec::new(),
+            OfflineTake::Claim(Some(user)) if state.offline_in_flight.contains_key(user) => {
+                Vec::new()
+            }
             OfflineTake::Claim(Some(user)) => state.offline.take(user).into_iter().collect(),
             OfflineTake::Claim(None) if state.offline_in_flight.is_empty() => {
                 std::mem::take(&mut state.offline).into_iter().collect()
             }
             OfflineTake::Claim(None) => state
                 .offline
-                .extract_if(|user| !state.offline_in_flight.contains(user))
+                .extract_if(|user| !state.offline_in_flight.contains_key(user))
                 .collect(),
             #[cfg(test)]
             OfflineTake::Unclaimed => {
@@ -424,7 +429,11 @@ impl PendingDeviceSync {
             }
         };
         crate::client::release_after_burst(&mut state.offline);
-        state.offline_in_flight.extend(work.iter().cloned());
+        state.offline_in_flight.extend(
+            work.iter()
+                .cloned()
+                .map(|jid| (jid, OfflineClaim::InFlight)),
+        );
         Some(work)
     }
 
@@ -442,12 +451,14 @@ impl PendingDeviceSync {
             && state.account_revision == revision
         {
             for user in requested.iter().filter(|user| resolved.contains(*user)) {
-                state.offline_in_flight.remove(user);
-                if state.offline.contains(user) {
+                if matches!(
+                    state.offline_in_flight.remove(user),
+                    Some(OfflineClaim::NotifiedAgain)
+                ) {
                     followups.push(user.clone());
                 }
             }
-            crate::client::release_after_burst(&mut state.offline_in_flight);
+            crate::client::release_after_burst_map(&mut state.offline_in_flight);
         }
         followups
     }
@@ -477,30 +488,9 @@ impl PendingDeviceSync {
         }
     }
 
-    /// Return entries a failed or cancelled flush already took. Entries
-    /// carrying a stale binding are dropped: their account was rebound or
-    /// the client shut down while the flush ran, so putting them back
-    /// would queue one account's users under another, or resurrect work
-    /// after terminal clearing.
-    ///
-    /// The stored binding alone cannot prove the flush is still live.
-    /// The paired identity can move (including an A to B to A round
-    /// trip) while a flush holds its entries and before any queue
-    /// call rebinds the stored state, so the epoch and revision the
-    /// flush carries can still match the stored copies after the
-    /// account moved. Like [`Self::take_offline_scoped`], this reads
-    /// the live identity under the lock and accepts the entries only
-    /// when the stored epoch and revision still match the flush and
-    /// the live account and revision still match the stored binding
-    /// (the epoch match pins the stored account to the flush binding,
-    /// since every rebind advances it). A mismatch drops the held
-    /// entries without rebinding: the queue, whatever binding it now
-    /// holds, is left for the next admission or take to bind on its
-    /// own path, so a retiring flush cannot clear a replacement
-    /// binding's work or wake a replacement connection over dropped
-    /// work.
-    /// Returns the contacts queued again while the flush held their claim.
-    /// `None` means the binding retired and the entries were dropped.
+    /// Validate the live binding under the queue lock. Only a new notification
+    /// owes a follow-up. Retaining unfinished cleanup also queues the user, but
+    /// treating it as fresh input would retry a persistent failure forever.
     #[inline(never)]
     pub(crate) fn requeue_offline(
         &self,
@@ -528,12 +518,15 @@ impl PendingDeviceSync {
         }
         let mut came_after_claim = Vec::new();
         for jid in jids {
-            state.offline_in_flight.remove(jid);
-            if !state.offline.insert(jid.clone()) {
+            state.offline.insert(jid.clone());
+            if matches!(
+                state.offline_in_flight.remove(jid),
+                Some(OfflineClaim::NotifiedAgain)
+            ) {
                 came_after_claim.push(jid.clone());
             }
         }
-        crate::client::release_after_burst(&mut state.offline_in_flight);
+        crate::client::release_after_burst_map(&mut state.offline_in_flight);
         Some(came_after_claim)
     }
 

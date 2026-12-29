@@ -2,6 +2,52 @@ use super::*;
 use crate::lid_pn_cache::LearningSource;
 
 #[tokio::test]
+async fn retired_warm_route_neither_overwrites_a_collision_nor_charges_shared_storage_twice() {
+    let cache = LidPnCache::new();
+    let lid = "111111111111111";
+    let phone = "12025550111";
+    let hash = wacore::crypto::contact_notification_hash(phone);
+    let key = pack_contact_hash(hash);
+    cache
+        .warm_up([LidPnEntry::with_timestamp(
+            lid,
+            phone,
+            1,
+            LearningSource::Usync,
+        )])
+        .await;
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            "12025550112",
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    let retired = cache.pn_to_entry.get(phone).await.unwrap();
+    assert!(retired.is_retired_phone_observation());
+    let other: Arc<str> = "111111111111112".into();
+    cache
+        .contact_hash_to_lid
+        .insert(
+            key,
+            ContactHashEntry::Device(DeviceRoute::Lid(other.clone())),
+        )
+        .await;
+    let before = cache.contact_hash_stats().await;
+    cache.remember_hydrated_phone(&retired).await;
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(other.as_ref())
+    );
+    cache
+        .contact_hash_to_lid
+        .insert(key, ContactHashEntry::Device(DeviceRoute::Phone(retired)))
+        .await;
+    assert_eq!(cache.contact_hash_stats().await.bytes, before.bytes);
+}
+
+#[tokio::test]
 async fn startup_rebuilds_a_phone_route_when_the_cached_route_came_from_another_phone() {
     let cache = LidPnCache::new();
     let protected_lid = "111111111111111";

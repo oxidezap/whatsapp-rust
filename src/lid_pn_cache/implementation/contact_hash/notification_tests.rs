@@ -782,3 +782,5 @@ async fn memory_report_counts_lid_pn_hashes_and_persisted_pairs() {
     assert!(names.contains(&"lid_pn_contact_hash_entries"));
     assert!(names.contains(&"lid_pn_persisted_entries"));
 }
+
+mod rejected_alias;
