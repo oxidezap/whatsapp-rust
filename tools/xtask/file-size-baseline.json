@@ -244,7 +244,7 @@
     "wacore/src/store/in_memory.rs": 6710,
     "wacore/src/store/signal_cache.rs": 13661,
     "wacore/src/store/signal_cache_durability_chaos.rs": 1073,
-    "wacore/src/store/traits.rs": 2980,
+    "wacore/src/store/traits.rs": 2978,
     "wacore/src/types/events.rs": 6019,
     "wacore/src/types/message.rs": 1318,
     "wacore/src/upload.rs": 1348,

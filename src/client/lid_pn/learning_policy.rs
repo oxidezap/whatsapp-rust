@@ -6,6 +6,7 @@ use super::{
 use crate::lid_pn_cache::{
     LidPnMutationGuard, PersistedPairState, is_historical_mapping, is_stale_source,
 };
+use wacore::store::traits::LidPnMappingSnapshot;
 
 /// Per-mapping write policy, mirroring WhatsApp Web's `createLidPnMappings`
 /// `switch (learningSource)` (`WAWebDBCreateLidPnMappings`). The learning
@@ -305,9 +306,13 @@ impl Client {
         let cached_reverse = self.lid_pn_cache.get_entry_by_lid(lid).await;
         let retained_reverse = self.lid_pn_cache.retained_lid_phone_rank(lid);
         let backend = self.persistence_manager.backend();
-        let (durable, durable_reverse) =
-            futures::try_join!(backend.get_pn_mapping(phone), backend.get_lid_mapping(lid))
-                .map_err(mapping_read_error)?;
+        let LidPnMappingSnapshot {
+            by_phone: durable,
+            by_lid: durable_reverse,
+        } = backend
+            .get_lid_pn_mapping_snapshot(phone, lid)
+            .await
+            .map_err(mapping_read_error)?;
         // A same-second retry can already be ahead of wall time. A fresh
         // replacement must outrank it in both the cache and the durable index.
         let mut rank = wall_time;
@@ -349,9 +354,13 @@ impl Client {
         phone: &str,
     ) -> Result<Option<LidPnMappingEntry>, MappingLearningError> {
         let backend = self.persistence_manager.backend();
-        let (forward, reverse) =
-            futures::try_join!(backend.get_pn_mapping(phone), backend.get_lid_mapping(lid))
-                .map_err(mapping_read_error)?;
+        let LidPnMappingSnapshot {
+            by_phone: forward,
+            by_lid: reverse,
+        } = backend
+            .get_lid_pn_mapping_snapshot(phone, lid)
+            .await
+            .map_err(mapping_read_error)?;
         Ok(forward.filter(|owner| {
             owner.lid == lid
                 && reverse.as_ref().is_some_and(|row| {
@@ -504,10 +513,10 @@ impl Client {
             return RecordOutcome::Skipped;
         }
         let backend = self.persistence_manager.backend();
-        let (durable_reverse, durable_forward) = match futures::try_join!(
-            backend.get_lid_mapping(lid),
-            backend.get_pn_mapping(phone),
-        ) {
+        let LidPnMappingSnapshot {
+            by_phone: durable_forward,
+            by_lid: durable_reverse,
+        } = match backend.get_lid_pn_mapping_snapshot(phone, lid).await {
             Ok(rows) => rows,
             Err(error) => {
                 return RecordOutcome::Failed(mapping_read_error(error));

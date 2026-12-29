@@ -80,10 +80,8 @@ async fn persist_contact_observations(
             reconcile.push(phone);
             continue;
         }
-        let (by_lid, by_phone) = futures::try_join!(
-            backend.get_lid_mapping(&lid),
-            backend.get_pn_mapping(&phone)
-        )?;
+        let wacore::store::traits::LidPnMappingSnapshot { by_lid, by_phone } =
+            backend.get_lid_pn_mapping_snapshot(&phone, &lid).await?;
         if by_lid.as_ref().is_some_and(|row| row.phone_number != phone)
             || by_phone.as_ref().is_some_and(|row| row.lid != lid)
         {
