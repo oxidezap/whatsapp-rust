@@ -3853,7 +3853,7 @@ impl Client {
     /// send paths recheck through here. Lock order is the established
     /// registry-then-shared.
     #[inline(never)]
-    fn collection_retry_floor_pending(&self, name: WAPatchName) -> bool {
+    pub(super) fn collection_retry_floor_pending(&self, name: WAPatchName) -> bool {
         self.collection_retry_floor_deadline(name)
             .is_some_and(|deadline| deadline > self.runtime.monotonic_time())
     }
@@ -6347,6 +6347,13 @@ impl Client {
             }
             drop(patch_lists);
             let patch_lists = prepared_lists;
+            if scope.is_bootstrap() && !missing_all.is_empty() {
+                Box::pin(self.wait_for_initial_share(scope)).await;
+                if self.admits_bound_sync(scope, guard).is_err() {
+                    outcome.retryable.extend(pending);
+                    return Ok(());
+                }
+            }
             // Bound the key wait by the critical-sync deadline when one was given
             // (initial bootstrap), so a late/never-auto-shared key still recovers via
             // the explicit request on this connection; otherwise a fixed short wait.
@@ -7267,70 +7274,6 @@ impl Client {
         }
         debug!(target: "Client/AppState", "Finished app state sync for {name:?} as {outcome:?} (final version={})", state.version);
         Ok(outcome)
-    }
-
-    /// Request the missing decode keys, wait up to `timeout` for the re-share, then
-    /// VERIFY they actually landed. Returns true only when every requested key is now
-    /// stored (the caller may process); false means the share didn't arrive in time and
-    /// the caller must NOT process -- doing so would abort with KeyNotFound -- and should
-    /// skip the collection so it re-syncs on a later cycle. Empty input returns true
-    /// (nothing to wait for). Waits even when the per-key dedup suppressed the send: a
-    /// deduped request means an earlier one is still in flight, so the key may yet land
-    /// here, and a re-verify that fails can't be masked by treating "request sent" as
-    /// success or by a wake from an unrelated key share.
-    async fn request_keys_and_wait(
-        &self,
-        mut missing: Vec<crate::AppStateKeyId>,
-        timeout: Duration,
-    ) -> bool {
-        if missing.is_empty() {
-            return true;
-        }
-        let deadline = self.runtime.monotonic_time() + timeout;
-        let backend = self.persistence_manager.backend();
-        let mut retry_after = initial_app_state_key_retry(timeout);
-        loop {
-            let listener = self.initial_keys_synced_notifier.listen();
-            remove_available_app_state_keys(&*backend, &mut missing).await;
-            if missing.is_empty() {
-                return true;
-            }
-
-            let schedule = {
-                let request = self.request_missing_keys_with_dedup(&missing, retry_after);
-                match self
-                    .await_app_state_key_request(&*backend, &missing, deadline, listener, request)
-                    .await
-                {
-                    AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
-                    AppStateKeyRequestProgress::KeysReady => return true,
-                    AppStateKeyRequestProgress::TimedOut => return false,
-                }
-            };
-            if schedule.sent {
-                debug!(target: "Client/AppState", "Requested {} missing app-state key(s); retrying after {retry_after:?} if no share arrives", missing.len());
-                retry_after = next_key_retry(retry_after);
-            }
-
-            let listener = self.initial_keys_synced_notifier.listen();
-            remove_available_app_state_keys(&*backend, &mut missing).await;
-            if missing.is_empty() {
-                return true;
-            }
-
-            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
-            if remaining.is_zero() {
-                return false;
-            }
-
-            let retry_wait = schedule
-                .retry_at
-                .saturating_duration_since(self.runtime.monotonic_time());
-            let wait = remaining.min(retry_wait);
-            if !wait.is_zero() {
-                let _ = rt_timeout(&*self.runtime, wait, listener).await;
-            }
-        }
     }
 
     /// Request missing app-state keys with dedup stamps.

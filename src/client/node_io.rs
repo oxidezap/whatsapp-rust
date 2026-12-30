@@ -2187,6 +2187,20 @@ impl Client {
                 return;
             }
 
+            let flag_set = client_clone.needs_initial_full_sync.is_armed();
+            // The authoritative profile owns its baseline; the explicit
+            // SnapshotCompatible profile retains the shared bootstrap exchange.
+            // Peer snapshot recovery still rejects a primary asking itself.
+            #[cfg(feature = "mobile-core")]
+            let snapshot_bootstrap = client_clone.primary_mobile_session().is_some_and(|session| {
+                session.app_state_policy()
+                    == Some(crate::MobileAppStatePolicy::SnapshotCompatible)
+            });
+            #[cfg(not(feature = "mobile-core"))]
+            let snapshot_bootstrap = false;
+            let needs_initial_sync =
+                (!mobile_primary || snapshot_bootstrap) && (flag_set || needs_pushname_from_sync);
+
             // Background initialization queries (can run in parallel, non-blocking)
             let bg_client = client_clone.clone();
             let bg_generation = task_generation;
@@ -2226,11 +2240,14 @@ impl Client {
                 };
                 let privacy_fut = bg_client.refresh_privacy_settings(bg_generation);
                 let digest_fut = bg_client.validate_digest_key();
-                // Off the pre-active critical path: WA Web's passive tasks don't
-                // include an own-device usync (it resolves device lists on demand
-                // at send time), so syncing here instead of before the active IQ
-                // starts offline delivery one round-trip sooner.
-                let device_list_fut = bg_client.sync_own_device_list();
+                // Fresh pairing owns this query in syncCriticalData. On resume
+                // it can run alongside the other post-active queries.
+                let device_list_fut = async {
+                    if needs_initial_sync {
+                        return Ok(());
+                    }
+                    bg_client.sync_own_device_list().await
+                };
 
                 let (r_props, r_block, r_priv, r_digest, r_devices) = futures::join!(
                     props_fut,
@@ -2295,20 +2312,6 @@ impl Client {
             }));
 
             check_generation!();
-
-            let flag_set = client_clone.needs_initial_full_sync.is_armed();
-            // The authoritative profile owns its baseline; the explicit
-            // SnapshotCompatible profile retains the shared bootstrap exchange.
-            // Peer snapshot recovery still rejects a primary asking itself.
-            #[cfg(feature = "mobile-core")]
-            let snapshot_bootstrap = client_clone.primary_mobile_session().is_some_and(|session| {
-                session.app_state_policy()
-                    == Some(crate::MobileAppStatePolicy::SnapshotCompatible)
-            });
-            #[cfg(not(feature = "mobile-core"))]
-            let snapshot_bootstrap = false;
-            let needs_initial_sync =
-                (!mobile_primary || snapshot_bootstrap) && (flag_set || needs_pushname_from_sync);
 
             if needs_initial_sync {
                 // Boxed, and the arm behind its own `async fn`, because a Rust
@@ -2454,15 +2457,6 @@ impl Client {
         needs_pushname_from_sync: bool,
         #[cfg(feature = "bench-harness")] startup_task: &bench_startup::StartupTask,
     ) {
-        macro_rules! check_generation {
-            () => {
-                if self.connection_generation.load(Ordering::SeqCst) != task_generation {
-                    debug!("Post-login task cancelled: connection generation changed");
-                    return;
-                }
-            };
-        }
-
         // === Fresh pairing path ===
         // Like WhatsApp Web's syncCriticalData(): await critical collections before
         // dispatching Connected, so blocklist/privacy settings are applied first.
@@ -2473,13 +2467,18 @@ impl Client {
 
         const CRITICAL_COLLECTIONS: [WAPatchName; 2] =
             [WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow];
-        // Single deadline for the whole critical path (key-share grace + batched
-        // IQ + missing-key fallback). Matches WhatsApp Web's WAWebSyncBootstrap
-        // 180s critical-data deadline. Armed before the wait so every step below
-        // is bounded by the same clock.
-        const CRITICAL_SYNC_TIMEOUT_SECS: u64 = 180;
-        let critical_deadline =
-            self.runtime.monotonic_time() + Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS);
+        // A shutdown can retire the connection without advancing the generation.
+        let critical_signal = self.connection_shutdown_signal();
+        if critical_signal.is_fired()
+            || self.connection_generation.load(Ordering::SeqCst) != task_generation
+        {
+            return;
+        }
+        // WAWebSyncBootstrap gives the entire critical path one 180s deadline.
+        let critical_scope = SyncScope {
+            generation: task_generation,
+            deadline: Some(self.runtime.monotonic_time() + Self::CRITICAL_SYNC_TIMEOUT),
+        };
         // Claimed by whichever of the sync and the watchdog gets there
         // first, and never by both. A plain "the sync finished" flag is not
         // enough: `reconnect_immediately` sets `expected_disconnect` and
@@ -2501,11 +2500,12 @@ impl Client {
         let critical_sync_timeout_handle = timeout_rt.spawn(Box::pin(async move {
             #[cfg(feature = "bench-harness")]
             let _startup_task = timeout_startup;
-            timeout_client.runtime.sleep(Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS)).await;
+            timeout_client
+                .runtime
+                .sleep(Self::CRITICAL_SYNC_TIMEOUT)
+                .await;
             // Check generation — if connection was replaced, this timeout is stale
-            if timeout_client.connection_generation.load(Ordering::SeqCst)
-                != timeout_generation
-            {
+            if timeout_client.connection_generation.load(Ordering::SeqCst) != timeout_generation {
                 return;
             }
             if timeout_settled.swap(true, Ordering::SeqCst) {
@@ -2516,8 +2516,8 @@ impl Client {
             } else {
                 warn!(
                     target: "Client/AppState",
-                    "Critical app state sync produced no answer within {CRITICAL_SYNC_TIMEOUT_SECS}s. \
-                     Reconnecting to retry."
+                    "Critical app state sync produced no answer within {}s. Reconnecting to retry.",
+                    Self::CRITICAL_SYNC_TIMEOUT.as_secs()
                 );
                 // WhatsApp Web does socketLogout here which clears device identity.
                 // We reconnect instead — preserving credentials and keeping the
@@ -2526,42 +2526,15 @@ impl Client {
             }
         }));
 
-        // Brief grace for the auto-shared key that the primary sends at pairing
-        // (the WA Web primary path). The listener is registered before the flag
-        // check because the notifier is not sticky — a key-share landing in the
-        // load→listen gap would otherwise be missed. This wait is only an
-        // optimization to avoid a redundant explicit key request in the common
-        // fast case; if the key is late (heavy history sync) or never
-        // auto-shared, the batched sync below falls back to an explicit
-        // AppStateSyncKeyRequest bounded by `critical_deadline`, so correctness
-        // does not depend on this grace.
-        const KEY_SHARE_GRACE_SECS: u64 = 10;
-        let key_share_listener = self.initial_keys_synced_notifier.listen();
-        if !self.initial_app_state_keys_received.load(Ordering::Relaxed) {
-            debug!(
-                target: "Client/AppState",
-                "Waiting up to {KEY_SHARE_GRACE_SECS}s for the auto-shared app state key..."
-            );
-            let _ = rt_timeout(
-                &*self.runtime,
-                Duration::from_secs(KEY_SHARE_GRACE_SECS),
-                key_share_listener,
-            )
-            .await;
-
-            // Check if connection was replaced while waiting
-            check_generation!();
+        // WAWebSyncBootstrap starts the critical fetch after syncMyDeviceListJob.
+        // The snapshot request and encrypted downloads need no app-state key.
+        if let Err(e) = Box::pin(self.sync_own_device_list()).await
+            && !self.is_shutting_down()
+        {
+            self.log_sync_error("sync own device list", &e);
         }
 
-        // Await critical collections via batched IQ before dispatching Connected.
-        // The deadline lets the missing-key fallback recover a late/never-shared
-        // key on this connection instead of stalling to the watchdog.
-        check_generation!();
-        // Captured before the fetch: a shutdown firing during it can
-        // leave the generation unchanged, and the scope check below
-        // cannot see that retirement.
-        let critical_signal = self.connection_shutdown_signal();
-        let critical_scope = self.sync_scope(Some(critical_deadline));
+        // The batch binds to the original generation even if discovery raced a reconnect.
         let result = self
             .sync_collections_batched_attempt(CRITICAL_COLLECTIONS.to_vec(), critical_scope)
             .await;
@@ -2666,6 +2639,12 @@ impl Client {
             self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor);
         }
 
+        // Empty or refused batches can finish without reaching key recovery.
+        // Publish any backoff to competing owners before waiting for the share.
+        self.wait_for_initial_share(critical_scope).await;
+        if critical_signal.is_fired() {
+            return;
+        }
         if !self
             .finish_critical_bootstrap(critical_scope, &plan, &outcome)
             .await
@@ -4105,6 +4084,9 @@ impl Client {
             .update_server_time_offset_at(node, self.runtime.wall_time_secs());
     }
 }
+
+#[cfg(test)]
+mod bootstrap_tests;
 
 #[cfg(test)]
 mod tests {
