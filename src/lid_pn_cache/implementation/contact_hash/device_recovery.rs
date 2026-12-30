@@ -108,8 +108,6 @@ impl LidPnCache {
         if let Some(lid) = self.lid_for_contact_hash(hash).await {
             return Some(DeviceHashTarget::Lid(lid));
         }
-        // The shared route can be evicted first. Keep the separately bounded
-        // phone hint for a fresh ownership check on the next miss.
         self.unresolved_device_phones()?
             .get(&pack_contact_hash(hash))
             .await

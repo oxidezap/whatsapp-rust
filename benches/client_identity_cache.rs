@@ -52,7 +52,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 /// one, a large community member set.
 const ENTRY_COUNTS: [usize; 3] = [64, 512, 4096];
 
-/// Lookups per measured iteration.
+/// Minimum lookups per measured iteration.
 const BATCH: usize = 1024;
 
 /// Fictional but well-shaped identifiers: 15-digit LIDs, E.164-like PNs.
@@ -117,13 +117,19 @@ fn device_hash_hit(bencher: divan::Bencher, n: usize) {
             .iter()
             .all(|hash| block_on(cache.bench_device_hash(*hash)).is_some())
     );
-    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
-        let mut found = 0usize;
-        for i in 0..BATCH {
-            found += block_on(cache.bench_device_hash(black_box(hashes[i % n]))).is_some() as usize;
-        }
-        black_box(found)
-    });
+    // Simulation measures a single batch, so every batch must cover the full table.
+    let passes = BATCH.div_ceil(hashes.len());
+    bencher
+        .counter(ItemsCount::new(passes * hashes.len()))
+        .bench(|| {
+            let mut found = 0usize;
+            for _ in 0..passes {
+                for &hash in &hashes {
+                    found += block_on(cache.bench_device_hash(black_box(hash))).is_some() as usize;
+                }
+            }
+            black_box(found)
+        });
 }
 
 /// PN → LID: the direction a PN-addressed send resolves per device.

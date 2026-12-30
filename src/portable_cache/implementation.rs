@@ -1225,8 +1225,10 @@ where
     }
 }
 
-/// Shared assembly for both builders: the evict-guard rule and the order
-/// tracking live once, so the two `build` paths cannot drift apart.
+fn can_evict(capacity: Option<u64>, ttl: Option<Duration>, tti: Option<Duration>) -> bool {
+    capacity.is_some_and(|cap| cap != u64::MAX) || ttl.is_some() || tti.is_some()
+}
+
 fn assemble<K, V, S>(
     max_capacity: Option<u64>,
     ttl: Option<Duration>,
@@ -1247,9 +1249,7 @@ where
         "a cache with an evict_guard holds live coordination objects and must not expire by time"
     );
 
-    // Only eviction and expiry sweeps need ordered slots.
-    let track_order =
-        max_capacity.is_some_and(|cap| cap != u64::MAX) || ttl.is_some() || tti.is_some();
+    let track_order = can_evict(max_capacity, ttl, tti);
     let inner = if !track_order && evict_guard.is_none() {
         Storage::Plain(PlainInner::new(hash_builder))
     } else {
@@ -1306,9 +1306,11 @@ impl<V> Clone for CachePolicy<V> {
     }
 }
 
-// -- PortableCache impl --
-
 impl<K, V, S> PortableCache<K, V, S> {
+    pub(crate) fn can_evict(&self) -> bool {
+        can_evict(self.capacity_limit(), self.ttl, self.tti)
+    }
+
     #[inline]
     fn capacity_limit(&self) -> Option<u64> {
         #[cfg(feature = "instance-clock")]
@@ -1795,18 +1797,13 @@ where
         log::warn!("PortableCache::invalidate_all: could not acquire write lock after retries");
     }
 
-    /// The configured capacity, or `None` when unbounded. `Some(0)` is the
-    /// off switch: `insert` short-circuits, so the cache never holds anything
-    /// and a caller can skip work that only makes sense when it does.
+    /// `None` means unbounded and `Some(0)` disables insertion.
     #[cfg(feature = "bench-harness")]
     pub fn configured_capacity(&self) -> Option<u64> {
         self.capacity_limit()
     }
 
-    /// Best-effort entry count: a `try_read` that answers `0` while a writer
-    /// holds the lock. Fine on a hot path that only needs a hint; a report
-    /// wants [`entry_count_async`](Self::entry_count_async), which cannot
-    /// under-read a cache that is being written to.
+    /// Returns zero during a write. Use [`Self::entry_count_async`] for reports.
     #[cfg_attr(not(any(test, feature = "bench-harness")), allow(dead_code))]
     pub fn entry_count(&self) -> u64 {
         self.inner.try_read().map(|g| g.len() as u64).unwrap_or(0)

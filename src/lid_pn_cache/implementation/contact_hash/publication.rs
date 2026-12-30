@@ -209,11 +209,19 @@ impl LidPnCache {
     }
 
     pub(in super::super) async fn remember_hydrated_phone(&self, mapping: &Arc<CachedMapping>) {
-        self.remember_device_route(
-            mapping.phone_hash_key(),
-            DeviceRoute::Phone(Arc::clone(mapping)),
-        )
-        .await;
+        let key = mapping.phone_hash_key();
+        self.remember_device_route(key, DeviceRoute::Phone(Arc::clone(mapping)))
+            .await;
+        // Only an evictable route needs a fallback. A hash collision must
+        // not consume a different phone's hint.
+        if !mapping.is_retired_phone_observation()
+            && !self.contact_hash_to_lid.can_evict()
+            && let Some(phones) = self.unresolved_device_phones()
+        {
+            phones
+                .remove_if(&key, &|phone| *phone == mapping.phone_number)
+                .await;
+        }
     }
 
     pub(super) async fn remember_device_route(&self, key: u32, route: DeviceRoute) {

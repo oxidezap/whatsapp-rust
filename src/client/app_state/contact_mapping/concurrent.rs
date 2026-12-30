@@ -58,6 +58,75 @@ async fn durable_conflicts_survive_a_host_read_error() {
 }
 
 #[tokio::test]
+async fn hash_recovery_rechecks_the_live_owner_after_a_shared_remap() {
+    use wacore::crypto::contact_notification_hash;
+    let new = "100000000000102";
+    for fail_read in [false, true] {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let (entered, observed) = async_channel::bounded(1);
+        let (release, gate) = async_channel::bounded(1);
+        probe.gate_method = "get_lid_mapping";
+        probe.gate_once = true;
+        probe.entered = Some(entered);
+        probe.gate = Some(gate);
+        let store = Arc::new(FailingCacheStore::default());
+        let client = client_with_history(&store, probe).await;
+        let other =
+            client_with_history(&store, crate::store::release::tests::ProbeBackend::new().0).await;
+        let cache = &client.lid_pn_cache;
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                LID,
+                PHONE,
+                3,
+                LearningSource::Usync,
+            ))
+            .await;
+        cache.evict_contact_hash_for_tests(PHONE).await;
+        {
+            let guard = cache.lock_mutation().await;
+            cache.remember_unresolved_phone(PHONE.into(), &guard).await;
+        }
+        let hash = contact_notification_hash(PHONE);
+        let recovery = tokio::spawn({
+            let client = client.clone();
+            async move { client.resolve_device_contact_hash(hash).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if fail_read {
+            store.fail_get.store(true, Ordering::Release);
+        } else {
+            other
+                .lid_pn_cache
+                .add(&LidPnEntry::with_timestamp(
+                    new,
+                    PHONE,
+                    5,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        release.send(()).await.unwrap();
+        assert!(recovery.await.unwrap().is_none());
+        assert!(cache.lid_for_contact_hash(hash).await.is_none());
+        assert_eq!(
+            cache.unresolved_phone_for_hash(hash).await.as_deref(),
+            Some(PHONE)
+        );
+        store.fail_get.store(false, Ordering::Release);
+        if fail_read {
+            assert_eq!(
+                client.resolve_device_contact_hash(hash).await.as_deref(),
+                Some(LID)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn replay_rechecks_shared_ownership_after_reading_storage() {
     for (lid, phone) in [(LID, OTHER), ("100000000000102", PHONE), (LID, PHONE)] {
         let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();

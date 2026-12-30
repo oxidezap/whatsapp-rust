@@ -306,6 +306,17 @@ impl Client {
                         cache.durable_mapping_generation(),
                     )
                 {
+                    // Another client can remap the shared keys without advancing
+                    // our generation. Keep this last read inside the admission deadline.
+                    if let DurablePhoneMatch::Live(entry) = &owner
+                        && cache.has_custom_store()
+                        && !cache
+                            .live_device_owner_matches(entry)
+                            .await
+                            .map_err(|_| ())?
+                    {
+                        return Err(());
+                    }
                     return Ok::<_, ()>((guard, owner));
                 }
                 drop(guard);
