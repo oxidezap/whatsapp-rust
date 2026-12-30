@@ -7588,11 +7588,11 @@ impl Client {
         // does not advance the mapping generation, so anchor reuse must
         // validate both.
         let generation = self.lid_pn_cache.mutation_generation();
-        // `group_sender_revision`, not the account revision: learning the
+        // `cleanup_pair_revision`, not the account revision: learning the
         // own LID under a known PN leaves the effective account identity
         // (and its revision) unchanged, but it does change the published
         // PN/LID pair the anchors were expanded against.
-        let pairing_revision = self.persistence_manager.group_sender_revision();
+        let pairing_revision = self.persistence_manager.cleanup_pair_revision();
         let (keys, anchors) = self
             .selected_lock_keys_and_anchors(encryption.clone())
             .await;
@@ -7617,7 +7617,7 @@ impl Client {
         let stored_generation = addressing.lock_generation();
         let stored_revision = addressing.pairing_revision();
         let pairing_current =
-            |this: &Self| this.persistence_manager.group_sender_revision() == stored_revision;
+            |this: &Self| this.persistence_manager.cleanup_pair_revision() == stored_revision;
         if self.lid_pn_cache.is_unbounded_local()
             && stored_generation.is_multiple_of(2)
             && self.lid_pn_cache.mutation_generation() == stored_generation

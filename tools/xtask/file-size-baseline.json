@@ -106,7 +106,7 @@
     "src/send/tests/request_tests.rs": 893,
     "src/sender_key_device_cache.rs": 1184,
     "src/socket/noise_socket.rs": 1782,
-    "src/store/persistence_manager.rs": 4620,
+    "src/store/persistence_manager.rs": 4667,
     "src/store/signal_adapter.rs": 1795,
     "src/test_utils.rs": 1870,
     "src/upload.rs": 1857,
