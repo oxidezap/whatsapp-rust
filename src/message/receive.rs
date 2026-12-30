@@ -3795,15 +3795,15 @@ impl Client {
                 .participant
                 .as_deref()
                 .and_then(|jid| jid.parse::<Jid>().ok());
-            let targets_self = participant.as_ref().is_some_and(|participant| {
-                snapshot
-                    .pn
-                    .iter()
-                    .chain(snapshot.lid.iter())
+            // Sender revokes use the authenticated sender's perspective of fromMe.
+            // Admin revokes name the original author, or nobody when that is us.
+            let unnamed = !info.source.is_from_me && key.from_me != Some(true);
+            let own = [snapshot.pn.as_ref(), snapshot.lid.as_ref()];
+            let targets_self = participant.as_ref().map_or(unnamed, |participant| {
+                own.into_iter()
+                    .flatten()
                     .any(|own| wacore::types::jid::same_account_user(own, participant))
             });
-            // Sender revokes use the authenticated sender's perspective of fromMe.
-            // Admin revokes name the original author explicitly.
             let own_revoke = info.source.is_from_me
                 && key.from_me == Some(true)
                 && (key.participant.is_none() || targets_self);

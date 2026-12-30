@@ -8,6 +8,7 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
     // (from_self, admin, wrong_chat, participant, should_cancel)
     for (from_self, admin, wrong_chat, participant, should_cancel) in [
         (true, false, false, None, true),
+        // Outside our frame, a key without a participant is our message.
         (false, true, false, None, true),
         (false, false, false, None, false),
         (true, false, true, None, false),
@@ -100,9 +101,7 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
                     });
                     proto.id = Some(id.into());
                     proto.from_me = Some(!admin);
-                    proto.participant = participant
-                        .map(str::to_owned)
-                        .or_else(|| admin.then(|| fixture.own_sending.to_non_ad_string()));
+                    proto.participant = participant.map(str::to_owned);
                     proto
                 });
                 proto_
