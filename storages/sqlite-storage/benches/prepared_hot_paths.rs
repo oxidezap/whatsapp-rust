@@ -8,7 +8,8 @@ use portable_atomic::{AtomicU32, AtomicU64, Ordering};
 use std::path::PathBuf;
 use std::time::Duration;
 use wacore::store::traits::{
-    MsgSecretEntry, MsgSecretStore, PreKeyUploadState, ProtocolStore, SignalStore, TcTokenEntry,
+    DeviceStore, MsgSecretEntry, MsgSecretStore, PreKeyUploadState, ProtocolStore, SignalStore,
+    TcTokenEntry,
 };
 use whatsapp_rust_sqlite_storage::SqliteStore;
 
@@ -66,6 +67,25 @@ impl Drop for Fixture {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+#[divan::bench(args = ["memory", "file"])]
+fn restore_device(bencher: divan::Bencher, storage: &str) {
+    let fixture = Fixture::new(storage);
+    let store = fixture.store();
+    fixture
+        .runtime
+        .block_on(store.create())
+        .expect("seed device");
+    let restore = || {
+        fixture.runtime.block_on(async {
+            let device = store.load().await.expect("load").expect("device");
+            let settings = store.load_link_preview_settings().await.expect("settings");
+            black_box((device, settings))
+        })
+    };
+    drop(restore());
+    bencher.bench(restore);
 }
 
 fn token_lookup(bencher: divan::Bencher, storage: &str, hit: bool) {
