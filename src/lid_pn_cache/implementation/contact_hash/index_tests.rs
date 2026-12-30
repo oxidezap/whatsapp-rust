@@ -282,6 +282,63 @@ async fn startup_uses_the_protected_lid_when_the_corrected_phone_row_is_absent()
     cache.warm_up([durable]).await;
     assert_eq!(cache.lid_for_contact_hash(hash).await.as_deref(), Some(lid));
 }
+
+#[tokio::test]
+async fn startup_repairs_a_colliding_lid_route_from_a_surviving_phone_row() {
+    use super::super::tests::SharedCacheStore;
+    use crate::cache_config::CacheConfig;
+    use crate::lid_pn_cache::DeviceHashTarget;
+    use wacore::crypto::contact_notification_hash;
+
+    let config = CacheConfig::default().lid_pn_cache;
+    let host = Arc::new(SharedCacheStore::default());
+    let writer = LidPnCache::with_config(&config, Some(host.clone()));
+    let owner = "111111111111112";
+    let phone = "12025550111";
+    let fresh = LidPnEntry::with_timestamp(owner, phone, 2, LearningSource::Usync);
+    writer.add(&fresh).await;
+    writer.evict_reverse_for_tests(owner).await;
+    let cache = LidPnCache::with_config(&config, Some(host));
+    let hash = contact_notification_hash(owner);
+    let other: Arc<str> = "111111111111113".into();
+    let snapshot = LidPnEntry::with_timestamp("111111111111111", phone, 1, LearningSource::Usync);
+    let key = pack_contact_hash(hash);
+    let cases = [
+        (None, owner),
+        (Some("12025550112"), owner),
+        (Some(owner), &*other),
+    ];
+    for (number, expected) in cases {
+        cache.remember_contact_hash(key, &other, None).await;
+        if let Some(number) = number {
+            let entry = LidPnEntry::with_timestamp(&*other, number, 3, LearningSource::Usync);
+            let row = Arc::new(CachedMapping::new(entry, 0, None, None));
+            cache
+                .remember_device_route(key, DeviceRoute::Phone(row))
+                .await;
+        }
+        cache.warm_up([snapshot.clone()]).await;
+        assert!(matches!(
+            cache.device_hash_target(hash).await,
+            Some(DeviceHashTarget::Lid(lid, _)) if lid.as_ref() == expected
+        ));
+        assert!(matches!(
+            cache.picture_hash_match(hash).await,
+            PictureHashMatch::Candidate(binding) if binding.lid == other
+        ));
+    }
+    let retired = writer.pn_to_entry.get(phone).await.unwrap();
+    retired.retire_phone_observation();
+    cache.remember_contact_hash(key, &other, None).await;
+    cache
+        .restore_warm_hashes(&snapshot, None, Some(retired))
+        .await;
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(&*other)
+    );
+}
+
 #[tokio::test]
 async fn warm_up_rebuilds_device_routes_and_retains_a_newer_reciprocal_custom_row() {
     use super::super::tests::SharedCacheStore;
