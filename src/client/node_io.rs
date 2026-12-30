@@ -2106,19 +2106,6 @@ impl Client {
                     if key_client.connection_generation.load(Ordering::SeqCst) != key_generation {
                         return;
                     }
-
-                    // Diagnostics only — it reads two session rows and logs what it
-                    // found, establishing nothing (the PN→LID migration is lazy, on
-                    // the first message). It used to sit between `<success>` and the
-                    // `set_passive(false)` that gates offline delivery, where its two
-                    // serial DB reads delayed the backlog for a log line.
-                    if !key_client.is_mobile_primary()
-                        && let Err(e) = key_client.log_primary_phone_session_state().await
-                        && !key_client.is_shutting_down()
-                    {
-                        warn!(target: "Client/PDO", "Failed to check the primary-phone session on login: {e:?}");
-                    }
-
                     match key_client.upload_pre_keys_at_login().await {
                         // WAWebRegisterPassiveTasks runs the Kyber upload
                         // after the classic one, and skips it when that failed.

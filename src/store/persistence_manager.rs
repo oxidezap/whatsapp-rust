@@ -688,10 +688,13 @@ impl PersistenceManager {
     /// Note: The backend should already be configured with the correct device_id
     /// (via SqliteDatabase::store for multi-account scenarios).
     pub async fn new(backend: Arc<dyn Backend>) -> Result<Self, StoreError> {
-        debug!("PersistenceManager: Ensuring device row exists.");
-        // Ensure a device row exists for this backend's device_id; create it if not.
-        let exists = backend.exists().await?;
-        if !exists {
+        if let Some(manager) = Self::restore(backend.clone()).await? {
+            return Ok(manager);
+        }
+
+        // A backend can reserve an empty row. Re-read after the existence
+        // check too, since another opener may have provisioned it meanwhile.
+        if !backend.exists().await? {
             debug!("PersistenceManager: No device row found. Creating new device row.");
             let id = backend.create().await?;
             debug!("PersistenceManager: Created device row with id={id}.");
@@ -2471,6 +2474,31 @@ mod tests {
     use crate::runtime_impl::TokioRuntime;
     use wacore::store::traits::DeviceStore;
     use wacore::time::Instant;
+
+    #[tokio::test]
+    async fn a_device_provisioned_during_open_wins_over_a_fresh_identity() {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let backend = probe.backend.clone();
+        let (resume, gate) = async_channel::bounded(1);
+        let (entered, waiting) = async_channel::bounded(1);
+        probe.gate_method = "exists";
+        probe.gate = Some(gate);
+        probe.entered = Some(entered);
+        let opening = tokio::spawn(PersistenceManager::new(Arc::new(probe)));
+        waiting.recv().await.unwrap();
+        let winner = PersistenceManager::new(backend).await.unwrap();
+        winner
+            .process_command(DeviceCommand::SetPushName("paired".into()))
+            .await;
+        winner.flush().await.unwrap();
+        resume.send(()).await.unwrap();
+        let restored = opening.await.unwrap().unwrap().get_device_snapshot();
+        assert_eq!(restored.push_name, "paired");
+        assert_eq!(
+            restored.identity_key.public_key,
+            winner.get_device_snapshot().identity_key.public_key
+        );
+    }
 
     #[test]
     fn only_the_clean_state_can_skip_a_device_save() {

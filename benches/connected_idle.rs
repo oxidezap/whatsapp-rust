@@ -268,6 +268,10 @@ mod connect {
     }
 
     impl Wave<'_> {
+        #[expect(
+            clippy::print_stderr,
+            reason = "opt-in timing report outside the sample"
+        )]
         fn report(&self, start: Instant) {
             let report =
                 |name: &str, interval: fn(Instant, &ConnectionSample) -> (Instant, Instant)| {

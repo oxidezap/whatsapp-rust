@@ -1554,6 +1554,53 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn paired_startup_does_not_probe_device_or_phone_sessions() -> Result<()> {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let (devices, existence_checks) = async_channel::unbounded();
+        let (sessions, phone_checks) = async_channel::unbounded();
+        probe.gate_method = "exists";
+        probe.entered = Some(devices);
+        probe.second_gate_method = "has_session";
+        probe.second_entered = Some(sessions);
+        let probe = Arc::new(probe);
+        let address = Jid::lid("100000000000001").to_protocol_address();
+        probe
+            .backend
+            .put_session(address.as_str(), b"existing")
+            .await?;
+        for cycle in 1..=2 {
+            let mut account = Account::prepare(1, probe.backend.clone()).await?;
+            account.backend = probe.clone();
+            let sample = account.connect().await?;
+            let session = sample.session;
+            wait_for_startup_tasks(&session.client).await?;
+            assert_eq!(session.wire.active.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                session
+                    .client
+                    .persistence_manager
+                    .get_device_snapshot()
+                    .login_counter,
+                cycle
+            );
+            assert!(sample.started <= sample.restored && sample.restored <= sample.built);
+            assert!(sample.built <= sample.hello && sample.hello <= sample.success);
+            assert!(sample.success <= sample.active && sample.active <= sample.ready);
+            session.shutdown().await?;
+            assert_eq!(
+                probe
+                    .backend
+                    .get_session(address.as_str())
+                    .await?
+                    .as_deref(),
+                Some(b"existing".as_slice())
+            );
+        }
+        assert_eq!((existence_checks.len(), phone_checks.len()), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ready_client_waits_for_late_startup_children_before_teardown() -> Result<()> {
         let backend = BackendFixture::memory();
         let session = Session::connect(backend.backend()).await?;

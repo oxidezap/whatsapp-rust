@@ -9,7 +9,6 @@ use wacore::libsignal::protocol::{
     IdentityChange, PreKeyBundle, ProtocolAddress, SignalProtocolError, UsePQRatchet,
     process_prekey_bundle,
 };
-use wacore::libsignal::store::SessionStore;
 use wacore::stats::UnkeyableDevice;
 use wacore::types::jid::JidExt;
 use wacore_binary::Jid;
@@ -1350,73 +1349,6 @@ impl Client {
         }
 
         Ok(success_count)
-    }
-
-    /// Log which session (if any) exists with our own primary phone, device 0.
-    ///
-    /// Diagnostics, not a step: it establishes nothing. A LID session with the
-    /// primary is created lazily, by `try_pn_to_lid_migration_decrypt` on the
-    /// first message, and PDO's own `ensure_e2e_sessions` fallback covers the
-    /// case where none exists yet. Two DB reads for a `debug!`, so it belongs
-    /// off the login critical path — see the call site in `handle_success`.
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(
-            name = "wa.session.primary_phone_check",
-            level = "debug",
-            skip_all,
-            err(Debug)
-        )
-    )]
-    pub(crate) async fn log_primary_phone_session_state(
-        &self,
-    ) -> Result<(), crate::client::ClientError> {
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
-
-        let own_pn = device_snapshot
-            .pn
-            .clone()
-            .ok_or(crate::client::ClientError::NotLoggedIn)?;
-
-        let Some(ref own_lid) = device_snapshot.lid else {
-            log::debug!("No own LID yet, skipping primary phone session check");
-            return Ok(());
-        };
-
-        let primary_phone_lid = own_lid.with_device(0);
-        let primary_phone_pn = own_pn.with_device(0);
-
-        let lid_exists = self
-            .check_session_exists(&primary_phone_lid)
-            .await
-            .unwrap_or(false);
-        let pn_exists = self
-            .check_session_exists(&primary_phone_pn)
-            .await
-            .unwrap_or(false);
-
-        match (lid_exists, pn_exists) {
-            (true, _) => log::debug!("LID session with {} exists", primary_phone_lid.observe()),
-            (false, true) => {
-                log::debug!("PN-only session for own device 0 — will migrate on first message")
-            }
-            (false, false) => {
-                log::debug!("No session with own device 0 — will establish on first message")
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check if a session exists for the given JID.
-    pub(crate) async fn check_session_exists(
-        &self,
-        jid: &Jid,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let signal_addr = jid.to_protocol_address();
-
-        device_snapshot.contains_session(&signal_addr).await
     }
 }
 
