@@ -177,7 +177,9 @@ pub(crate) use wacore::types::jid::same_user_device;
 #[cfg(test)]
 mod account_tests;
 mod alias;
+mod audience;
 pub(crate) use alias::RetryAlias;
+use audience::{RetryDenial, envelope_authorizes};
 mod sender_key;
 
 #[cfg(test)]
@@ -854,100 +856,6 @@ impl RetryAudience {
             Self::Member { index, .. } => Some(*index),
         }
     }
-}
-
-/// Shared authorization for one stored envelope unit. The exact
-/// device hit is scanned from the unit bytes; the participant
-/// check additionally accepts the verified alias of the requester
-/// pair, resolved the same way the history path resolves it.
-/// Content encoding is deferred until hit, participation, and a
-/// non-own requester all hold.
-#[allow(clippy::too_many_arguments)]
-async fn envelope_authorizes(
-    client: &Client,
-    bytes: &[u8],
-    wire_requester: &Jid,
-    encryption_jid: &Jid,
-    own_pn: Option<&Jid>,
-    own_lid: Option<&Jid>,
-    roster: Option<&wacore::client::context::GroupRoutingInfo>,
-    check_stored: Option<&Jid>,
-    scheduled_tuple: Option<(u8, i64)>,
-    message: &wa::Message,
-    pre_encoded: Option<&[u8]>,
-) -> Result<RetryAudience, RetryPrepareError> {
-    let requesters = [wire_requester.clone(), encryption_jid.clone()];
-    if own_device_verified(&requesters, own_pn, own_lid) {
-        return Ok(RetryAudience::Own);
-    }
-    let Some((hit, payload)) = group_audience_hit(bytes, &[wire_requester, encryption_jid]) else {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    };
-    if !hit {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    }
-    // The listed device and the roster can name different namespaces.
-    // A missing or stale mapping must never join those two hits.
-    let Some(forms) = verified_history_retry_addresses(client, &requesters).await else {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    };
-    let roster = roster.ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
-    let participants = &roster.participants;
-    let direct = participants
-        .iter()
-        .position(|p| same_participant_jid(p, wire_requester));
-    let index = direct
-        .or_else(|| {
-            participants
-                .iter()
-                .position(|p| same_participant_jid(p, &forms[1]))
-        })
-        .ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
-    let member = &participants[index];
-    let (envelope_scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(payload);
-    let content_matches = match pre_encoded {
-        Some(encoded) => payload == encoded,
-        None => payload == waproto::codec::message_to_vec(message).as_slice(),
-    };
-    if !group_retry_authorized(
-        &forms,
-        own_pn,
-        own_lid,
-        Some(std::slice::from_ref(member)),
-        true,
-        content_matches
-            && envelope_scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at))
-                == scheduled_tuple,
-    ) {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    }
-    let alias = if direct.is_some() && same_exact_jid(wire_requester, encryption_jid) {
-        None
-    } else {
-        let [wire, other] = forms;
-        let (pn, lid) = if wire.is_pn() {
-            (wire, other)
-        } else {
-            (other, wire)
-        };
-        let pair = RetryAlias {
-            pn: pn.user,
-            lid: lid.user,
-        };
-        if !pair.agrees_with(roster) {
-            return Err(RetryPrepareError::GroupRecipientUnauthorized);
-        }
-        Some(pair)
-    };
-    if let Some(chat) = check_stored
-        && !client
-            .groups()
-            .retry_recipient_agrees(chat, roster, member, alias.as_ref())
-            .await
-    {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    }
-    Ok(RetryAudience::Member { index, alias })
 }
 
 fn group_retry_authorized(
@@ -3554,16 +3462,9 @@ impl Client {
             None
         };
 
-        // Authorize ordinary group resends before install or
-        // sender-key marking can mutate state for a resend that
-        // will not happen. The return is deferred until after the
-        // pre-existing unknown-device rotation below, preserving
-        // the established install-then-rotate order on the accepted
-        // path; on the denied path only that rotation runs. The
-        // common gate in retransmit_message_prepared_inner
-        // rechecks authoritatively.
-        let mut authorized = true;
-        let mut member = None;
+        // A bound audience without a roster permits repair only. Keep this
+        // distinct from a failed audience check through device rotation.
+        let mut permission = Ok(None);
         if matches!(route, RetransmissionRoute::Group)
             && !wacore::send::contains_group_history_payload(&original_msg)
         {
@@ -3575,7 +3476,7 @@ impl Client {
                     stored.as_ref().map_or(&[][..], |v| v.as_slice())
                 }
             };
-            let audience = envelope_authorizes(
+            permission = envelope_authorizes(
                 self,
                 bytes,
                 &info.requester,
@@ -3590,10 +3491,9 @@ impl Client {
                 &original_msg,
                 None,
             )
-            .await;
-            authorized = audience.is_ok();
-            member = audience.ok().and_then(|audience| audience.member());
-            if !authorized {
+            .await
+            .map(|audience| audience.member());
+            if matches!(permission, Err(RetryDenial::Unauthorized)) {
                 debug!(
                     "Dropping group resend of {} to {}: requester is not a verified recipient",
                     ObservedId::new(&message_id),
@@ -3602,12 +3502,9 @@ impl Client {
             }
         }
 
-        // Install only after rate admission, on every route, and
-        // only for an authorized resend. The installed policy is
-        // honored on direct receipts; group-like routes resend
-        // classic, as they did when they installed before the lookup.
+        // Only direct resends use the policy returned by the bundle install.
         let mut session_policy = RetrySessionPolicy::Classic;
-        if authorized {
+        if permission.is_ok() {
             let Some(installed_policy) = self
                 .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
                 .await
@@ -3648,7 +3545,7 @@ impl Client {
                     .participants
                     .iter()
                     .any(|p| same_account_user(p, &info.requester)),
-                None if !authorized => {
+                None if permission.is_err() => {
                     // Bounded: a stalled tracking read must not hold
                     // the denied receipt. Unknown tracking skips
                     // rotation; the resend is already denied.
@@ -3736,9 +3633,35 @@ impl Client {
             self.flush_signal_cache_batch_safe_logged("unknown-participant rotation", None)
                 .await;
         }
-        if !authorized {
-            return Ok(());
-        }
+        let member = match permission {
+            Ok(member) => member,
+            Err(RetryDenial::Unauthorized) => return Ok(()),
+            Err(RetryDenial::MissingRoster) => {
+                let requesters = [info.requester.clone(), resolved_jid.clone()];
+                // A cold mark creates a tracking row. Validate after rotation
+                // has observed the original state and before installing keys.
+                if !is_peer
+                    && let Some(forms) = verified_history_retry_addresses(self, &requesters).await
+                    && self
+                        .groups()
+                        .can_repair_cold_retry(&info.chat, &forms)
+                        .await
+                    && self
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == generation
+                    && self
+                        .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
+                        .await
+                        .is_some()
+                    && !rotated_sender_key
+                {
+                    self.mark_requester_for_fresh_skdm(&info, &resolved_jid, None)
+                        .await;
+                }
+                return Ok(());
+            }
+        };
 
         self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr, session_policy)
             .await;
@@ -4231,7 +4154,8 @@ impl Client {
                 &message,
                 pre_encoded.as_deref().map(|v| &**v),
             )
-            .await?
+            .await
+            .map_err(|_| RetryPrepareError::GroupRecipientUnauthorized)?
             {
                 RetryAudience::Own => None,
                 RetryAudience::Member { index, alias } => {

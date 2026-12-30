@@ -17,6 +17,113 @@ use crate::sender_key_device_cache::SenderKeyDeviceMap;
 use wacore::client::context::GroupRoutingInfo;
 use wacore::types::message::AddressingMode;
 
+#[tokio::test]
+async fn cold_group_audience_repairs_only_the_listed_device_without_a_resend() {
+    for peer in [Jid::lid("100000000000121"), Jid::pn("12025550121")] {
+        let client = retry_repair_client("cold_listed_retry").await;
+        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        let group = Jid::group("120363000000000101");
+        let key = group.to_string();
+        let other = Jid::lid("100000000000122");
+        let payload = waproto::codec::message_to_vec(&hello());
+        for (id, keys) in [("COLD-BUNDLE", true), ("COLD-KEYLESS", false)] {
+            assert!(
+                client
+                    .store_group_audience_record(&group, id, &payload, std::slice::from_ref(&peer))
+                    .await
+            );
+            client
+                .persistence_manager
+                .set_sender_key_status(
+                    &key,
+                    &[(&peer.to_string(), true), (&other.to_string(), true)],
+                )
+                .await
+                .unwrap();
+            if keys {
+                assert!(!has_session(&client, &peer).await);
+                drive_retry(
+                    &client,
+                    &group,
+                    Some(&peer),
+                    id,
+                    "1",
+                    false,
+                    retry_key_bundle_children(),
+                )
+                .await
+                .unwrap();
+            } else {
+                drive_retry(&client, &group, Some(&peer), id, "1", false, [])
+                    .await
+                    .unwrap();
+            }
+            assert!(has_session(&client, &peer).await);
+            let rows = client
+                .persistence_manager
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap();
+            let status = SenderKeyDeviceMap::from_db_rows(&rows);
+            assert_eq!(status.key_status(&peer), Some(false));
+            assert_eq!(status.key_status(&other), Some(true));
+            assert_eq!(transport.sent_count(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cold_group_audience_rejects_unlisted_devices_and_bad_bundles() {
+    for listed in [false, true] {
+        let client = retry_repair_client("cold_unverified_retry").await;
+        let group = Jid::group("120363000000000102");
+        let key = group.to_string();
+        let peer = Jid::lid("100000000000123");
+        let recipient = if listed {
+            peer.clone()
+        } else {
+            peer.with_device(2)
+        };
+        let id = "COLD-REJECT";
+        assert!(
+            client
+                .store_group_audience_record(
+                    &group,
+                    id,
+                    &waproto::codec::message_to_vec(&hello()),
+                    &[recipient]
+                )
+                .await
+        );
+        client
+            .persistence_manager
+            .set_sender_key_status(&key, &[(&peer.to_string(), true)])
+            .await
+            .unwrap();
+        drive_retry(
+            &client,
+            &group,
+            Some(&peer),
+            id,
+            "1",
+            false,
+            retry_key_bundle_children_signed(!listed),
+        )
+        .await
+        .unwrap();
+        assert!(!has_session(&client, &peer).await);
+        assert_eq!(
+            client
+                .persistence_manager
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap(),
+            vec![(peer.to_string(), true)]
+        );
+    }
+}
+
 #[test]
 fn colliding_dm_retry_without_recipient_still_routes_to_the_remote_device() {
     let pn = Jid::pn_device("15550001111", 3);
@@ -30,6 +137,54 @@ fn colliding_dm_retry_without_recipient_still_routes_to_the_remote_device() {
         let info = resolve_retry_chat_info(&receipt, &node.as_node_ref(), Some(&pn), Some(&lid));
         assert_eq!(info.chat, peer.to_non_ad());
         assert_eq!(info.requester, peer);
+    }
+}
+
+#[tokio::test]
+async fn a_departure_or_throttle_blocks_repair_of_a_listed_device() {
+    for throttled in [false, true] {
+        let client = retry_repair_client("cold_denied").await;
+        let group = Jid::group("120363000000000104");
+        let peer = Jid::lid("100000000000124");
+        let id = "COLD-DENIED";
+        let key = group.to_string();
+        assert!(
+            client
+                .store_group_audience_record(
+                    &group,
+                    id,
+                    &waproto::codec::message_to_vec(&hello()),
+                    std::slice::from_ref(&peer)
+                )
+                .await
+        );
+        client
+            .persistence_manager
+            .set_sender_key_status(&key, &[(&peer.to_string(), true)])
+            .await
+            .unwrap();
+        if throttled {
+            drain_resend_limiter(&client, &group).await;
+        } else {
+            let departed =
+                GroupRoutingInfo::new(vec![Jid::lid("100000000000125")], AddressingMode::Lid);
+            client
+                .persistence_manager
+                .backend()
+                .put_group_metadata(&key, &serde_json::to_vec(&departed).unwrap())
+                .await
+                .unwrap();
+        }
+        drive_group_retry_with_keys(&client, &group, &peer, id).await;
+        assert!(!has_session(&client, &peer).await);
+        assert_eq!(
+            client
+                .persistence_manager
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap(),
+            vec![(peer.to_string(), true)]
+        );
     }
 }
 
