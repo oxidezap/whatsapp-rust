@@ -196,8 +196,11 @@ impl LidPnCache {
             let lid = forward.as_ref().map(|row| row.lid.as_ref()).or(fallback)?;
             let reverse = self.lid_to_entry.get_checked(lid).await.ok()?;
             let owner = forward.as_ref().or(reverse.as_ref())?;
-            if !owner.reverse_owner()
-                || owner.is_retired_phone_observation()
+            let reciprocal = unchanged(forward.as_deref(), reverse.as_deref());
+            let observed = !owner.reverse_owner();
+            if owner.is_retired_phone_observation()
+                || (observed
+                    && (!reciprocal || crate::lid_pn_cache::is_stale_source(owner.learning_source)))
                 || owner.phone_number.as_ref() != phone
                 || owner.lid.as_ref() != lid
                 || reverse.as_ref().is_some_and(|row| {
@@ -206,12 +209,12 @@ impl LidPnCache {
             {
                 return None;
             }
-            if !unchanged(forward.as_deref(), reverse.as_deref()) {
+            if observed || !reciprocal {
                 let retired = self
                     .retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
                     .await
                     .ok()?;
-                if retired.is_some_and(|row| row.created_at >= owner.created_at) {
+                if retired.is_some_and(|row| observed || row.created_at >= owner.created_at) {
                     return None;
                 }
                 let current = self.lid_to_entry.get_checked(lid).await.ok()?;

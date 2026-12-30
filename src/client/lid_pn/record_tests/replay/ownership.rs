@@ -125,6 +125,44 @@ async fn startup_rechecks_a_reassignment_after_reading_its_reverse() {
 }
 
 #[tokio::test]
+async fn only_reciprocal_observations_can_rebuild_a_device_route() {
+    for source in [LearningSource::Other, LearningSource::PeerLidMessage] {
+        let host = Arc::new(HostMappings::default());
+        let writer = host.open().await;
+        confirm(&writer, OTHER, 5).await;
+        writer
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(NEXT, PHONE, 6, source))
+            .await;
+        for reciprocal in [true, false] {
+            let reader = host.open().await;
+            let cache = &reader.lid_pn_cache;
+            if !reciprocal {
+                cache.evict_reverse_for_tests(NEXT).await;
+            }
+            cache.warm_up([stale_pair()]).await;
+            for user in [NEXT, PHONE] {
+                assert_eq!(
+                    cache
+                        .lid_for_contact_hash(contact_notification_hash(user))
+                        .await
+                        .as_deref(),
+                    reciprocal.then_some(NEXT),
+                    "{source:?} {user}"
+                );
+            }
+            assert!(
+                reader
+                    .confirmed_phone_entry(NEXT, PHONE)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn startup_recovers_durable_device_routes_without_promoting_picture_authority() {
     let host = Arc::new(HostMappings::default());
     let writer = host.open().await;
