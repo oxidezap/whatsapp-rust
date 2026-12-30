@@ -138,7 +138,10 @@ fn sw_revision_value(after_key: &str) -> Option<u32> {
         .strip_prefix(r#"\""#)
         .or_else(|| after_key.strip_prefix(['"', '\'']))
         .unwrap_or(after_key);
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.trim_start().strip_prefix([':', '='])?.trim_start();
+    if rest.starts_with('=') {
+        return None;
+    }
     let rest = rest
         .strip_prefix(r#"\""#)
         .or_else(|| rest.strip_prefix(['"', '\'']))
@@ -146,6 +149,13 @@ fn sw_revision_value(after_key: &str) -> Option<u32> {
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
+    if rest[end..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
     rest[..end].parse().ok()
 }
 
@@ -207,6 +217,21 @@ mod tests {
         );
         assert_eq!(
             parse_sw_js("{client_revision:'12345'}"),
+            Some((2, 3000, 12345))
+        );
+    }
+
+    #[test]
+    fn test_parse_sw_js_client_revision_assignment_and_suffix() {
+        assert_eq!(
+            parse_sw_js("var client_revision = 12345;"),
+            Some((2, 3000, 12345))
+        );
+        assert_eq!(parse_sw_js("client_revision == 12345"), None);
+        assert_eq!(
+            parse_sw_js(
+                r#"{"client_revision":"12oops"};{"client_revision":12345}"#
+            ),
             Some((2, 3000, 12345))
         );
     }
@@ -413,4 +438,3 @@ mod tests {
         assert_eq!(parse_sw_js(s), Some((2, 3000, 0)));
     }
 }
-
