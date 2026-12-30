@@ -136,7 +136,7 @@ impl Client {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.issue_tc_token", level = "debug", skip_all, fields(to = %to.observe())))]
     pub(crate) async fn issue_tc_token_after_send(&self, to: &Jid) {
-        use wacore::iq::tctoken::IssuePrivacyTokensSpec;
+        use wacore::iq::tctoken::{IssuePrivacyTokensSpec, should_send_new_tc_token_with_at};
 
         // Bots and status broadcast don't participate in the privacy token system.
         if to.is_bot() || to.is_status_broadcast() {
@@ -146,12 +146,33 @@ impl Client {
         // The sender timestamp that rate-limits issuance is only recorded
         // after the IQ succeeds, so every send in between would otherwise
         // spawn a duplicate issuance for the same recipient. Dedup on the
-        // recipient's session lock, mirroring the identity-change reissue
-        // path: the holder records the timestamp, the rest skip.
-        let mutex = self.session_lock_for(&to.to_non_ad_string()).await;
+        // canonical token key, so PN and LID sends to one account share the
+        // lock, and keyed by bare account user so this namespace stays
+        // separate from the identity-change reissue lock (keyed by the full
+        // non-AD JID): a reissue check that exits without issuing must not
+        // starve a needed post-send issuance, and vice versa.
+        let token_key = self.resolve_tc_token_key(to).await;
+        let mutex = self.session_lock_for(&token_key).await;
         let Some(_in_flight) = mutex.try_lock() else {
             return;
         };
+
+        // Re-check eligibility under the lock: an overlapping send may have
+        // recorded a fresh sender timestamp after this send's bucket check
+        // ran, and re-issuing would waste an IQ on a token nobody needs yet.
+        let sender_ts = match self
+            .persistence_manager
+            .backend()
+            .get_tc_token(&token_key)
+            .await
+        {
+            Ok(entry) => entry.and_then(|entry| entry.sender_timestamp),
+            Err(_) => None,
+        };
+        let tc_config = self.tc_token_config().await;
+        if !should_send_new_tc_token_with_at(sender_ts, &tc_config, self.runtime.wall_time_secs()) {
+            return;
+        }
 
         let issuance_jid = self.resolve_issuance_jid(to).await;
         // WA Web's sendTcToken ignores the response body — the echoed token, if
@@ -534,7 +555,8 @@ mod tests {
     async fn issuance_skips_while_another_issuance_holds_the_recipient_lock() {
         let client = create_test_client().await;
         let to = Jid::new("770000006", Server::Lid);
-        let lock = client.session_lock_for(&to.to_non_ad_string()).await;
+        let token_key = client.resolve_tc_token_key(&to).await;
+        let lock = client.session_lock_for(&token_key).await;
         let _in_flight = lock.lock().await;
         // A held lock must make concurrent issuance skip outright, not queue
         // behind the in-flight IQ: the holder records the sender timestamp.
