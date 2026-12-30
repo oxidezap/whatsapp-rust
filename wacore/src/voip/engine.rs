@@ -819,7 +819,7 @@ impl MediaState {
             || self
                 .immediate_speech
                 .as_ref()
-                .is_none_or(|last| last.ssrc != header.ssrc || last.precedes(header.timestamp))
+                .is_none_or(|last| last.accepts_repair(header, payload))
     }
 
     fn conceal_opus(&mut self, samples: usize, stats: &mut CallMediaStats) {
@@ -4386,18 +4386,14 @@ impl CallEngine {
             .filter(|last| last.ssrc == header.ssrc);
         if encoded.is_empty() {
             if let Some(last) = timing {
-                last.skip(header.timestamp);
+                last.mark_skipped(header);
             }
             return;
         }
         let span = if let Some(last) = timing {
-            last.speech(
-                header.timestamp,
-                m.audio.format.rtp_timestamp_step,
-                m.audio.format.rtp_clock_rate,
-            )
+            last.speech(header, m.audio.format)
         } else {
-            m.immediate_speech = Some(SpeechTiming::new(header.ssrc, header.timestamp));
+            m.immediate_speech = Some(SpeechTiming::new(header));
             None
         };
         self.decode_audio(header, encoded, unauthenticated, span);

@@ -195,3 +195,38 @@ fn recovered_audio_cannot_rewind_output_across_wrap_or_reordered_originals() {
     eng.on_recovered_audio(6, &audio(2, 99, 2));
     assert_eq!(eng.media_stats().audio_frames_delivered, delivered + 2);
 }
+
+#[test]
+fn early_padding_survives_delayed_speech_and_repairs_in_encoded_calls() {
+    for repair in [false, true] {
+        for lookahead in [1u16, 3] {
+            let mut cfg = config();
+            cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
+            let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
+            let packet = |i: u16, payload: &[u8]| {
+                carried(
+                    (u16::MAX - 2).wrapping_add(i),
+                    (u32::MAX - 1600).wrapping_add(u32::from(i) * 960),
+                    1,
+                    payload,
+                )
+            };
+            let opus = &[0x58, 1, 2];
+            eng.on_piggybacked_audio(0, &packet(0, opus));
+            for i in 1..=3 {
+                assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
+                for n in 0..lookahead {
+                    eng.on_piggybacked_audio(2 * i, &packet(2 * i as u16 + 2 * n, &[]));
+                }
+                let speech = packet(2 * i as u16 - 1, opus);
+                if repair {
+                    eng.on_recovered_audio(2 * i + 1, &speech);
+                } else {
+                    eng.on_piggybacked_audio(2 * i + 1, &speech);
+                }
+            }
+            assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+            assert_eq!(eng.media_stats().audio_frames_delivered, 4);
+        }
+    }
+}

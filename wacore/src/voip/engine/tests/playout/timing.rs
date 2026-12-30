@@ -768,3 +768,31 @@ fn consecutive_replacements_keep_the_most_recent_samples() {
     assert_eq!(pcm.concealment.len(), 1);
     assert_eq!(pcm.concealment[0], 320..640);
 }
+
+#[test]
+fn malformed_packets_count_their_replacement_during_priming() {
+    for (pt, payload) in [
+        (RTP_PAYLOAD_TYPE_MLOW_RED, &[0x80][..]),
+        (120, &[0x82, 0x02, 10]),
+    ] {
+        let mut eng = allocated_engine();
+        let first = mlow_tone_frames(1);
+        receive(&mut eng, 0, 1, 10, &first[0]);
+        let header = crate::voip::rtp::RtpHeader {
+            ssrc: 1,
+            sequence_number: 12,
+            timestamp: 12 * SAMPLES,
+            marker: false,
+            payload_type: pt,
+            extension_word: None,
+            video_extension: None,
+        };
+        eng.on_audio_rtp(19, header, payload.to_vec());
+        receive(&mut eng, 19, 1, 13, &[0x48, 0xaa, 0xbb, 0xcc]);
+        eng.handle_input(20, Input::Timeout);
+        assert_eq!(eng.jitter_len(), 960);
+        eng.handle_input(40, Input::Timeout);
+        assert_eq!(eng.jitter_len(), 960 + 960 + 320 - PLAYOUT_DRAIN);
+        assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    }
+}

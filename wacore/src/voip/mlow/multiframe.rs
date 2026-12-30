@@ -32,6 +32,8 @@ pub(crate) enum MultiframeError {
     LengthOverrun,
     #[error("a sub-frame is empty")]
     EmptySubFrame,
+    #[error("invalid combined duration of {0} samples")]
+    InvalidDuration(usize),
 }
 
 /// Is this payload a multiframe envelope rather than a single MLow frame?

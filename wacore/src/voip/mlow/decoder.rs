@@ -4,7 +4,7 @@
 //! cross-frame predictor and synthesis history persist across calls because the stream is
 //! continuous.
 
-use super::multiframe::{is_multiframe, split_multiframe};
+use super::multiframe::{MultiframeError, is_multiframe, split_multiframe};
 use super::rangecoder::RangeDecoder;
 use super::red::depack_split_red;
 use super::smpl_cc_tables::load_cc_tables;
@@ -45,6 +45,59 @@ fn silence_samps(declared: usize) -> usize {
 fn declared_samples(frame: &[u8]) -> usize {
     let ms = frame.first().map_or(0, |&b| parse_mlow_toc(b).frame_ms);
     silence_samps((OUTPUT_SAMPLES_PER_MS * ms.max(0)) as usize)
+}
+
+enum Packet<'a> {
+    Empty,
+    InvalidRed(super::red::RedError),
+    Frame(&'a [u8]),
+    Multi {
+        frames: Vec<&'a [u8]>,
+        samples: usize,
+    },
+    InvalidMulti(MultiframeError),
+}
+
+impl<'a> Packet<'a> {
+    fn parse(payload: &'a [u8], red: bool) -> Self {
+        if payload.is_empty() {
+            return Self::Empty;
+        }
+        let main = if red {
+            match depack_split_red(payload) {
+                Ok(main) => main.data,
+                Err(e) => return Self::InvalidRed(e),
+            }
+        } else {
+            payload
+        };
+        // SplitRed may wrap an envelope whose indicator looks like a SID.
+        if !is_multiframe(main) {
+            return Self::Frame(main);
+        }
+        let frames = match split_multiframe(main) {
+            Ok(frames) => frames,
+            Err(e) => return Self::InvalidMulti(e),
+        };
+        // Reject the entire envelope before advancing any predictor state.
+        let samples = frames.iter().map(|frame| declared_samples(frame)).sum();
+        if !(1..=MAX_PACKET_SAMPS).contains(&samples) {
+            return Self::InvalidMulti(MultiframeError::InvalidDuration(samples));
+        }
+        Self::Multi { frames, samples }
+    }
+
+    // A broken outer wrapper supplies no new duration. The decoder emits
+    // one replacement block but keeps sizing the cushion from the last TOC.
+    fn output_samples(&self, cadence: &mut usize) -> usize {
+        *cadence = match self {
+            Self::Empty | Self::InvalidRed(_) => return OPUS_FRAME_SAMPS,
+            Self::InvalidMulti(_) => OPUS_FRAME_SAMPS,
+            Self::Frame(bytes) => declared_samples(bytes),
+            Self::Multi { samples, .. } => *samples,
+        };
+        *cadence
+    }
 }
 
 /// Internal 20 ms frames chained inside one packet, or `None` for a duration this decoder cannot
@@ -161,22 +214,9 @@ impl MlowDecoder {
         self.last_packet_samps
     }
 
-    /// Inspect a held packet without advancing the speech predictor.
-    pub(crate) fn packet_samples(payload: &[u8], red: bool) -> Option<usize> {
-        let main = if red {
-            depack_split_red(payload).ok()?.data
-        } else {
-            payload
-        };
-        if !is_multiframe(main) {
-            return (!main.is_empty()).then(|| declared_samples(main));
-        }
-        let total = split_multiframe(main)
-            .ok()?
-            .into_iter()
-            .map(declared_samples)
-            .sum();
-        (1..=MAX_PACKET_SAMPS).contains(&total).then_some(total)
+    /// Project one held packet, updating only the caller's simulated cadence.
+    pub(crate) fn packet_samples(payload: &[u8], red: bool, cadence: &mut usize) -> usize {
+        Packet::parse(payload, red).output_samples(cadence)
     }
 
     /// Take what the last [`MlowDecoder::decode`] did, clearing it.
@@ -203,84 +243,33 @@ impl MlowDecoder {
     /// the packet's declared duration; a dropped or silenced frame yields a 60 ms slot.
     pub fn decode(&mut self, payload: &[u8]) -> Vec<f32> {
         self.report = MlowFrameReport::default();
-        if payload.is_empty() {
-            self.report.concealed = self.report.concealed.saturating_add(1);
-            return vec![0.0; OPUS_FRAME_SAMPS];
-        }
-        if self.redundancy > 0 {
-            return match depack_split_red(payload) {
-                // SplitRed can wrap a multiframe envelope, whose indicator resembles a SID.
-                Ok(main) => self.decode_inner(main.data),
-                Err(e) => {
-                    log::warn!("mlow RED depacketization failed: {e:?}");
-                    self.report.concealed = self.report.concealed.saturating_add(1);
-                    vec![0.0; OPUS_FRAME_SAMPS]
+        let packet = Packet::parse(payload, self.redundancy > 0);
+        match packet {
+            Packet::Frame(frame) => return self.decode_frame(frame),
+            Packet::Multi { frames, samples } => {
+                // The RTP timestamp belongs to the last frame. Transmission
+                // order is already playout order, including the earlier frames.
+                let mut out = Vec::with_capacity(samples);
+                for frame in frames {
+                    out.extend_from_slice(&self.decode_frame(frame));
                 }
-            };
-        }
-        self.decode_inner(payload)
-    }
-
-    /// Route one bare MLow payload: multiframe envelope, or a single frame.
-    ///
-    /// The envelope is checked before the TOC is read, because under the TOC grammar its first byte
-    /// reads as a SID (bit 7 set). A decoder that skips this check answers every packet of such a
-    /// call with comfort noise and reports nothing: total silence with no symptom at all.
-    fn decode_inner(&mut self, payload: &[u8]) -> Vec<f32> {
-        if is_multiframe(payload) {
-            return self.decode_multiframe(payload);
-        }
-        self.decode_frame(payload)
-    }
-
-    /// Decode every sub-frame of an envelope, in transmission order, into one contiguous packet.
-    ///
-    /// Order matters and is not obvious: the envelope's RTP timestamp belongs to the LAST sub-frame
-    /// and the earlier ones run backwards from it, so array order is time order and concatenating
-    /// is what puts the audio back where it belongs.
-    fn decode_multiframe(&mut self, payload: &[u8]) -> Vec<f32> {
-        let frames = match split_multiframe(payload) {
-            Ok(frames) => frames,
-            Err(e) => {
+                self.last_packet_samps = samples;
+                return out;
+            }
+            Packet::InvalidRed(e) => log::warn!("mlow: RED depacketization failed: {e:?}"),
+            Packet::InvalidMulti(ref e) => {
                 self.malformed += 1;
                 if self.malformed == 1 || self.malformed.is_multiple_of(100) {
                     log::warn!(
-                        "mlow: failed to parse multiframe packet #{} (indicator 0x{:02x}): {e}",
-                        self.malformed,
-                        payload[0]
+                        "mlow: failed to parse multiframe packet #{}: {e}",
+                        self.malformed
                     );
                 }
-                self.report.concealed = self.report.concealed.saturating_add(1);
-                self.last_packet_samps = OPUS_FRAME_SAMPS;
-                return vec![0.0; OPUS_FRAME_SAMPS];
             }
-        };
-        // Refuse before decoding anything, not while appending: a packet whose sub-frames total
-        // more than the format allows is malformed as a whole, and half-decoding it would leave the
-        // predictor advanced by frames the peer never meant as one packet. The shipped client
-        // applies the same 120 ms ceiling when it totals an envelope.
-        let declared: usize = frames.iter().map(|frame| declared_samples(frame)).sum();
-        if declared == 0 || declared > MAX_PACKET_SAMPS {
-            self.malformed += 1;
-            if self.malformed == 1 || self.malformed.is_multiple_of(100) {
-                log::warn!(
-                    "mlow: multiframe packet #{} declares {declared} samples, past the {MAX_PACKET_SAMPS} ceiling",
-                    self.malformed
-                );
-            }
-            self.report.concealed = self.report.concealed.saturating_add(1);
-            self.last_packet_samps = OPUS_FRAME_SAMPS;
-            return vec![0.0; OPUS_FRAME_SAMPS];
+            Packet::Empty => {}
         }
-
-        let mut out = Vec::with_capacity(declared);
-        for frame in frames {
-            out.extend_from_slice(&self.decode_frame(frame));
-        }
-        // The playout cushion sizes to the whole envelope, not to one sub-frame: the packet is what
-        // arrives on the wire, and its cadence is what the buffer has to absorb.
-        self.last_packet_samps = declared;
-        out
+        self.report.concealed = self.report.concealed.saturating_add(1);
+        vec![0.0; packet.output_samples(&mut self.last_packet_samps)]
     }
 
     fn decode_frame(&mut self, frame: &[u8]) -> Vec<f32> {
@@ -761,10 +750,12 @@ mod tests {
         let mut decoder = MlowDecoder::new();
         let pcm = decoder.decode(&envelope);
         let report = decoder.take_frame_report();
+        let mut cadence = OPUS_FRAME_SAMPS;
         assert_eq!(
-            MlowDecoder::packet_samples(&envelope, false),
-            Some(pcm.len())
+            MlowDecoder::packet_samples(&envelope, false, &mut cadence),
+            pcm.len()
         );
+        assert_eq!(cadence, decoder.last_packet_samps());
         assert_eq!(
             report.decoded, 6,
             "two 60 ms blocks are six internal frames"
@@ -792,6 +783,30 @@ mod tests {
         assert_eq!(report.concealed, 1);
         assert_eq!(report.inactive_or_sid, 0);
         assert!(pcm.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn projected_output_and_cadence_match_decode_across_framing_errors() {
+        let mut decoder = MlowDecoder::new();
+        let mut cadence = decoder.last_packet_samps();
+        for _ in 0..2 {
+            for (red, payload) in [
+                (false, &[0x88][..]),
+                (true, &[0x80]),
+                (true, &[0]),
+                (false, &[]),
+                (true, &[0, 0x82, 2, 10]),
+                (false, &[0x98]),
+                (true, &[0x80, 2, 0, 1]),
+                (false, &[0x82, 2, 1, 0x98, 0x98]),
+                (true, &[0, 0x82, 2, 1, 0x88, 0x88]),
+            ] {
+                let projected = MlowDecoder::packet_samples(payload, red, &mut cadence);
+                decoder.set_redundancy(i32::from(red));
+                assert_eq!(decoder.decode(payload).len(), projected);
+                assert_eq!(decoder.last_packet_samps(), cadence);
+            }
+        }
     }
 
     /// A `VoA=00` packet is a normal frame carrying background noise, not a SID: the reference
@@ -1514,7 +1529,12 @@ mod tests {
         let mut red_dec = MlowDecoder::new();
         red_dec.set_redundancy(1);
         let red_out = red_dec.decode(&env);
-        assert_eq!(MlowDecoder::packet_samples(&env, true), Some(red_out.len()));
+        let mut cadence = OPUS_FRAME_SAMPS;
+        assert_eq!(
+            MlowDecoder::packet_samples(&env, true, &mut cadence),
+            red_out.len()
+        );
+        assert_eq!(cadence, red_dec.last_packet_samps());
 
         assert_eq!(
             red_out, bare_out,

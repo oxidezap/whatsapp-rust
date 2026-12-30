@@ -1,7 +1,7 @@
 //! Direct-call PCM playout. RTP reception observes arrival order, while the
 //! predictive decoder consumes each stream in sequence order.
 use super::{AudioCodec, Millis, PLAYOUT_DRAIN, PLAYOUT_MS};
-use crate::voip::codec_probe::SpeechTiming;
+use crate::voip::codec_probe::{SpeechTiming, WINDOW};
 use crate::voip::rtp::RtpHeader;
 use crate::voip::{audio::opus_toc_from_mlow, opus_packet::shape_with_toc};
 use std::collections::VecDeque;
@@ -10,7 +10,6 @@ const HOLD_MS: Millis = 2 * PLAYOUT_MS;
 const MAX_HELD_SPEECH: usize = 4;
 const MAX_HELD_BYTES: usize = 4096;
 const MAX_AGE_MS: Millis = (super::PLAYOUT_CAP / 16) as Millis;
-const WINDOW: u16 = crate::voip::session::SRTP_REPLAY_WINDOW_BITS as u16;
 // Every queued entry owns a distinct sequence in the replay window.
 pub(super) const RELEASE_BUDGET: usize = WINDOW as usize + 1;
 
@@ -64,13 +63,13 @@ impl Release {
         }
         let mut queued = pcm.jitter.len();
         let mut samples = pcm.packet_samps;
-        let mut next = cursor.sequence.wrapping_add(1);
+        let mut mlow_cadence = pcm.decoder.last_packet_samps();
+        let mut next = cursor.timing.sequence.wrapping_add(1);
         for packet in &pcm.order.held {
             let seq = packet.header.sequence_number;
             if seq.wrapping_sub(end) as i16 > 0 {
                 while next != seq {
-                    let offset = next.wrapping_sub(cursor.sequence.wrapping_add(1));
-                    if !matches!(cursor.skipped.get(usize::from(offset)), Some(Some(_))) {
+                    if !cursor.timing.is_skipped(next) {
                         self.before_underrun = None;
                         return;
                     }
@@ -78,31 +77,39 @@ impl Release {
                 }
             }
             next = seq.wrapping_add(1);
-            if let Payload::Speech(bytes) = &packet.payload {
-                let pt = packet.header.payload_type;
-                let declared = match format.inbound_codec(pt, bytes) {
-                    AudioCodec::Mlow => super::mlow::MlowDecoder::packet_samples(
-                        bytes,
-                        pt == super::RTP_PAYLOAD_TYPE_MLOW_RED,
-                    ),
-                    AudioCodec::Opus if foreign => {
-                        let shape = if format.payload_is_mlow_escape(bytes) {
-                            opus_toc_from_mlow(bytes)
-                                .ok()
-                                .and_then(|toc| shape_with_toc(toc, &bytes[1..]))
-                        } else {
-                            crate::voip::opus_packet_shape(bytes)
-                        };
-                        shape
-                            .and_then(|s| s.total_samples(format.sample_rate))
-                            .map(|n| n as usize)
+            queued += match &packet.payload {
+                Payload::OpusLoss => samples,
+                Payload::Speech(bytes) => {
+                    let pt = packet.header.payload_type;
+                    match format.inbound_codec(pt, bytes) {
+                        AudioCodec::Mlow => {
+                            let output = super::mlow::MlowDecoder::packet_samples(
+                                bytes,
+                                pt == super::RTP_PAYLOAD_TYPE_MLOW_RED,
+                                &mut mlow_cadence,
+                            );
+                            samples = mlow_cadence;
+                            output
+                        }
+                        AudioCodec::Opus if foreign => {
+                            let shape = if format.payload_is_mlow_escape(bytes) {
+                                let Ok(toc) = opus_toc_from_mlow(bytes) else {
+                                    continue;
+                                };
+                                shape_with_toc(toc, &bytes[1..])
+                            } else {
+                                crate::voip::opus_packet_shape(bytes)
+                            };
+                            samples = shape
+                                .and_then(|s| s.total_samples(format.rtp_clock_rate))
+                                .unwrap_or(format.samples_per_frame)
+                                as usize;
+                            samples
+                        }
+                        AudioCodec::Opus => continue,
                     }
-                    AudioCodec::Opus => None,
-                };
-                let Some(n) = declared else { continue };
-                samples = n;
-            }
-            queued += samples;
+                }
+            };
             if queued >= super::playout_bounds(samples).0 {
                 return;
             }
@@ -127,63 +134,7 @@ struct Retired {
 
 struct Cursor {
     timing: SpeechTiming,
-    sequence: u16,
     latest_arrival: Millis,
-    skipped: VecDeque<Option<u32>>,
-}
-
-impl Cursor {
-    fn new(header: RtpHeader, arrived: Millis) -> Self {
-        Self {
-            sequence: header.sequence_number,
-            timing: SpeechTiming::new(header.ssrc, header.timestamp),
-            latest_arrival: arrived,
-            skipped: VecDeque::new(),
-        }
-    }
-
-    fn advance(&mut self, sequence: u16) {
-        let distance = usize::from(sequence.wrapping_sub(self.sequence));
-        if !self.skipped.is_empty() {
-            for timestamp in self
-                .skipped
-                .drain(..distance.min(self.skipped.len()))
-                .flatten()
-            {
-                self.timing.skip(timestamp);
-            }
-        }
-        self.sequence = sequence;
-    }
-
-    fn mark_skipped(&mut self, header: RtpHeader) {
-        let offset = usize::from(
-            header
-                .sequence_number
-                .wrapping_sub(self.sequence.wrapping_add(1)),
-        );
-        if offset >= usize::from(WINDOW) {
-            return;
-        }
-        if offset == 0 && self.skipped.is_empty() {
-            self.sequence = header.sequence_number;
-            self.timing.skip(header.timestamp);
-            return;
-        }
-        if self.skipped.len() <= offset {
-            self.skipped.resize(offset + 1, None);
-        }
-        self.skipped[offset] = Some(header.timestamp);
-        self.skip_contiguous();
-    }
-
-    fn skip_contiguous(&mut self) {
-        while let Some(Some(timestamp)) = self.skipped.front().copied() {
-            self.sequence = self.sequence.wrapping_add(1);
-            self.timing.skip(timestamp);
-            self.skipped.pop_front();
-        }
-    }
 }
 
 impl Order {
@@ -209,18 +160,16 @@ impl Order {
             if !discard(packet) {
                 return true;
             }
-            last.mark_skipped(packet.header);
+            last.timing.mark_skipped(packet.header);
             stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
             false
         });
     }
 
     pub fn accepts_repair(&self, header: RtpHeader, payload: &[u8]) -> bool {
-        self.last.as_ref().is_none_or(|last| {
-            last.timing.ssrc != header.ssrc
-                || ((header.sequence_number.wrapping_sub(last.sequence) as i16) > 0
-                    && (payload.is_empty() || last.timing.precedes(header.timestamp)))
-        })
+        self.last
+            .as_ref()
+            .is_none_or(|last| last.timing.accepts_repair(header, payload))
     }
 
     fn discard_held(&mut self, stats: &mut super::CallMediaStats) {
@@ -276,7 +225,7 @@ impl Order {
             sequence: self
                 .held
                 .back()
-                .map_or(last.sequence, |p| p.header.sequence_number),
+                .map_or(last.timing.sequence, |p| p.header.sequence_number),
             left: now,
         });
         self.discard_held(stats);
@@ -307,27 +256,22 @@ impl Order {
         if last.timing.ssrc != h.ssrc {
             return None;
         }
-        let delta = h.sequence_number.wrapping_sub(last.sequence) as i16;
+        let delta = h.sequence_number.wrapping_sub(last.timing.sequence) as i16;
         if delta <= 0 {
             if arrival.payload.is_some() {
                 stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
             }
             return None;
         }
-        // SRTP can still admit the 63 packets before the newest one.
-        // Earlier holes cannot be repaired, even during a long mute.
-        if delta > WINDOW as i16 {
-            last.advance(h.sequence_number.wrapping_sub(WINDOW));
-            last.skip_contiguous();
-        }
         let Some(payload) = arrival.payload else {
             last.latest_arrival = last.latest_arrival.max(now);
             self.returning = None;
-            last.mark_skipped(h);
+            last.timing.mark_skipped(h);
             return None;
         };
+        last.timing.expire_before(h.sequence_number);
         let packet = packet(payload);
-        let step = h.sequence_number.wrapping_sub(last.sequence);
+        let step = h.sequence_number.wrapping_sub(last.timing.sequence);
         if step == 1 {
             return Some(packet);
         }
@@ -338,16 +282,16 @@ impl Order {
                 return Some(packet);
             }
             if bytes.capacity() > MAX_HELD_BYTES {
-                last.mark_skipped(h);
+                last.timing.mark_skipped(h);
                 stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
                 return None;
             }
         }
         // The SRTP replay window already excluded duplicates. Sort only
         // within a short forward window so both RTP counters may wrap.
-        let index = self
-            .held
-            .partition_point(|p| p.header.sequence_number.wrapping_sub(last.sequence) < step);
+        let index = self.held.partition_point(|p| {
+            p.header.sequence_number.wrapping_sub(last.timing.sequence) < step
+        });
         last.latest_arrival = last.latest_arrival.max(packet.arrived);
         self.returning = None;
         self.held.insert(index, packet);
@@ -422,7 +366,7 @@ impl Order {
                 .map(|p| p.header.sequence_number);
         }
         let seq = self.held.front()?.header.sequence_number;
-        let next = self.last.as_ref()?.sequence.wrapping_add(1);
+        let next = self.last.as_ref()?.timing.sequence.wrapping_add(1);
         // Recheck the cushion after each decode. One release can cover this
         // tick and leave the next gap open for repairs.
         let covers = |end: Option<u16>| end.is_some_and(|n| n.wrapping_sub(seq) as i16 >= 0);
@@ -446,23 +390,20 @@ impl Order {
             .as_mut()
             .filter(|last| last.timing.ssrc == header.ssrc)
         else {
-            self.last = Some(Cursor::new(header, arrived));
+            self.last = Some(Cursor {
+                timing: SpeechTiming::new(header),
+                latest_arrival: arrived,
+            });
             return None;
         };
-        last.advance(header.sequence_number);
         let span = match packet.payload {
-            Payload::Speech(_) => last.timing.speech(
-                header.timestamp,
-                format.rtp_timestamp_step,
-                format.rtp_clock_rate,
-            ),
+            Payload::Speech(_) => last.timing.speech(header, format),
             Payload::OpusLoss => {
-                last.timing.skip(header.timestamp);
+                last.timing.conceal(header);
                 None
             }
         };
         last.latest_arrival = last.latest_arrival.max(arrived);
-        last.skip_contiguous();
         span
     }
 }
