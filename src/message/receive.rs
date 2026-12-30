@@ -8,6 +8,14 @@ use wacore::telemetry::LiveAdmissionRefusal;
 use wacore_binary::diagnostics::{ObservedId, ProtocolText};
 use wacore_binary::jid::ObservedJid;
 
+fn decrypt_fail_hint(node: &NodeRef<'_>) -> Option<crate::types::events::DecryptFailMode> {
+    use crate::types::events::DecryptFailMode;
+    let ValueRef::String(mode) = node.get_attr("decrypt-fail")? else {
+        return None;
+    };
+    (!mode.is_empty()).then(|| DecryptFailMode::try_from(mode.as_ref()).unwrap_or_default())
+}
+
 #[derive(Debug, thiserror::Error)]
 enum CompanionCertificateError {
     #[error("companion message omits ADV certificate")]
@@ -683,7 +691,13 @@ impl Client {
         // stanza shapes that actually reach here never spill to the heap.
         let mut all_enc_nodes: SmallVec<[&NodeRef<'_>; 4]> = SmallVec::new();
         let mut media_type: Option<crate::types::message::EncMediaType> = None;
+        let mut enc_mode = None;
         for enc_node in message_enc_nodes_for_device(nr, own_jid.as_ref()) {
+            if enc_mode != Some(crate::types::events::DecryptFailMode::Hide)
+                && let Some(mode) = decrypt_fail_hint(enc_node)
+            {
+                enc_mode = Some(mode);
+            }
             // The declared media type belongs to the message, not to a device
             // copy, so the first `<enc>` carrying one settles it for the whole
             // stanza and a divergent later value is dropped.
@@ -699,18 +713,10 @@ impl Client {
             Ok(mut info) => {
                 info.media_type = media_type;
                 if info.is_status_stanza || info.source.chat.is_status_broadcast() {
-                    let hide = all_enc_nodes.iter().any(|enc| {
-                        enc.attrs().optional_string("decrypt-fail").as_deref() == Some("hide")
-                    });
-                    let mode = if hide {
-                        crate::types::events::DecryptFailMode::Hide
-                    } else {
-                        crate::types::events::DecryptFailMode::Show
-                    };
                     let can_nack = wacore::types::message::envelope_is_coherent(
                         info.r#type.as_ref(),
                         info.meta_info.as_deref().and_then(|meta| meta.poll_type),
-                        mode,
+                        enc_mode.unwrap_or_default(),
                     );
                     info.meta_info
                         .get_or_insert_with(Default::default)
@@ -940,7 +946,6 @@ impl Client {
         let mut group_payloads = Vec::new();
         let mut bot_payloads = Vec::new();
         let mut max_sender_retry_count = 0;
-        let mut has_hide_fail = false;
         let mut had_unknown_enc = false;
         let mut had_custom_handler = false;
 
@@ -951,15 +956,6 @@ impl Client {
 
         for (enc_index, enc_node) in all_enc_nodes.iter().enumerate() {
             max_sender_retry_count = max_sender_retry_count.max(sender_retry_count(enc_node));
-
-            // Parse decrypt-fail attribute (WA Web: e.maybeAttrString("decrypt-fail") === "hide")
-            if enc_node
-                .get_attr("decrypt-fail")
-                .map(|v| v.as_str())
-                .is_some_and(|s| s == "hide")
-            {
-                has_hide_fail = true;
-            }
 
             let enc_type = match enc_node.attrs().optional_string("type") {
                 Some(t) => t,
@@ -1107,11 +1103,11 @@ impl Client {
             bot_payloads,
             had_custom_handler,
             max_sender_retry_count,
-            decrypt_fail_mode: if has_hide_fail {
-                crate::types::events::DecryptFailMode::Hide
-            } else {
-                crate::types::events::DecryptFailMode::Show
-            },
+            // WAWebHandleMsgParser checks only selected enc nodes for status coherence.
+            // Match whatsmeow's meta fallback only for the placeholder hint.
+            decrypt_fail_mode: enc_mode
+                .or_else(|| nr.get_optional_child("meta").and_then(decrypt_fail_hint))
+                .unwrap_or_default(),
             ack_recipient,
         })
     }
