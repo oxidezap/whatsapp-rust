@@ -151,14 +151,20 @@ impl Scheduler {
 
     /// Gives up the turn held by `thread`.
     pub fn release(&self, thread: u64) {
+        self.release_if_held(thread);
+    }
+
+    fn release_if_held(&self, thread: u64) -> bool {
         if !self.is_enabled() {
-            return;
+            return false;
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.holder == Some(thread) {
-            state.holder = None;
-            self.turn_available.notify_all();
+        if state.holder != Some(thread) {
+            return false;
         }
+        state.holder = None;
+        self.turn_available.notify_all();
+        true
     }
 
     /// A yield point: hands the turn on if anything is waiting for it.
@@ -167,11 +173,11 @@ impl Scheduler {
     /// atomic load, so the guest's own hot paths — the VoIP worker polls the
     /// clock constantly — do not pay for the machinery.
     pub fn yield_point(&self, thread: u64) {
-        if !self.is_enabled() || self.waiting.load(Ordering::SeqCst) == 0 {
-            return;
+        // Guest start and exit can call imports outside a Turn guard. Only
+        // reacquire a turn this call actually handed off.
+        if self.waiting.load(Ordering::SeqCst) != 0 && self.release_if_held(thread) {
+            self.acquire(thread);
         }
-        self.release(thread);
-        self.acquire(thread);
     }
 }
 
@@ -258,6 +264,24 @@ mod tests {
             );
             assert_eq!(scheduler.forced_turns(), 0);
         });
+    }
+
+    #[test]
+    fn unguarded_host_call_cannot_acquire_a_turn() {
+        let scheduler = Scheduler::default();
+        scheduler.enable();
+        std::thread::scope(|scope| {
+            let held = scheduler.turn(0);
+            scope.spawn(|| drop(scheduler.turn(1)));
+            wait_for_workers(&scheduler, 1);
+            scheduler.yield_point(2);
+            let holder = scheduler.state.lock().unwrap().holder;
+            drop(held);
+            scheduler.release(2);
+            assert_eq!(holder, Some(0));
+        });
+        assert_eq!(scheduler.forced_turns(), 0);
+        assert_eq!(scheduler.state.lock().unwrap().holder, None);
     }
 
     #[test]
