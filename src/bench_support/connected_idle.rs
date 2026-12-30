@@ -334,6 +334,15 @@ pub struct Session {
     reader: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
+#[cfg(feature = "sqlite-storage")]
+pub async fn wave_database() -> Result<crate::store::SqliteDatabase> {
+    // Divan can keep several inputs alive. SQLite shares named memory databases by URI.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let wave = NEXT.fetch_add(1, Ordering::Relaxed);
+    let uri = format!("file:paired_250_{wave}?mode=memory&cache=shared");
+    Ok(crate::store::SqliteDatabase::open(&uri, Default::default()).await?)
+}
+
 /// A paired store and synthetic peer prepared before the timed reconnect.
 pub struct Account {
     backend: Arc<dyn Backend>,
@@ -1552,6 +1561,31 @@ pub mod ping_pong;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sqlite-storage")]
+    #[tokio::test]
+    async fn overlapping_sqlite_waves_can_reuse_device_ids() -> Result<()> {
+        use crate::store::DeviceStore;
+
+        let first = wave_database().await?;
+        let second = wave_database().await?;
+        let account = Account::prepare(1, Arc::new(first.store(1))).await?;
+        assert!(first.store(1).exists().await?);
+        assert!(!second.store(1).exists().await?);
+        Account::prepare(1, Arc::new(second.store(1))).await?;
+        drop(first);
+        account.connect().await?.session.shutdown().await?;
+        assert_eq!(
+            second
+                .store(1)
+                .load()
+                .await?
+                .expect("paired device")
+                .login_counter,
+            0
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn paired_startup_does_not_probe_device_or_phone_sessions() -> Result<()> {

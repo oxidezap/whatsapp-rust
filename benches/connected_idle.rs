@@ -255,8 +255,9 @@ fn offline_replay(bencher: divan::Bencher, sqlite: bool) {
 mod connect {
     use std::sync::Arc;
     use tokio::time::Instant;
-    use whatsapp_rust::bench_support::connected_idle::{Account, BackendFixture, ConnectionSample};
-    use whatsapp_rust::store::SqliteDatabase;
+    use whatsapp_rust::bench_support::connected_idle::{
+        Account, BackendFixture, ConnectionSample, wave_database,
+    };
 
     const ACCOUNTS: u16 = 250;
 
@@ -336,14 +337,7 @@ mod connect {
             .with_inputs(|| {
                 let accounts = runtime.block_on(async {
                     let db = if sqlite {
-                        Some(
-                            SqliteDatabase::open(
-                                "file:paired_250?mode=memory&cache=shared",
-                                Default::default(),
-                            )
-                            .await
-                            .expect("database"),
-                        )
+                        Some(wave_database().await.expect("database"))
                     } else {
                         None
                     };
