@@ -272,8 +272,7 @@ pub(crate) enum PictureHashMatch {
 pub(crate) enum PicturePhoneOwner {
     Durable,
     Cached {
-        lid: Arc<str>,
-        observed_at: i64,
+        entry: LidPnEntry,
         reverse_cached: bool,
     },
     Contradicted(Arc<str>),

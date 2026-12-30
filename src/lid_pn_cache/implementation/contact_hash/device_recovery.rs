@@ -18,13 +18,25 @@ impl LidPnCache {
         // Recovery can be cancelled at any await. A host store can complete
         // a submitted write after cancellation, so only publish its local route.
         if self.has_custom_store() {
-            let row = Arc::new(CachedMapping::new(entry.clone(), 0, None, None));
-            self.remember_device_route(row.lid_hash_key(), DeviceRoute::Phone(row.clone()))
-                .await;
-            self.remember_hydrated_phone(&row).await;
+            self.index_device_pair(entry, guard).await;
         } else {
             self.restore_guarded(entry, guard).await;
+            self.forget_unresolved_phone(&entry.phone_number, &entry.lid, guard)
+                .await;
         }
+    }
+
+    pub(crate) async fn index_device_pair(
+        &self,
+        entry: &LidPnEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        let row = Arc::new(CachedMapping::new(entry.clone(), 0, None, None));
+        self.remember_device_route(row.lid_hash_key(), DeviceRoute::Phone(row.clone()))
+            .await;
+        self.remember_hydrated_phone(&row).await;
+        self.forget_unresolved_phone(&entry.phone_number, &entry.lid, guard)
+            .await;
     }
 
     /// Only invalidate in-flight device reads. A hash hit cannot authorize routing.
@@ -93,12 +105,15 @@ impl LidPnCache {
             .await
     }
 
-    pub(crate) async fn forget_unresolved_phone(
+    async fn forget_unresolved_phone(
         &self,
         phone: &str,
         lid: &str,
         _guard: &LidPnMutationGuard<'_>,
     ) {
+        let Some(phones) = self.unresolved_device_phones() else {
+            return;
+        };
         let key = contact_hash_key(phone);
         if self
             .contact_hash_to_lid
@@ -109,7 +124,6 @@ impl LidPnCache {
                     .device()
                     .is_some_and(|route| route.names_phone(phone) && route.lid().as_ref() == lid)
             })
-            && let Some(phones) = self.unresolved_device_phones()
             && phones
                 .get(&key)
                 .await

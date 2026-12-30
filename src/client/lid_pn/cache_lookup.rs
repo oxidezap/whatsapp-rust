@@ -9,7 +9,7 @@ use wacore::store::error::{Result as StoreResult, StoreError};
 
 pub(crate) enum DurablePhoneMatch {
     Stored(LidPnMappingEntry),
-    Live(Arc<str>),
+    Live(LidPnEntry),
     RejectedHistorical,
     Missing,
     Unsettled,
@@ -43,10 +43,11 @@ impl Client {
             })?;
         let (cached, prefer_durable) = match owner {
             PicturePhoneOwner::Cached {
-                lid,
-                observed_at,
+                entry,
                 reverse_cached,
             } => {
+                let lid = &entry.lid;
+                let observed_at = entry.created_at;
                 let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
                 match reverse.as_ref() {
                     Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
@@ -68,9 +69,9 @@ impl Client {
                                 .as_ref()
                                 .is_some_and(|stored| stored.updated_at == observed_at) =>
                     {
-                        (Some(lid), true)
+                        (Some(entry), true)
                     }
-                    _ => (Some(lid), false),
+                    _ => (Some(entry), false),
                 }
             }
             PicturePhoneOwner::Contradicted(lid) => {
@@ -87,7 +88,7 @@ impl Client {
         };
         if prefer_durable && let Some(mapping) = mapping {
             match cache.phone_restoration(&mapping).await? {
-                ContactMapping::Owner(entry) => return Ok(DurablePhoneMatch::Live(entry.lid)),
+                ContactMapping::Owner(entry) => return Ok(DurablePhoneMatch::Live(entry)),
                 ContactMapping::Compatible => return Ok(DurablePhoneMatch::Stored(mapping)),
                 ContactMapping::Conflict => {}
             }
@@ -326,12 +327,12 @@ impl Client {
                 row.created_at = row.updated_at;
                 let entry = mapping_to_entry(row);
                 cache.restore_device_route(&entry, &guard).await;
-                cache
-                    .forget_unresolved_phone(phone, &entry.lid, &guard)
-                    .await;
                 entry.lid
             }
-            DurablePhoneMatch::Live(lid) => lid,
+            DurablePhoneMatch::Live(entry) => {
+                cache.index_device_pair(&entry, &guard).await;
+                entry.lid
+            }
             DurablePhoneMatch::Missing | DurablePhoneMatch::RejectedHistorical => return Ok(None),
             DurablePhoneMatch::Unsettled => return Err(()),
         };
@@ -501,8 +502,8 @@ impl Client {
                 .await?
             {
                 DurablePhoneMatch::Stored(_) => {}
-                DurablePhoneMatch::Live(lid) if !is_lid => {
-                    return self.confirmed_phone_entry(&lid, phone).await;
+                DurablePhoneMatch::Live(entry) if !is_lid => {
+                    return self.confirmed_phone_entry(&entry.lid, phone).await;
                 }
                 _ if is_lid => owner = Some(false),
                 _ => return Ok(None),

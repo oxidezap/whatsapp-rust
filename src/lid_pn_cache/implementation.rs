@@ -1332,7 +1332,7 @@ impl LidPnCache {
         for (entry, owner) in entries {
             if owner
                 && super::is_ranked_historical_alias(entry.learning_source, entry.created_at)
-                && !self.can_warm_historical_owner(&entry).await
+                && !self.warm_historical_owner(&entry, &guard).await
             {
                 continue;
             }

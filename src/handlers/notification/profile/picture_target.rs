@@ -276,7 +276,7 @@ async fn read_durable_phone_candidates(
                 }
                 row.lid
             }
-            DurablePhoneMatch::Live(lid) => lid.to_string(),
+            DurablePhoneMatch::Live(entry) => entry.lid.to_string(),
         };
         if !matches!(selected, DurableHashMatch::Missing) {
             return Ok(DurableHashMatch::Ambiguous);

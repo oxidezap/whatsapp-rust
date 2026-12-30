@@ -11,6 +11,45 @@ enum ReversePhoneEvidence {
     Missing,
 }
 
+pub(crate) struct ContactCandidate<'a> {
+    cache: &'a LidPnCache,
+    lid: &'a str,
+    phone: &'a str,
+    owner: Option<LidPnEntry>,
+    retired: Option<Arc<CachedMapping>>,
+}
+
+impl ContactCandidate<'_> {
+    pub(crate) async fn resolve(self, rank: i64) -> StoreResult<ContactMapping> {
+        // History needs a vacant number. A newer confirmation need only
+        // outrank the exclusions for its own pair, including partial writes.
+        let query = match &self.owner {
+            Some(entry) if entry.created_at <= rank => return Ok(ContactMapping::Conflict),
+            Some(_) => RetirementQuery::Ownership(Some(self.lid)),
+            None => RetirementQuery::Historical(self.lid),
+        };
+        let excludes = |retired: &CachedMapping| {
+            self.owner
+                .as_ref()
+                .is_none_or(|live| retired.lid == live.lid && retired.created_at >= live.created_at)
+        };
+        if self.retired.as_deref().is_some_and(excludes)
+            || self
+                .cache
+                .retained_retirement(self.phone, query)
+                .await
+                .map_err(alias_cache_read_error)?
+                .as_deref()
+                .is_some_and(excludes)
+        {
+            return Ok(ContactMapping::Conflict);
+        }
+        Ok(self
+            .owner
+            .map_or(ContactMapping::Compatible, ContactMapping::Owner))
+    }
+}
+
 impl LidPnCache {
     pub(in super::super) fn current_phone_entry<'a>(
         &'a self,
@@ -59,17 +98,17 @@ impl LidPnCache {
     }
 
     #[inline(never)]
-    pub(crate) async fn contact_mapping(
-        &self,
-        lid: &str,
-        phone: &str,
-        historical_rank: Option<i64>,
-    ) -> CacheResult<ContactMapping> {
+    pub(crate) async fn contact_candidate<'a>(
+        &'a self,
+        lid: &'a str,
+        phone: &'a str,
+    ) -> StoreResult<Option<ContactCandidate<'a>>> {
         let (by_lid, by_phone) = futures::future::try_join(
             self.lid_to_entry.get_checked(lid),
             self.pn_to_entry.get_checked(phone),
         )
-        .await?;
+        .await
+        .map_err(alias_cache_read_error)?;
         if by_lid
             .as_ref()
             .is_some_and(|entry| entry.phone_number.as_ref() != phone || entry.lid.as_ref() != lid)
@@ -80,7 +119,7 @@ impl LidPnCache {
             || self.retained_phone_conflicts(lid, phone)
             || self.retained_phone_owner_conflicts(lid, phone)
         {
-            return Ok(ContactMapping::Conflict);
+            return Ok(None);
         }
         // Either direction can outlive a failed write. Preserve the strongest
         // exact confirmation even if the pending work was lost on restart.
@@ -96,41 +135,46 @@ impl LidPnCache {
             (_, Some(right)) => Some(right),
             (left, None) => left,
         };
-        if let Some(rank) = historical_rank {
-            // History needs a vacant number. A newer confirmation need only
-            // outrank the exclusions for its own pair, including partial writes.
-            let query = match owner {
-                Some(entry) if entry.created_at <= rank => return Ok(ContactMapping::Conflict),
-                Some(_) => RetirementQuery::Ownership(Some(lid)),
-                None => RetirementQuery::Historical(lid),
-            };
-            let excludes = |retired: &CachedMapping| {
-                retired.is_retired_phone_observation()
-                    && owner.is_none_or(|live| {
-                        retired.lid == live.lid && retired.created_at >= live.created_at
-                    })
-            };
-            if by_phone.as_deref().is_some_and(excludes)
-                || self
-                    .retained_retirement(phone, query)
-                    .await?
-                    .as_deref()
-                    .is_some_and(excludes)
-            {
-                return Ok(ContactMapping::Conflict);
-            }
-        }
-        Ok(owner.map_or(ContactMapping::Compatible, |entry| {
-            ContactMapping::Owner(entry.to_entry())
+        Ok(Some(ContactCandidate {
+            cache: self,
+            lid,
+            phone,
+            owner: owner.map(CachedMapping::to_entry),
+            retired: by_phone.filter(|row| row.is_retired_phone_observation()),
         }))
     }
 
-    pub(in super::super) async fn can_warm_historical_owner(&self, entry: &LidPnEntry) -> bool {
-        matches!(
-            self.contact_mapping(&entry.lid, &entry.phone_number, Some(entry.created_at))
-                .await,
-            Ok(ContactMapping::Compatible)
-        )
+    async fn historical_contact(
+        &self,
+        lid: &str,
+        phone: &str,
+        rank: i64,
+    ) -> StoreResult<ContactMapping> {
+        let Some(candidate) = self.contact_candidate(lid, phone).await? else {
+            return Ok(ContactMapping::Conflict);
+        };
+        candidate.resolve(rank).await
+    }
+
+    pub(in super::super) async fn warm_historical_owner(
+        &self,
+        entry: &LidPnEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) -> bool {
+        match self
+            .historical_contact(&entry.lid, &entry.phone_number, entry.created_at)
+            .await
+        {
+            Ok(ContactMapping::Compatible) => return true,
+            Ok(ContactMapping::Owner(live)) => self.index_device_pair(&live, guard).await,
+            Ok(ContactMapping::Conflict) => {}
+            Err(_) => {
+                self.remember_recovered_lid_hash(&entry.lid, guard).await;
+                self.remember_unresolved_phone(entry.phone_number.clone(), guard)
+                    .await;
+            }
+        }
+        false
     }
 
     #[inline(never)]
@@ -139,13 +183,12 @@ impl LidPnCache {
         durable: &LidPnMappingEntry,
     ) -> StoreResult<ContactMapping> {
         if crate::lid_pn_cache::is_historical_mapping(durable) {
-            return Box::pin(self.contact_mapping(
+            return Box::pin(self.historical_contact(
                 &durable.lid,
                 &durable.phone_number,
-                Some(durable.updated_at),
+                durable.updated_at,
             ))
-            .await
-            .map_err(alias_cache_read_error);
+            .await;
         }
         Ok(if self.phone_alias_retired(durable).await? {
             ContactMapping::Conflict
@@ -313,8 +356,12 @@ impl LidPnCache {
                 ReversePhoneEvidence::Conflicting => PicturePhoneOwner::Contradicted(replacement),
                 evidence @ (ReversePhoneEvidence::Matching | ReversePhoneEvidence::Missing) => {
                     PicturePhoneOwner::Cached {
-                        lid: replacement,
-                        observed_at: observation.at,
+                        entry: LidPnEntry::with_timestamp(
+                            replacement,
+                            phone,
+                            observation.at,
+                            observation.source,
+                        ),
                         reverse_cached: matches!(evidence, ReversePhoneEvidence::Matching),
                     }
                 }

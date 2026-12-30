@@ -47,6 +47,7 @@ struct HostMappings {
     unreadable: std::sync::Mutex<Option<&'static str>>,
     stall_retirements: std::sync::atomic::AtomicBool,
     slow_retirements: std::sync::atomic::AtomicBool,
+    stall_marker_reads: std::sync::atomic::AtomicBool,
     fail_marker_reads: std::sync::atomic::AtomicBool,
 }
 
@@ -74,6 +75,9 @@ impl CacheStore for HostMappings {
         }
         if key.starts_with("retired:") && self.slow_retirements.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
+        }
+        if key.starts_with("retired:") && self.stall_marker_reads.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
         }
         self.store.get(namespace, key).await
     }
@@ -103,6 +107,7 @@ impl CacheStore for HostMappings {
     }
 }
 
+mod ordering;
 mod restoration;
 mod retirement;
 
@@ -583,7 +588,7 @@ async fn missing_reverse_evidence_uses_the_stored_reverse_row() {
         cache.evict_contact_hash_for_tests(PHONE).await;
         let owner = match client.read_durable_phone_hash_owner(PHONE).await.unwrap() {
             DurablePhoneMatch::Stored(row) => row.lid,
-            DurablePhoneMatch::Live(lid) => lid.to_string(),
+            DurablePhoneMatch::Live(entry) => entry.lid.to_string(),
             _ => panic!("the stored reverse row settles ownership"),
         };
         assert_eq!(owner, expected);
