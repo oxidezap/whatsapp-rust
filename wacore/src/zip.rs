@@ -4,6 +4,13 @@ const LOCAL_FILE_HEADER_SIG: u32 = 0x04034b50;
 const CENTRAL_DIR_SIG: u32 = 0x02014b50;
 const END_OF_CENTRAL_DIR_SIG: u32 = 0x06054b50;
 const VERSION: u16 = 20;
+// General purpose bit 11 (PKWARE APPNOTE 4.4.4): the file name is UTF-8.
+// Without it, readers decode non-ASCII names as CP437.
+const UTF8_NAME_FLAG: u16 = 1 << 11;
+
+fn name_flags(name: &[u8]) -> u16 {
+    if name.is_ascii() { 0 } else { UTF8_NAME_FLAG }
+}
 
 fn put_u16(buf: &mut Vec<u8>, v: u16) {
     buf.extend_from_slice(&v.to_le_bytes());
@@ -47,7 +54,8 @@ impl ZipWriter {
 
         put_u32(&mut self.buf, LOCAL_FILE_HEADER_SIG);
         put_u16(&mut self.buf, VERSION);
-        put_zero_u16s(&mut self.buf, 3); // flags, method (stored), mod time
+        put_u16(&mut self.buf, name_flags(name_bytes));
+        put_zero_u16s(&mut self.buf, 2); // method (stored), mod time
         put_u16(&mut self.buf, 0); // mod date
         put_u32(&mut self.buf, crc);
         put_u32(&mut self.buf, size); // compressed
@@ -72,7 +80,8 @@ impl ZipWriter {
             put_u32(&mut self.buf, CENTRAL_DIR_SIG);
             put_u16(&mut self.buf, VERSION); // made by
             put_u16(&mut self.buf, VERSION); // needed
-            put_zero_u16s(&mut self.buf, 2); // flags, method
+            put_u16(&mut self.buf, name_flags(&e.name));
+            put_u16(&mut self.buf, 0); // method (stored)
             put_zero_u16s(&mut self.buf, 2); // mod time, mod date
             put_u32(&mut self.buf, e.crc32);
             put_u32(&mut self.buf, e.size); // compressed
@@ -197,5 +206,36 @@ mod tests {
         ) as usize;
         let data_start = local_offset + 30 + name_len;
         assert_eq!(&zip[data_start..data_start + data.len()], data);
+    }
+
+    #[test]
+    fn non_ascii_names_are_flagged_as_utf8_in_both_headers() {
+        let mut w = ZipWriter::new();
+        let names = ["ascii.webp", "calcomanía.webp", "スタンプ.webp"];
+        for name in names {
+            w.add_file(name, b"data");
+        }
+        let zip = w.finish();
+        let u16_at = |at: usize| u16::from_le_bytes([zip[at], zip[at + 1]]);
+        let mut central =
+            u32::from_le_bytes(zip[zip.len() - 6..zip.len() - 2].try_into().unwrap()) as usize;
+        let mut local = 0usize;
+
+        for name in names {
+            let expected = if name.is_ascii() { 0 } else { 0x0800 };
+            assert_eq!(&zip[local..local + 4], &LOCAL_FILE_HEADER_SIG.to_le_bytes());
+            assert_eq!(&zip[central..central + 4], &CENTRAL_DIR_SIG.to_le_bytes());
+            assert_eq!(u16_at(local + 6), expected, "local header of {name}");
+            assert_eq!(u16_at(central + 8), expected, "central directory of {name}");
+            assert_eq!(u16_at(local + 8), 0);
+            assert_eq!(u16_at(central + 10), 0);
+            assert_eq!(&zip[local + 30..local + 30 + name.len()], name.as_bytes());
+            assert_eq!(
+                &zip[central + 46..central + 46 + name.len()],
+                name.as_bytes()
+            );
+            local += 30 + name.len() + b"data".len();
+            central += 46 + name.len();
+        }
     }
 }
