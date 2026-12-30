@@ -59,11 +59,13 @@ impl Store {
     }
 }
 
+type Inbox = async_channel::Receiver<(usize, Instant, Arc<Event>)>;
+
 pub struct Fleet {
     clients: Vec<Arc<Client>>,
     bots: Vec<BotHandle>,
     addresses: Vec<Jid>,
-    inbox: async_channel::Receiver<(usize, Instant, Arc<Event>)>,
+    inbox: Inbox,
     pub login_times: Vec<Duration>,
     _store: Store,
 }
@@ -136,7 +138,9 @@ impl Fleet {
                                 async move {
                                     match &*event {
                                         Event::Connected(_) => {
-                                            let _ = client.presence().set_available().await;
+                                            tokio::spawn(async move {
+                                                let _ = client.presence().set_available().await;
+                                            });
                                         }
                                         Event::PairingQrCode(qr) => {
                                             let _ = qr_tx.try_send(qr.code.clone());

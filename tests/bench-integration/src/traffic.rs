@@ -332,17 +332,7 @@ impl Traffic<'_> {
             let mut reads = tokio::task::JoinSet::new();
             while !expected.is_empty() {
                 let (receiver, at, event) = self.fleet.inbox.recv().await?;
-                ensure!(
-                    !matches!(&*event, Event::UndecryptableMessage(_)),
-                    "undecryptable delivery"
-                );
-                for m in event.messages() {
-                    if m.info.source.is_from_me {
-                        continue;
-                    }
-                    let Some(id) = message_number(m.info.id.as_ref()) else {
-                        continue;
-                    };
+                for (id, m) in deliveries(&event)? {
                     let e = expected.remove(&(id, receiver)).with_context(|| {
                         format!("unexpected or repeated delivery {id} to {receiver}")
                     })?;
@@ -423,6 +413,12 @@ impl Traffic<'_> {
         let observe =
             crate::usage::Usage::observe(start + phase.warm, phase.window, cold.then_some(done));
         let (_, usage) = tokio::try_join!(replay, observe)?;
+        // Leave the late-delivery grace period outside the measured window.
+        validate_tail(
+            &self.fleet.inbox,
+            Instant::now() + Duration::from_millis(1200),
+        )
+        .await?;
         report.usage = usage;
         let mut lateness = lateness.into_inner();
         lateness.sort_unstable();
@@ -517,4 +513,79 @@ async fn download(client: &Client, kind: File, msg: &wa::Message) -> Result<Vec<
             .context("document")?,
     };
     Ok(client.download(media, Default::default()).await?)
+}
+
+fn deliveries(event: &Event) -> Result<impl Iterator<Item = (usize, &InboundMessage)>> {
+    ensure!(
+        !matches!(event, Event::UndecryptableMessage(_)),
+        "undecryptable delivery"
+    );
+    Ok(event
+        .messages()
+        .filter(|m| !m.info.source.is_from_me)
+        .filter_map(|m| Some((message_number(m.info.id.as_ref())?, m))))
+}
+
+async fn validate_tail(inbox: &super::Inbox, end: Instant) -> Result<()> {
+    let check = |receiver: usize, event: &Event| {
+        if let Some((id, _)) = deliveries(event)?.next() {
+            bail!("unexpected or repeated delivery {id} to {receiver}");
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    while Instant::now() < end {
+        let Ok(next) = tokio::time::timeout_at(end, inbox.recv()).await else {
+            break;
+        };
+        let (receiver, _, event) = next?;
+        check(receiver, &event)?;
+    }
+    // Bound the final pass to the backlog at the deadline, even under load.
+    for _ in 0..inbox.len() {
+        let (receiver, _, event) = inbox.try_recv()?;
+        check(receiver, &event)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use whatsapp_rust::wacore::types::{
+        events::{BatchOrigin, MessageBatch, UndecryptableMessage},
+        message::MessageInfo,
+    };
+
+    #[tokio::test]
+    async fn queued_failures_after_the_last_delivery_fail_the_phase() -> Result<()> {
+        let info = Arc::new(MessageInfo {
+            id: stanza(7).into(),
+            ..Default::default()
+        });
+        let item = InboundMessage::builder()
+            .info(info.clone())
+            .message(Arc::new(wa::Message::text("repeat")))
+            .build();
+        let repeated = Event::Messages(
+            MessageBatch::builder()
+                .origin(BatchOrigin::Live)
+                .messages(Arc::from([item]))
+                .build(),
+        );
+        let failure = Event::UndecryptableMessage(
+            UndecryptableMessage::builder()
+                .info(info)
+                .is_unavailable(false)
+                .unavailable_type(Default::default())
+                .decrypt_fail_mode(Default::default())
+                .build(),
+        );
+        let (tx, rx) = async_channel::bounded(2);
+        for event in [repeated, failure] {
+            tx.send((0, Instant::now(), Arc::new(event))).await?;
+            assert!(validate_tail(&rx, Instant::now()).await.is_err());
+        }
+        validate_tail(&rx, Instant::now()).await
+    }
 }
