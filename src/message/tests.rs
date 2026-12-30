@@ -869,7 +869,12 @@ async fn status_processing_failure_respects_envelope_nack_guard() {
                     .attr("id", "STATUS-NACK-GUARD")
                     .attr("type", kind)
                     .attr("t", wacore::time::now_secs().to_string())
-                    .children([enc.build()])
+                    .children([
+                        NodeBuilder::new("meta")
+                            .attr("decrypt-fail", "hide")
+                            .build(),
+                        enc.build(),
+                    ])
                     .build(),
             ))
             .await;
@@ -17477,14 +17482,16 @@ async fn failing_msmsg_with_custom_sibling_does_not_emit_bot_placeholder() {
     assert!(bot_placeholders(&collector).is_empty());
 }
 
-/// A bot reply that cannot be opened keeps the hide its `<enc>` or `<meta>` asked for.
+/// Placeholder visibility follows the selected ciphertext before stanza metadata.
 #[tokio::test]
 async fn msmsg_without_stored_secret_keeps_hide_mode() {
     use DecryptFailMode::{Hide, Show};
     for (bot_reply_id, on_enc, on_meta, expected) in [
         ("BOT_HIDE_ENC", Some("hide"), None, Hide),
         ("BOT_HIDE_META", None, Some("hide"), Hide),
-        // An explicit value on the `<enc>` outranks the `<meta>`.
+        ("BOT_EMPTY_ENC", Some(""), Some("hide"), Hide),
+        ("BOT_ENC_OVERRIDES_META", Some("hide"), Some("show"), Hide),
+        ("BOT_UNKNOWN_ENC", Some("other"), Some("hide"), Show),
         ("BOT_SHOW_ENC", Some("show"), Some("hide"), Show),
     ] {
         let (client, transport) = capturing_client(bot_reply_id).await;
