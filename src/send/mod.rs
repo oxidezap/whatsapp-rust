@@ -7558,10 +7558,15 @@ impl Client {
     /// as-is: re-resolving could upgrade a PN address whose session the
     /// send still uses, dropping its lock. Alias primaries are added.
     async fn selected_lock_keys_and_anchors(&self, mut keys: Vec<Jid>) -> LockKeys {
-        let companions: Vec<Jid> = keys.iter().filter(|j| j.device != 0).cloned().collect();
         let mut anchors = Vec::new();
-        for companion in &companions {
-            let account = wacore::types::jid::adv_account_jid(companion);
+        // Bound the scan to the keys the caller passed: aliases appended
+        // below are primaries and never companion candidates themselves.
+        let original_len = keys.len();
+        for idx in 0..original_len {
+            if keys[idx].device == 0 {
+                continue;
+            }
+            let account = wacore::types::jid::adv_account_jid(&keys[idx]);
             if anchors.iter().any(|(bound, _)| *bound == account) {
                 continue;
             }
