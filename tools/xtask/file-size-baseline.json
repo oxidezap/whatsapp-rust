@@ -126,7 +126,7 @@
     "storages/sqlite-storage/src/sqlite_store.rs": 15487,
     "storages/sqlite-storage/src/upsert_queries.rs": 1018,
     "storages/sqlite-storage/tests/chat_labels_recovery.rs": 1117,
-    "tests/e2e/src/lib.rs": 833,
+    "tests/e2e/src/lib.rs": 824,
     "tests/e2e/tests/media.rs": 1007,
     "tests/e2e/tests/privacy_tokens.rs": 1169,
     "tests/error_surface.rs": 984,

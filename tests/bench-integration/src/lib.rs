@@ -209,17 +209,22 @@ impl Fleet {
         self.inbox.close();
         let results = stream::iter(self.clients.into_iter().zip(self.bots).enumerate())
             .map(|(index, (client, bot))| async move {
+                // Let the reader retire its transport first. Otherwise it can
+                // invalidate the cleanup ticket while shutdown waits for it.
+                client.pause().await;
+                let offline = e2e_tests::wait_for_disconnected(&client, 5).await;
                 let report = client.shutdown().await;
                 let run = timeout(Duration::from_secs(15), bot).await;
                 ensure!(
-                    report.is_clean()
+                    offline.is_ok()
+                        && report.is_clean()
                         && matches!(
                             run,
                             Ok(BotRunOutcome::Completed(
                                 RunCompletionReason::ShutdownRequested
                             ))
                         ),
-                    "incomplete shutdown for account {index}, {report:?}, {run:?}"
+                    "incomplete shutdown for account {index}, {offline:?}, {report:?}, {run:?}"
                 );
                 Ok::<_, anyhow::Error>(())
             })

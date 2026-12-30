@@ -23,6 +23,21 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
 use whatsapp_rust_ureq_http_client::UreqHttpClient;
 
+/// Transport close can finish before the reader retires its connection.
+pub async fn wait_for_disconnected(
+    client: &whatsapp_rust::Client,
+    timeout_secs: u64,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+    while client.is_socket_connected() {
+        if tokio::time::Instant::now() >= deadline && client.is_socket_connected() {
+            anyhow::bail!("Timed out after {timeout_secs}s waiting for the client to go offline");
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+    }
+    Ok(())
+}
+
 pub async fn wait_for_initial_prekeys(
     client: &whatsapp_rust::Client,
     timeout: tokio::time::Duration,
@@ -609,32 +624,8 @@ impl TestClient {
 
     // ── Connection lifecycle ────────────────────────────────────────────────
 
-    /// Wait until the current connection is torn down.
-    ///
-    /// `reconnect()` / `reconnect_immediately()` only ask the transport to
-    /// close; the client is still bookkeeping-connected until the run loop
-    /// finishes `cleanup_connection_state`. Offline tests must observe that
-    /// transition before acting, and polling it is bounded and self-reporting
-    /// where a fixed sleep is neither.
     pub async fn wait_for_disconnected(&self, timeout_secs: u64) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
-
-        loop {
-            if !self.client.is_socket_connected() {
-                return Ok(());
-            }
-
-            // Re-sample the flag: the teardown runs on another task and can flip it
-            // between the check above and the deadline expiring, and a disconnect
-            // that lands in that window is a success, not a timeout.
-            if tokio::time::Instant::now() >= deadline && self.client.is_socket_connected() {
-                return Err(anyhow::anyhow!(
-                    "Timed out after {timeout_secs}s waiting for the client to go offline"
-                ));
-            }
-
-            tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
-        }
+        wait_for_disconnected(&self.client, timeout_secs).await
     }
 
     /// Take the client offline and keep it there until [`come_back_online`](Self::come_back_online).
