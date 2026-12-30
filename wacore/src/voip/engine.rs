@@ -3022,13 +3022,15 @@ impl CallEngine {
         }
         // A video repair can supply the audio packet whose hold expires on this tick.
         self.expire_video_hold(now);
-        let playout_due = self.media.as_ref().is_some_and(|media| {
-            self.started && media.audio.io == AudioIo::Pcm && now >= media.playout_deadline
-        });
-        if playout_due {
+        if self.started
+            && let Some(media) = self.media.as_ref()
+            && media.audio.io == AudioIo::Pcm
+            && now >= media.playout_deadline
+        {
+            let next_playout = next_tick(media.playout_deadline, now, PLAYOUT_MS);
             #[cfg(feature = "voip-mlow")]
             if self.group.is_none() {
-                self.release_audio(now, playout::Wake::Deadline);
+                self.release_audio(now, playout::Wake::Deadline { next_playout });
             }
             // Not gated on the built-in codec: the mixer holds PCM, and since the group path gained
             // per-participant foreign decoders it is no longer only MLOW that fills it. Gated, a
@@ -3067,7 +3069,7 @@ impl CallEngine {
                 } else {
                     Vec::new()
                 };
-                m.playout_deadline = next_tick(m.playout_deadline, now, PLAYOUT_MS);
+                m.playout_deadline = next_playout;
                 self.outbox.push_back(Output::Playout(frame));
             }
         }
@@ -4324,7 +4326,7 @@ impl CallEngine {
             ) else {
                 return;
             };
-            let span = pcm.order.commit(frame.header, frame.arrived);
+            let span = pcm.order.commit(&frame);
             match frame.payload {
                 playout::Payload::Speech(bytes) => {
                     self.decode_audio(frame.header, bytes, false, span)

@@ -28,7 +28,7 @@ pub(super) struct Arrival {
 
 pub(super) enum Wake {
     Arrival(Option<Arrival>),
-    Deadline,
+    Deadline { next_playout: Millis },
     BatchEnd,
 }
 
@@ -247,15 +247,23 @@ impl Order {
         };
         let packet = packet(payload);
         let step = h.sequence_number.wrapping_sub(last.sequence);
-        if step == 1
-            || (self.held.is_empty()
-                && (codec == AudioCodec::Opus || usize::from(step) > MAX_HELD + 1))
-        {
+        if step == 1 {
             return Some(packet);
         }
-        if let Payload::Speech(bytes) = &packet.payload
-            && bytes.capacity() > MAX_HELD_BYTES
-        {
+        let discard = match &packet.payload {
+            Payload::Speech(bytes) => {
+                if self.held.is_empty()
+                    && (codec == AudioCodec::Opus || usize::from(step) > MAX_HELD + 1)
+                {
+                    return Some(packet);
+                }
+                bytes.capacity() > MAX_HELD_BYTES
+            }
+            // A loss cannot justify skipping earlier speech, even by filling
+            // the queue and forcing a release under pressure.
+            Payload::OpusLoss => self.held.len() >= MAX_HELD - 1,
+        };
+        if discard {
             last.mark_skipped(h);
             stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
             return None;
@@ -301,21 +309,28 @@ impl Order {
         }
         let first = self.held.first()?;
         let next = self.last.as_ref()?.sequence.wrapping_add(1);
-        // The same timer can release several video repairs. Give them all
-        // a chance to fill gaps before timing out a still-missing sequence.
-        let due = matches!(wake, Wake::Deadline)
+        // Release on the last tick within the budget. If the next tick lands
+        // exactly on the deadline, its video repairs still get first chance.
+        let due = matches!(wake, Wake::Deadline { next_playout }
+            if self.held.iter().any(|p| next_playout.saturating_sub(p.arrived) > HOLD_MS));
+        // A codec correction can happen on either a repair or a timer.
+        // Drain through the last real speech, leaving later losses pending.
+        let drain = codec == AudioCodec::Opus
+            && !matches!(wake, Wake::Arrival(_))
             && self
                 .held
                 .iter()
-                .any(|p| now.saturating_sub(p.arrived) >= HOLD_MS);
-        let drain = codec == AudioCodec::Opus && !matches!(wake, Wake::Arrival(_));
+                .any(|p| matches!(p.payload, Payload::Speech(_)));
         if !drain && first.header.sequence_number != next && self.held.len() < MAX_HELD && !due {
             return None;
         }
         Some(self.held.remove(0))
     }
 
-    pub fn commit(&mut self, header: RtpHeader, arrived: Millis) -> Option<u32> {
+    pub fn commit(&mut self, packet: &Packet) -> Option<u32> {
+        let Packet {
+            header, arrived, ..
+        } = *packet;
         self.returning = None;
         let Some(last) = self.last.as_mut().filter(|last| last.ssrc == header.ssrc) else {
             self.last = Some(Cursor::new(header, arrived));
@@ -331,7 +346,9 @@ impl Order {
             media_span
         };
         last.advance(header.sequence_number);
-        last.media_timestamp = header.timestamp;
+        if matches!(packet.payload, Payload::Speech(_)) {
+            last.media_timestamp = header.timestamp;
+        }
         last.slot_timestamp = header.timestamp;
         last.latest_arrival = last.latest_arrival.max(arrived);
         last.skip_contiguous();

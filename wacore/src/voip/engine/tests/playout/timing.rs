@@ -160,3 +160,174 @@ fn a_window_jump_releases_held_speech_and_preserves_the_last_recoverable_slot() 
         assert_eq!(eng.media_stats().audio_frames_decoded, count + 3);
     }
 }
+
+fn protected_opus_call() -> (CallEngine, SframeSession) {
+    let mut cfg = config(true);
+    cfg.audio = AudioConfig::OPUS_PCM;
+    cfg.enable_sframe = true;
+    let peer = SframeSession::new(&cfg.call_key, PEER_LID, SELF_LID).unwrap();
+    let mut eng = CallEngine::new(cfg, TxIdSource::sequential())
+        .unwrap()
+        .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+    eng.start(0, 0);
+    let _ = drain(&mut eng);
+    allocate(&mut eng);
+    (eng, peer)
+}
+
+fn failed_opus(peer: &mut SframeSession) -> Vec<u8> {
+    let mut bad = peer.encrypt(OPUS);
+    bad[0] ^= 1;
+    bad
+}
+
+#[test]
+fn a_failed_opus_frame_leaves_earlier_speech_open_for_delivery_and_repair() {
+    let (mut eng, mut peer) = protected_opus_call();
+    let mut tx = direct_peer_audio(&config(true).call_key);
+    for (i, repair) in [false, true].into_iter().enumerate() {
+        let now = i as Millis * 10;
+        let first = tx.protect_audio(&peer.encrypt(OPUS));
+        let middle = peer.encrypt(OPUS);
+        let delayed = tx.protect_audio(&middle);
+        let last = tx.protect_audio(&failed_opus(&mut peer));
+        eng.handle_input(now, Input::RelayPacket(&first));
+        eng.handle_input(now + 1, Input::RelayPacket(&last));
+        assert_eq!(eng.media_stats().audio_frames_concealed, i as u32);
+        if repair {
+            let header = parse_rtp_header(&delayed).unwrap();
+            let mut rebuilt = crate::voip::rtp::encode_rtp_header(&header);
+            rebuilt.extend_from_slice(&middle);
+            eng.on_recovered_audio(now + 2, &rebuilt);
+        }
+        eng.handle_input(now + 3, Input::RelayPacket(&delayed));
+        let stats = eng.media_stats();
+        assert_eq!(stats.foreign_frames_decoded, 2 * (i as u32 + 1));
+        assert_eq!(stats.audio_frames_concealed, i as u32 + 1);
+        assert_eq!(stats.audio_reorder_dropped, 0);
+        let pcm = eng.media.as_ref().unwrap().pcm.as_ref().unwrap();
+        assert_eq!(pcm.jitter.len(), (i + 1) * 2880);
+        assert!(
+            pcm.jitter
+                .iter()
+                .skip(i * 2880)
+                .take(1920)
+                .all(|&v| v == 1234)
+        );
+        assert!(pcm.jitter.iter().rev().take(960).all(|&v| v == 0));
+    }
+    assert_eq!(eng.media_stats().piggybacked_audio_received, 1);
+}
+
+#[test]
+fn a_missing_predecessor_bounds_the_wait_for_opus_concealment() {
+    let (mut eng, mut peer) = protected_opus_call();
+    receive(&mut eng, 0, 1, u16::MAX - 1, &peer.encrypt(OPUS));
+    receive(&mut eng, 0, 1, 0, &failed_opus(&mut peer));
+    eng.handle_input(20, Input::Timeout);
+    assert_eq!(eng.media_stats().audio_frames_concealed, 0);
+    eng.handle_input(40, Input::Timeout);
+    assert_eq!(eng.media_stats().audio_frames_concealed, 1);
+    receive(&mut eng, 41, 1, u16::MAX, &peer.encrypt(OPUS));
+    receive(&mut eng, 42, 1, 1, &peer.encrypt(OPUS));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 2);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 1);
+    assert_eq!(eng.media_stats().audio_frames_concealed, 1);
+}
+
+#[test]
+fn a_later_opus_frame_releases_only_losses_before_it() {
+    let (mut eng, mut peer) = protected_opus_call();
+    receive(&mut eng, 0, 1, 10, &peer.encrypt(OPUS));
+    for seq in [12, 15] {
+        receive(&mut eng, 1, 1, seq, &failed_opus(&mut peer));
+    }
+    receive(&mut eng, 2, 1, 13, &peer.encrypt(OPUS));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 2);
+    assert_eq!(eng.media_stats().audio_frames_concealed, 1);
+    receive(&mut eng, 3, 1, 14, &peer.encrypt(OPUS));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 3);
+    assert_eq!(eng.media_stats().audio_frames_concealed, 2);
+}
+
+#[test]
+fn a_burst_of_failed_opus_frames_cannot_force_out_earlier_speech() {
+    let (mut eng, mut peer) = protected_opus_call();
+    receive(&mut eng, 0, 1, 10, &peer.encrypt(OPUS));
+    let delayed = peer.encrypt(OPUS);
+    for seq in 12..=19 {
+        receive(&mut eng, 1, 1, seq, &failed_opus(&mut peer));
+    }
+    assert_eq!(eng.media_stats().audio_frames_concealed, 0);
+    receive(&mut eng, 2, 1, 11, &delayed);
+    receive(&mut eng, 3, 1, 20, &peer.encrypt(OPUS));
+    let stats = eng.media_stats();
+    assert_eq!(stats.foreign_frames_decoded, 3);
+    assert_eq!(
+        stats.audio_frames_concealed + stats.audio_reorder_dropped,
+        8
+    );
+}
+
+#[test]
+fn a_deferred_opus_loss_does_not_cross_a_negotiated_switch() {
+    let (mut eng, mut peer) = protected_opus_call();
+    receive(&mut eng, 0, 1, 10, &peer.encrypt(OPUS));
+    receive(&mut eng, 1, 1, 12, &failed_opus(&mut peer));
+    eng.switch_audio_codec(AudioCodec::Mlow, CodecDecisionSource::Negotiated)
+        .unwrap();
+    let frames = mlow_tone_frames(2);
+    receive(&mut eng, 2, 1, 11, &peer.encrypt(&frames[0]));
+    receive(&mut eng, 3, 1, 13, &peer.encrypt(&frames[1]));
+    assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+    assert_eq!(eng.media_stats().audio_frames_concealed, 0);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 1);
+}
+
+#[test]
+fn opus_correction_at_the_deadline_releases_the_remaining_speech() {
+    let mut eng = opus_engine();
+    for seq in 1..=3 {
+        receive(&mut eng, 0, 1, seq, OPUS);
+    }
+    let fourth = crate::voip::rtp::RtpHeader {
+        ssrc: 1,
+        sequence_number: 5,
+        timestamp: 4 * SAMPLES,
+        marker: false,
+        payload_type: 120,
+        extension_word: None,
+        video_extension: None,
+    };
+    eng.on_audio_rtp(0, fourth, OPUS.to_vec());
+    receive(&mut eng, 30, 1, 7, OPUS);
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
+    eng.handle_input(40, Input::Timeout);
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 1);
+}
+
+#[test]
+fn a_packet_between_ticks_is_released_before_the_second_drain() {
+    let frames = mlow_tone_frames(3);
+    for (arrival, first_tick) in [(0, 20), (1, 20), (19, 20), (1, 39)] {
+        let mut eng = allocated_engine();
+        receive(&mut eng, 0, 1, 10, &frames[0]);
+        let pcm = eng.media.as_mut().unwrap().pcm.as_mut().unwrap();
+        pcm.jitter.truncate(PLAYOUT_DRAIN);
+        pcm.jitter.make_contiguous().fill(0);
+        pcm.priming = false;
+        receive(&mut eng, arrival, 1, 12, &frames[2]);
+        eng.handle_input(first_tick, Input::Timeout);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 3);
+        assert_eq!(eng.jitter_len(), 0);
+        eng.handle_input(40, Input::Timeout);
+        assert_eq!(
+            eng.media_stats().audio_frames_decoded,
+            6,
+            "arrival {arrival}, first tick {first_tick}"
+        );
+        assert_eq!(eng.jitter_len(), 960 - PLAYOUT_DRAIN);
+        assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    }
+}
