@@ -1,7 +1,9 @@
 //! Direct-call PCM playout. RTP reception observes arrival order, while the
 //! predictive decoder consumes each stream in sequence order.
 use super::{AudioCodec, Millis, PLAYOUT_DRAIN, PLAYOUT_MS};
+use crate::voip::codec_probe::SpeechTiming;
 use crate::voip::rtp::RtpHeader;
+use crate::voip::{audio::opus_toc_from_mlow, opus_packet::shape_with_toc};
 use std::collections::VecDeque;
 
 const HOLD_MS: Millis = 2 * PLAYOUT_MS;
@@ -42,6 +44,73 @@ pub(super) struct Release {
     speech: Option<u16>,
 }
 
+impl Release {
+    // Giving up on a repair early only helps if this tick can actually
+    // start playback. A short packet can still leave the queue priming.
+    pub fn check_priming(
+        &mut self,
+        pcm: &super::PcmAudioState,
+        format: super::AudioFormat,
+        foreign: bool,
+    ) {
+        let (Some(end), Some(cursor)) = (self.before_underrun, &pcm.order.last) else {
+            return;
+        };
+        if !pcm.priming
+            || pcm.priming_ticks >= super::MAX_PRIME_TICKS
+            || pcm.jitter.len() >= super::playout_bounds(pcm.packet_samps).0
+        {
+            return;
+        }
+        let mut queued = pcm.jitter.len();
+        let mut samples = pcm.packet_samps;
+        let mut next = cursor.sequence.wrapping_add(1);
+        for packet in &pcm.order.held {
+            let seq = packet.header.sequence_number;
+            if seq.wrapping_sub(end) as i16 > 0 {
+                while next != seq {
+                    let offset = next.wrapping_sub(cursor.sequence.wrapping_add(1));
+                    if !matches!(cursor.skipped.get(usize::from(offset)), Some(Some(_))) {
+                        self.before_underrun = None;
+                        return;
+                    }
+                    next = next.wrapping_add(1);
+                }
+            }
+            next = seq.wrapping_add(1);
+            if let Payload::Speech(bytes) = &packet.payload {
+                let pt = packet.header.payload_type;
+                let declared = match format.inbound_codec(pt, bytes) {
+                    AudioCodec::Mlow => super::mlow::MlowDecoder::packet_samples(
+                        bytes,
+                        pt == super::RTP_PAYLOAD_TYPE_MLOW_RED,
+                    ),
+                    AudioCodec::Opus if foreign => {
+                        let shape = if format.payload_is_mlow_escape(bytes) {
+                            opus_toc_from_mlow(bytes)
+                                .ok()
+                                .and_then(|toc| shape_with_toc(toc, &bytes[1..]))
+                        } else {
+                            crate::voip::opus_packet_shape(bytes)
+                        };
+                        shape
+                            .and_then(|s| s.total_samples(format.sample_rate))
+                            .map(|n| n as usize)
+                    }
+                    AudioCodec::Opus => None,
+                };
+                let Some(n) = declared else { continue };
+                samples = n;
+            }
+            queued += samples;
+            if queued >= super::playout_bounds(samples).0 {
+                return;
+            }
+        }
+        self.before_underrun = None;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Order {
     last: Option<Cursor>,
@@ -57,46 +126,17 @@ struct Retired {
 }
 
 struct Cursor {
-    ssrc: u32,
+    timing: SpeechTiming,
     sequence: u16,
-    // A skipped slot contributes to codec cadence but cannot make an
-    // earlier, still-recoverable speech packet too late to decode.
-    media_timestamp: u32,
-    cadence: Cadence,
     latest_arrival: Millis,
     skipped: VecDeque<Option<u32>>,
-}
-
-// A padding run can repeat the timestamp of the following speech. Keep
-// the two latest distinct timestamps so the shared one never hides a step.
-struct Cadence {
-    previous: u32,
-    latest: u32,
-}
-
-impl Cadence {
-    fn new(timestamp: u32) -> Self {
-        Self {
-            previous: timestamp,
-            latest: timestamp,
-        }
-    }
-
-    fn observe(&mut self, timestamp: u32) {
-        if timestamp.wrapping_sub(self.latest) as i32 > 0 {
-            self.previous = self.latest;
-            self.latest = timestamp;
-        }
-    }
 }
 
 impl Cursor {
     fn new(header: RtpHeader, arrived: Millis) -> Self {
         Self {
-            ssrc: header.ssrc,
             sequence: header.sequence_number,
-            media_timestamp: header.timestamp,
-            cadence: Cadence::new(header.timestamp),
+            timing: SpeechTiming::new(header.ssrc, header.timestamp),
             latest_arrival: arrived,
             skipped: VecDeque::new(),
         }
@@ -110,7 +150,7 @@ impl Cursor {
                 .drain(..distance.min(self.skipped.len()))
                 .flatten()
             {
-                self.cadence.observe(timestamp);
+                self.timing.skip(timestamp);
             }
         }
         self.sequence = sequence;
@@ -127,7 +167,7 @@ impl Cursor {
         }
         if offset == 0 && self.skipped.is_empty() {
             self.sequence = header.sequence_number;
-            self.cadence.observe(header.timestamp);
+            self.timing.skip(header.timestamp);
             return;
         }
         if self.skipped.len() <= offset {
@@ -140,7 +180,7 @@ impl Cursor {
     fn skip_contiguous(&mut self) {
         while let Some(Some(timestamp)) = self.skipped.front().copied() {
             self.sequence = self.sequence.wrapping_add(1);
-            self.cadence.observe(timestamp);
+            self.timing.skip(timestamp);
             self.skipped.pop_front();
         }
     }
@@ -177,10 +217,9 @@ impl Order {
 
     pub fn accepts_repair(&self, header: RtpHeader, payload: &[u8]) -> bool {
         self.last.as_ref().is_none_or(|last| {
-            last.ssrc != header.ssrc
+            last.timing.ssrc != header.ssrc
                 || ((header.sequence_number.wrapping_sub(last.sequence) as i16) > 0
-                    && (payload.is_empty()
-                        || (header.timestamp.wrapping_sub(last.media_timestamp) as i32) > 0))
+                    && (payload.is_empty() || last.timing.precedes(header.timestamp)))
         })
     }
 
@@ -199,7 +238,9 @@ impl Order {
     }
 
     pub fn changes_source(&self, ssrc: u32) -> bool {
-        self.last.as_ref().is_some_and(|last| last.ssrc != ssrc)
+        self.last
+            .as_ref()
+            .is_some_and(|last| last.timing.ssrc != ssrc)
     }
 
     pub fn switch_source(
@@ -231,7 +272,7 @@ impl Order {
             self.retired.remove(0);
         }
         self.retired.push(Retired {
-            ssrc: last.ssrc,
+            ssrc: last.timing.ssrc,
             sequence: self
                 .held
                 .back()
@@ -263,7 +304,7 @@ impl Order {
                 .filter(|p| matches!(p, Payload::Speech(_)))
                 .map(packet);
         };
-        if last.ssrc != h.ssrc {
+        if last.timing.ssrc != h.ssrc {
             return None;
         }
         let delta = h.sequence_number.wrapping_sub(last.sequence) as i16;
@@ -360,22 +401,25 @@ impl Order {
         {
             return self.held.pop_front();
         }
-        if let Some(arrival) = release.arrival.take() {
-            let speech = matches!(arrival.payload, Some(Payload::Speech(_)));
-            if let Some(packet) = self.offer(arrival, now, codec, stats) {
-                return Some(packet);
-            }
-            // Loss markers retain no payload. They must neither displace
-            // speech nor disappear before the decoder accounts for them.
-            if speech && self.held.len() >= MAX_HELD_SPEECH {
-                release.due = self
-                    .held
-                    .iter()
-                    .rev()
-                    .filter(|p| matches!(p.payload, Payload::Speech(_)))
-                    .nth(MAX_HELD_SPEECH - 1)
-                    .map(|p| p.header.sequence_number);
-            }
+        let speech = matches!(
+            release.arrival.as_ref().and_then(|a| a.payload.as_ref()),
+            Some(Payload::Speech(_))
+        );
+        if let Some(arrival) = release.arrival.take()
+            && let Some(packet) = self.offer(arrival, now, codec, stats)
+        {
+            return Some(packet);
+        }
+        // Loss markers retain no payload. They must neither displace
+        // speech nor disappear before the decoder accounts for them.
+        if speech && self.held.len() >= MAX_HELD_SPEECH {
+            release.due = self
+                .held
+                .iter()
+                .rev()
+                .filter(|p| matches!(p.payload, Payload::Speech(_)))
+                .nth(MAX_HELD_SPEECH - 1)
+                .map(|p| p.header.sequence_number);
         }
         let seq = self.held.front()?.header.sequence_number;
         let next = self.last.as_ref()?.sequence.wrapping_add(1);
@@ -392,37 +436,34 @@ impl Order {
         None
     }
 
-    pub fn commit(&mut self, packet: &Packet) -> Option<u32> {
+    pub fn commit(&mut self, packet: &Packet, format: super::AudioFormat) -> Option<u32> {
         let Packet {
             header, arrived, ..
         } = *packet;
         self.returning = None;
-        let Some(last) = self.last.as_mut().filter(|last| last.ssrc == header.ssrc) else {
+        let Some(last) = self
+            .last
+            .as_mut()
+            .filter(|last| last.timing.ssrc == header.ssrc)
+        else {
             self.last = Some(Cursor::new(header, arrived));
             return None;
         };
         last.advance(header.sequence_number);
-        let media_span = header.timestamp.wrapping_sub(last.media_timestamp);
-        let previous = if last.cadence.latest == header.timestamp {
-            last.cadence.previous
-        } else {
-            last.cadence.latest
+        let span = match packet.payload {
+            Payload::Speech(_) => last.timing.speech(
+                header.timestamp,
+                format.rtp_timestamp_step,
+                format.rtp_clock_rate,
+            ),
+            Payload::OpusLoss => {
+                last.timing.skip(header.timestamp);
+                None
+            }
         };
-        let slot_span = header.timestamp.wrapping_sub(previous);
-        let span = if slot_span > 0 && slot_span < media_span {
-            slot_span
-        } else {
-            media_span
-        };
-        if matches!(packet.payload, Payload::Speech(_)) {
-            last.media_timestamp = header.timestamp;
-            last.cadence = Cadence::new(header.timestamp);
-        } else {
-            last.cadence.observe(header.timestamp);
-        }
         last.latest_arrival = last.latest_arrival.max(arrived);
         last.skip_contiguous();
-        (media_span as i32 > 0 && span <= 16_000).then_some(span)
+        span
     }
 }
 

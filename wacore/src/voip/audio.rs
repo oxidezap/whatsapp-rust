@@ -194,6 +194,12 @@ pub fn packetize_opus_for_mlow(packet: &mut Vec<u8>) -> Result<(), OpusMlowPacke
 
 /// Restore the RFC Opus TOC before passing an escaped MLOW payload to a stock Opus decoder.
 pub fn depacketize_opus_from_mlow(packet: &mut [u8]) -> Result<(), OpusMlowPacketError> {
+    let toc = opus_toc_from_mlow(packet)?;
+    packet[0] = toc;
+    Ok(())
+}
+
+pub(super) fn opus_toc_from_mlow(packet: &[u8]) -> Result<u8, OpusMlowPacketError> {
     let Some(&toc) = packet.first() else {
         return Err(OpusMlowPacketError::Empty);
     };
@@ -212,8 +218,7 @@ pub fn depacketize_opus_from_mlow(packet: &mut [u8]) -> Result<(), OpusMlowPacke
 
     let config = 16 + ((toc >> 2) & 0x0F);
     let stereo = (toc >> 1) & 1;
-    packet[0] = config << 3 | stereo << 2 | if multiple { 3 } else { 0 };
-    Ok(())
+    Ok(config << 3 | stereo << 2 | if multiple { 3 } else { 0 })
 }
 
 fn valid_two_frame_vbr_body(body: &[u8]) -> bool {

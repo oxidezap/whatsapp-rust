@@ -30,6 +30,59 @@ use super::opus_packet::opus_packet_shape;
 /// plausible explanation.
 const AGREEING_PACKETS_TO_SWITCH: u8 = 3;
 
+/// Direct audio follows the speech handed to the decoder or encoded sink.
+/// RTCP can run ahead of both when the peer sends padding.
+pub(super) struct SpeechTiming {
+    pub ssrc: u32,
+    timestamp: u32,
+    previous: u32,
+    latest: u32,
+}
+
+impl SpeechTiming {
+    pub fn new(ssrc: u32, timestamp: u32) -> Self {
+        Self {
+            ssrc,
+            timestamp,
+            previous: timestamp,
+            latest: timestamp,
+        }
+    }
+
+    pub fn precedes(&self, timestamp: u32) -> bool {
+        timestamp.wrapping_sub(self.timestamp) as i32 > 0
+    }
+
+    pub fn skip(&mut self, timestamp: u32) {
+        if timestamp.wrapping_sub(self.latest) as i32 > 0 {
+            self.previous = self.latest;
+            self.latest = timestamp;
+        }
+    }
+
+    pub fn speech(&mut self, timestamp: u32, step: u32, rate: u32) -> Option<u32> {
+        if !self.precedes(timestamp) {
+            return None;
+        }
+        // Speech at the negotiated cadence is conclusive. Otherwise padding
+        // can account for a missing interval, including a repeated timestamp.
+        let media = timestamp.wrapping_sub(self.timestamp);
+        let previous = if self.latest == timestamp {
+            self.previous
+        } else {
+            self.latest
+        };
+        let slot = timestamp.wrapping_sub(previous);
+        *self = Self::new(self.ssrc, timestamp);
+        let span = if media != step && slot > 0 && slot < media {
+            slot
+        } else {
+            media
+        };
+        (span <= rate).then_some(span)
+    }
+}
+
 /// Watches inbound payloads for evidence the peer negotiated one grammar and is sending another.
 #[derive(Debug, Default)]
 pub(crate) struct InboundCodecProbe {

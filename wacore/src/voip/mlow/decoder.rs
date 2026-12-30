@@ -42,6 +42,11 @@ fn silence_samps(declared: usize) -> usize {
     declared.clamp(1, MAX_PACKET_SAMPS)
 }
 
+fn declared_samples(frame: &[u8]) -> usize {
+    let ms = frame.first().map_or(0, |&b| parse_mlow_toc(b).frame_ms);
+    silence_samps((OUTPUT_SAMPLES_PER_MS * ms.max(0)) as usize)
+}
+
 /// Internal 20 ms frames chained inside one packet, or `None` for a duration this decoder cannot
 /// run. A packet is not a single unit of decode: the reference derives the loop count from the
 /// declared duration while the geometry inside each iteration stays fixed, so 20/60/120 ms differ
@@ -156,6 +161,24 @@ impl MlowDecoder {
         self.last_packet_samps
     }
 
+    /// Inspect a held packet without advancing the speech predictor.
+    pub(crate) fn packet_samples(payload: &[u8], red: bool) -> Option<usize> {
+        let main = if red {
+            depack_split_red(payload).ok()?.data
+        } else {
+            payload
+        };
+        if !is_multiframe(main) {
+            return (!main.is_empty()).then(|| declared_samples(main));
+        }
+        let total = split_multiframe(main)
+            .ok()?
+            .into_iter()
+            .map(declared_samples)
+            .sum();
+        (1..=MAX_PACKET_SAMPS).contains(&total).then_some(total)
+    }
+
     /// Take what the last [`MlowDecoder::decode`] did, clearing it.
     ///
     /// Cleared on read so a caller that forgets to drain cannot silently accumulate one packet's
@@ -236,11 +259,7 @@ impl MlowDecoder {
         // more than the format allows is malformed as a whole, and half-decoding it would leave the
         // predictor advanced by frames the peer never meant as one packet. The shipped client
         // applies the same 120 ms ceiling when it totals an envelope.
-        let mut declared = 0usize;
-        for frame in &frames {
-            let ms = frame.first().map_or(0, |&b| parse_mlow_toc(b).frame_ms);
-            declared += silence_samps((16 * ms.max(0)) as usize);
-        }
+        let declared: usize = frames.iter().map(|frame| declared_samples(frame)).sum();
         if declared == 0 || declared > MAX_PACKET_SAMPS {
             self.malformed += 1;
             if self.malformed == 1 || self.malformed.is_multiple_of(100) {
@@ -742,6 +761,10 @@ mod tests {
         let mut decoder = MlowDecoder::new();
         let pcm = decoder.decode(&envelope);
         let report = decoder.take_frame_report();
+        assert_eq!(
+            MlowDecoder::packet_samples(&envelope, false),
+            Some(pcm.len())
+        );
         assert_eq!(
             report.decoded, 6,
             "two 60 ms blocks are six internal frames"
@@ -1491,6 +1514,7 @@ mod tests {
         let mut red_dec = MlowDecoder::new();
         red_dec.set_redundancy(1);
         let red_out = red_dec.decode(&env);
+        assert_eq!(MlowDecoder::packet_samples(&env, true), Some(red_out.len()));
 
         assert_eq!(
             red_out, bare_out,

@@ -88,6 +88,10 @@ const MAX_FRAME_BYTES: usize = 1275;
 #[must_use]
 pub fn opus_packet_shape(payload: &[u8]) -> Option<OpusPacketShape> {
     let (&toc, rest) = payload.split_first()?;
+    shape_with_toc(toc, rest)
+}
+
+pub(super) fn shape_with_toc(toc: u8, rest: &[u8]) -> Option<OpusPacketShape> {
     let config = toc >> 3;
     let stereo = toc & 0x04 != 0;
     let (mode, bandwidth, frame_duration_us) = decode_config(config);

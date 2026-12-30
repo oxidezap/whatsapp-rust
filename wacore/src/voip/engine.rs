@@ -23,7 +23,7 @@ use super::audio::{
     AudioCodec, AudioConfig, AudioFormat, AudioIo, AudioRtpProfile, EncodedAudioFrame,
     ForeignAudioCodec, ForeignAudioCodecFactory, depacketize_opus_from_mlow,
 };
-use super::codec_probe::InboundCodecProbe;
+use super::codec_probe::{InboundCodecProbe, SpeechTiming};
 use super::demux::{RelayPacketKind, classify_relay_packet, unwrap_group_forwarding_packet};
 use super::group_audio::ParticipantAudioMixer;
 use super::group_media::{
@@ -143,11 +143,10 @@ fn playout_bounds(packet_samps: usize) -> (usize, usize) {
     (target, PLAYOUT_CAP.max(target + PLAYOUT_HEADROOM))
 }
 
+#[cfg(feature = "voip-mlow")]
 fn playout_required(priming: bool, ticks: u32, packet_samps: usize) -> usize {
-    if !priming {
+    if !priming || ticks >= MAX_PRIME_TICKS {
         PLAYOUT_DRAIN
-    } else if ticks >= MAX_PRIME_TICKS {
-        1
     } else {
         playout_bounds(packet_samps).0
     }
@@ -724,6 +723,7 @@ struct MediaState {
     /// SSRC and no timestamp continuity, which is why this is a field rather than a reconfiguration.
     active_format: AudioFormat,
     audio_reception: RtpReceptionStats,
+    immediate_speech: Option<SpeechTiming>,
     /// Retained so the caller can re-derive the recv keys once the answering device is known (the
     /// callee's `<accept>` carries its device LID). See [`CallEngine::rekey_recv`].
     call_key: CallKey,
@@ -816,9 +816,10 @@ impl MediaState {
             return pcm.order.accepts_repair(header, payload);
         }
         payload.is_empty()
-            || !self
-                .audio_reception
-                .is_at_or_before_latest_timestamp(header.ssrc, header.timestamp)
+            || self
+                .immediate_speech
+                .as_ref()
+                .is_none_or(|last| last.ssrc != header.ssrc || last.precedes(header.timestamp))
     }
 
     fn conceal_opus(&mut self, samples: usize, stats: &mut CallMediaStats) {
@@ -861,17 +862,6 @@ impl PcmAudioState {
     // Prefer losing replacement samples to erasing speech that arrived
     // before a burst of losses. Compact interleaved runs in one pass.
     fn discard_samples(&mut self, count: usize) {
-        if let Some(tail) = self.concealment.last_mut()
-            && tail.end == self.jitter.len()
-            && count <= tail.len()
-        {
-            tail.end -= count;
-            self.jitter.truncate(tail.end);
-            if tail.start == tail.end {
-                self.concealment.pop();
-            }
-            return;
-        }
         let mut removed = 0;
         if !self.concealment.is_empty() {
             let audio = self.jitter.make_contiguous();
@@ -1574,6 +1564,7 @@ impl CallEngine {
                 audio: config.audio,
                 active_format: config.audio.format,
                 audio_reception: RtpReceptionStats::new(ReceptionConfig::default()),
+                immediate_speech: None,
                 call_key: config.call_key.clone(),
                 self_lid: config.self_lid.clone(),
                 recv_peer_lid: config.peer_lid.clone(),
@@ -2398,6 +2389,7 @@ impl CallEngine {
             return false;
         }
         m.codec_probe.stream_restarted();
+        m.immediate_speech = None;
         // The video recv keys derive from the same participant id and go stale together with the
         // audio ones; a video plane enabled after this rekey must also start from the new LID.
         if m.recv_peer_lid != answering_peer_lid {
@@ -4331,7 +4323,10 @@ impl CallEngine {
             // has authenticated lands here too -- see `sframe_authenticated`.
             Some(SframeIn::AuthFailed | SframeIn::Plaintext) | None => payload,
         };
-        let restart_probe = m.audio_reception.ssrc() != Some(header.ssrc);
+        let restart_probe = !encoded.is_empty()
+            && m.immediate_speech
+                .as_ref()
+                .is_some_and(|last| last.ssrc != header.ssrc);
         #[cfg(feature = "voip-mlow")]
         let mut direct_pcm = m.pcm.as_mut().filter(|_| self.group.is_none());
         #[cfg(feature = "voip-mlow")]
@@ -4385,19 +4380,39 @@ impl CallEngine {
             );
             return;
         }
+        let timing = m
+            .immediate_speech
+            .as_mut()
+            .filter(|last| last.ssrc == header.ssrc);
         if encoded.is_empty() {
+            if let Some(last) = timing {
+                last.skip(header.timestamp);
+            }
             return;
         }
-        let span = m.audio_reception.frame_span();
+        let span = if let Some(last) = timing {
+            last.speech(
+                header.timestamp,
+                m.audio.format.rtp_timestamp_step,
+                m.audio.format.rtp_clock_rate,
+            )
+        } else {
+            m.immediate_speech = Some(SpeechTiming::new(header.ssrc, header.timestamp));
+            None
+        };
         self.decode_audio(header, encoded, unauthenticated, span);
     }
 
     #[cfg(feature = "voip-mlow")]
     fn release_audio(&mut self, now: Millis, wake: playout::Wake) {
-        let Some(pcm) = self.media.as_mut().and_then(|m| m.pcm.as_mut()) else {
+        let Some(media) = self.media.as_mut() else {
+            return;
+        };
+        let Some(pcm) = media.pcm.as_mut() else {
             return;
         };
         let mut release = pcm.order.begin(now, wake, &mut self.media_stats);
+        release.check_priming(pcm, media.active_format, media.foreign_audio.is_some());
         for _ in 0..playout::RELEASE_BUDGET {
             let Some(media) = self.media.as_mut() else {
                 return;
@@ -4415,7 +4430,7 @@ impl CallEngine {
             ) else {
                 return;
             };
-            let span = pcm.order.commit(&frame);
+            let span = pcm.order.commit(&frame, media.audio.format);
             match frame.payload {
                 playout::Payload::Speech(bytes) => {
                     self.decode_audio(frame.header, bytes, false, span)
@@ -5444,7 +5459,11 @@ fn drain_playout(
         jitter.drain(..drop_n);
     }
     if *priming {
-        if jitter.len() >= playout_required(*priming, *priming_ticks, packet_samps) {
+        // On timeout a partial block is preferable to waiting for a peer
+        // that went silent. The reorder path still tries to fill the block.
+        if jitter.len() >= playout_bounds(packet_samps).0
+            || (*priming_ticks >= MAX_PRIME_TICKS && !jitter.is_empty())
+        {
             *priming = false;
             *priming_ticks = 0;
         } else {
