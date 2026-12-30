@@ -170,8 +170,27 @@ fn priming_follows_an_opus_switch_across_another_gap() {
     assert_eq!(eng.jitter_len(), 2 * 960 - PLAYOUT_DRAIN);
 }
 
-#[test]
-fn a_rejected_opus_decision_cannot_consume_an_earlier_repair() {
+fn hold_opus_decision(eng: &mut CallEngine, tick: Millis, next: Option<u16>) -> Millis {
+    for seq in 1..=3 {
+        receive(eng, 0, peer_audio_ssrc(), seq, AMBIGUOUS);
+    }
+    for elapsed in 1..tick {
+        eng.handle_input(elapsed * PLAYOUT_MS, Input::Timeout);
+    }
+    let now = tick * PLAYOUT_MS;
+    let mut deciding = plain_peer_audio(120, 5, CELT);
+    deciding[4..8].copy_from_slice(&(4 * SAMPLES).to_be_bytes());
+    eng.on_piggybacked_audio(now - 1, &deciding);
+    eng.handle_input(now, Input::Timeout);
+    if let Some(seq) = next {
+        receive(eng, now + 2, peer_audio_ssrc(), seq, CELT);
+    }
+    let _ = drain(eng);
+    eng.handle_input(now + PLAYOUT_MS, Input::Timeout);
+    now + PLAYOUT_MS
+}
+
+fn rejecting_engine() -> CallEngine {
     use crate::voip::audio::ForeignCodecError;
 
     struct RejectFirst(usize);
@@ -195,30 +214,43 @@ fn a_rejected_opus_decision_cannot_consume_an_earlier_repair() {
         }
     }
 
-    for (next, tick) in [(7, 9), (7, 11), (6, 11)] {
-        let mut eng = allocated_engine().with_foreign_audio_codec(Box::new(RejectFirst(0)));
-        for seq in 1..=3 {
-            receive(&mut eng, 0, peer_audio_ssrc(), seq, AMBIGUOUS);
+    allocated_engine().with_foreign_audio_codec(Box::new(RejectFirst(0)))
+}
+
+#[test]
+fn a_codec_correction_keeps_playing_when_another_packet_covers_the_tick() {
+    for next in [6, 7] {
+        for (mut eng, decoded) in [(opus_engine(), 2), (rejecting_engine(), 1)] {
+            assert_eq!(hold_opus_decision(&mut eng, 9, Some(next)), 200);
+            assert!(
+                drain(&mut eng).0.iter().any(
+                    |o| matches!(o, Output::Playout(block) if block == &[1234; PLAYOUT_DRAIN])
+                )
+            );
+            assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+            assert_eq!(eng.jitter_len(), decoded * 960 - PLAYOUT_DRAIN);
+            assert_eq!(eng.media_stats().foreign_frames_decoded, decoded as u32);
         }
-        for elapsed in 1..tick {
-            eng.handle_input(elapsed * PLAYOUT_MS, Input::Timeout);
-        }
-        let now = tick * PLAYOUT_MS;
-        let mut deciding = plain_peer_audio(120, 5, CELT);
-        deciding[4..8].copy_from_slice(&(4 * SAMPLES).to_be_bytes());
-        eng.on_piggybacked_audio(now - 1, &deciding);
-        eng.handle_input(now, Input::Timeout);
-        receive(&mut eng, now + 2, peer_audio_ssrc(), next, CELT);
-        eng.handle_input(now + 20, Input::Timeout);
+    }
+}
+
+#[test]
+fn a_rejected_opus_decision_cannot_consume_an_earlier_repair() {
+    for (next, tick) in [(None, 9), (Some(7), 11), (Some(6), 11)] {
+        let mut eng = rejecting_engine();
+        let now = hold_opus_decision(&mut eng, tick, next);
         assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
         assert_eq!(eng.media_stats().audio_frames_concealed, 3);
         assert_eq!(eng.jitter_len(), 0);
         let speech = mlow_tone_frames(1);
-        eng.on_recovered_audio(now + 25, &plain_peer_audio(120, 4, &speech[0]));
+        eng.on_recovered_audio(now + 5, &plain_peer_audio(120, 4, &speech[0]));
         assert_eq!(eng.media_stats().audio_frames_decoded, 3);
         assert_eq!(eng.media_stats().audio_frames_concealed, 4);
         assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
-        eng.handle_input(now + 40, Input::Timeout);
+        if next.is_none() {
+            receive(&mut eng, now + 6, peer_audio_ssrc(), 6, CELT);
+        }
+        eng.handle_input(now + PLAYOUT_MS, Input::Timeout);
         assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
     }
 }

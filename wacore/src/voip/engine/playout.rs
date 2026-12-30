@@ -59,7 +59,7 @@ impl Release {
         let (Some(_), Some(cursor)) = (self.before_underrun, &pcm.order.last) else {
             return;
         };
-        let mut priming = pcm.priming;
+        let priming = pcm.priming;
         let mut ticks = pcm.priming_ticks;
         let mut samples = pcm.packet_samps;
         let mut queued = pcm.jitter.len();
@@ -161,7 +161,6 @@ impl Release {
                         format = target;
                         queued = retained;
                         if queued == 0 {
-                            priming = true;
                             ticks = 0;
                         }
                         continue;

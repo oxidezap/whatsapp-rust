@@ -894,6 +894,7 @@ impl PcmAudioState {
         if self.jitter.len() > self.playout_cap {
             let drop_n = self.jitter.len() - self.playout_cap;
             self.discard_samples(drop_n);
+            // Distinguish audio lost to the latency limit from a decode failure.
             stats.playout_trimmed_samples =
                 stats.playout_trimmed_samples.saturating_add(drop_n as u32);
         }
@@ -912,6 +913,8 @@ impl PcmAudioState {
             return frame;
         }
         let before = self.jitter.len();
+        // The cap shrinks once per arriving packet. Stepping it again on
+        // each speaker tick would trim a long packet several times.
         let frame = drain_playout(
             &mut self.jitter,
             &mut self.priming,
@@ -3294,7 +3297,8 @@ impl CallEngine {
             if source == CodecDecisionSource::Content && !pcm.concealment.is_empty() {
                 pcm.discard_samples(pcm.concealment.iter().map(|range| range.len()).sum());
                 if pcm.jitter.is_empty() {
-                    pcm.priming = true;
+                    // More packets can follow in this batch. Only the speaker
+                    // tick can tell whether playback actually ran dry.
                     pcm.priming_ticks = 0;
                 }
             }
