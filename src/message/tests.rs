@@ -869,7 +869,12 @@ async fn status_processing_failure_respects_envelope_nack_guard() {
                     .attr("id", "STATUS-NACK-GUARD")
                     .attr("type", kind)
                     .attr("t", wacore::time::now_secs().to_string())
-                    .children([enc.build()])
+                    .children([
+                        NodeBuilder::new("meta")
+                            .attr("decrypt-fail", "hide")
+                            .build(),
+                        enc.build(),
+                    ])
                     .build(),
             ))
             .await;
@@ -17477,48 +17482,54 @@ async fn failing_msmsg_with_custom_sibling_does_not_emit_bot_placeholder() {
     assert!(bot_placeholders(&collector).is_empty());
 }
 
-/// A bot reply that cannot be opened keeps the hide its `<enc>` asked for.
+/// Placeholder visibility follows the selected ciphertext before stanza metadata.
 #[tokio::test]
 async fn msmsg_without_stored_secret_keeps_hide_mode() {
-    let (client, transport) = capturing_client("msmsg_nosecret_hide").await;
-    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
-    client.subscribe_handler(collector.clone()).detach();
+    use DecryptFailMode::{Hide, Show};
+    for (bot_reply_id, on_enc, on_meta, expected) in [
+        ("BOT_HIDE_ENC", Some("hide"), None, Hide),
+        ("BOT_HIDE_META", None, Some("hide"), Hide),
+        ("BOT_EMPTY_ENC", Some(""), Some("hide"), Hide),
+        ("BOT_ENC_OVERRIDES_META", Some("hide"), Some("show"), Hide),
+        ("BOT_UNKNOWN_ENC", Some("other"), Some("hide"), Show),
+        ("BOT_SHOW_ENC", Some("show"), Some("hide"), Show),
+    ] {
+        let (client, transport) = capturing_client(bot_reply_id).await;
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
 
-    let bot_reply_id = "BOT_REPLY_NS_HIDE";
-    let our_pn = "5511000000001@s.whatsapp.net";
-    let ms_msg_proto = encode_message_secret_message(&[0u8; 12], &[0u8; 32]);
-    let node = NodeBuilder::new("message")
-        .attr("from", "867051314767696@bot")
-        .attr("id", bot_reply_id)
-        .attr("type", "text")
-        .children([
-            NodeBuilder::new("meta")
-                .attr("target_id", "OUTBOUND_NS_HIDE")
-                .attr("target_sender_jid", our_pn)
-                .build(),
-            NodeBuilder::new("enc")
-                .attr("type", "msmsg")
-                .attr("v", "2")
-                .attr("decrypt-fail", "hide")
-                .bytes(ms_msg_proto)
-                .build(),
-        ])
-        .build();
-    client
-        .clone()
-        .handle_incoming_message(node_to_arc(node))
-        .await;
+        let mark = |mode: Option<&'static str>| mode.map(|mode| ("decrypt-fail", mode));
+        let meta = NodeBuilder::new("meta")
+            .attr("target_id", "OUTBOUND_NS_HIDE")
+            .attr("target_sender_jid", "5511000000001@s.whatsapp.net")
+            .attrs(mark(on_meta));
+        let enc = NodeBuilder::new("enc")
+            .attr("type", "msmsg")
+            .attr("v", "2")
+            .attrs(mark(on_enc))
+            .bytes(encode_message_secret_message(&[0u8; 12], &[0u8; 32]));
+        let node = NodeBuilder::new("message")
+            .attr("from", "867051314767696@bot")
+            .attr("id", bot_reply_id)
+            .attr("type", "text")
+            .children([meta.build(), enc.build()])
+            .build();
+        client
+            .clone()
+            .handle_incoming_message(node_to_arc(node))
+            .await;
 
-    assert_eq!(message_nack_code(&transport, bot_reply_id).await, Some(495));
-    assert_eq!(
-        bot_placeholders(&collector),
-        [(
-            bot_reply_id.to_owned(),
-            false,
-            crate::types::events::UnavailableType::Bot,
-            DecryptFailMode::Hide,
-        )]
-    );
+        assert_eq!(message_nack_code(&transport, bot_reply_id).await, Some(495));
+        assert_eq!(
+            bot_placeholders(&collector),
+            [(
+                bot_reply_id.to_owned(),
+                false,
+                crate::types::events::UnavailableType::Bot,
+                expected,
+            )]
+        );
+    }
 }
 
 /// Tampered ciphertext → GCM tag fails → nack 495.

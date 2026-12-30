@@ -42,6 +42,7 @@ mod smpl_signal_mode;
 mod smpl_synth;
 mod smpl_tables_blob;
 mod smpl_vad;
+mod swb;
 mod toc;
 
 /// Per-stage bench surface (see `analysis::stage_bench`). Reachable only so the in-tree benchmark
@@ -52,3 +53,4 @@ mod toc;
 pub use analysis::stage_bench;
 pub use decoder::{MlowDecoder, MlowFrameReport};
 pub use encode::{MlowEncoder, MlowError};
+pub use swb::{MlowPcmFrame, MlowSwbBackend, MlowSwbDecoder};

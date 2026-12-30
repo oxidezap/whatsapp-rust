@@ -31,7 +31,7 @@ const OUTPUT_SAMPLES_PER_MS: i32 = 16;
 /// it an envelope of eighteen sub-frames turns a few hundred bytes into tens of thousands of
 /// samples, and the jitter buffer on the other side of this function has no way to tell that
 /// expansion from real audio.
-const MAX_PACKET_SAMPS: usize = 1920;
+pub(super) const MAX_PACKET_SAMPS: usize = 1920;
 
 /// Samples a frame that produced no audio should occupy.
 ///
@@ -195,18 +195,8 @@ impl MlowDecoder {
         }
         if self.redundancy > 0 {
             return match depack_split_red(payload) {
-                // the main (current) frame is last; its slice borrows `payload`, not `self`, so it
-                // can drive the decode directly (no copy).
-                //
-                // Through `decode_inner`, not `decode_frame`: a redundancy wrapper is chosen by the
-                // payload type, and nothing stops the frame inside it from being a multiframe
-                // envelope. Going straight to `decode_frame` would read that envelope's indicator
-                // as a SID and answer comfort noise -- the same total silence this triage exists to
-                // prevent, just reached through the RED payload type instead of the bare one.
-                Ok(frames) => match frames.last() {
-                    Some(main) => self.decode_inner(main.data),
-                    None => self.decode_frame(&[]),
-                },
+                // SplitRed can wrap a multiframe envelope, whose indicator resembles a SID.
+                Ok(main) => self.decode_inner(main.data),
                 Err(e) => {
                     log::warn!("mlow RED depacketization failed: {e:?}");
                     self.report.concealed = self.report.concealed.saturating_add(1);
