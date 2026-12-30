@@ -586,7 +586,7 @@ pub struct MediaStats {
     #[cfg(feature = "voip-mlow")]
     #[builder(default)]
     pub playout_concealed_samples: u32,
-    /// Packets discarded before decoding by the direct MLow reorder queue.
+    /// Packets discarded before decoding by the direct PCM receiver.
     #[cfg(feature = "voip-mlow")]
     #[builder(default)]
     pub audio_reorder_dropped: u32,

@@ -3165,7 +3165,7 @@ impl CallEngine {
                 // A content verdict corrects the grammar of this same stream,
                 // including packets already waiting behind the deciding packet.
                 if source == CodecDecisionSource::Negotiated {
-                    pcm.order.discard_held(&mut self.media_stats);
+                    pcm.order.discard_for_switch(&mut self.media_stats);
                 }
                 pcm.continuation.clear();
                 pcm.decoder.reset();
@@ -4013,8 +4013,7 @@ impl CallEngine {
         }
         match m.pipe.unprotect_audio_checked(pkt) {
             Ok((header, payload)) => {
-                let payload_len = payload.len();
-                self.on_audio_rtp(now, header, payload, payload_len);
+                self.on_audio_rtp(now, header, payload);
             }
             Err(SrtpReceiveError::AuthenticationFailed) => {
                 self.media_stats.srtp_unprotect_failed =
@@ -4038,6 +4037,9 @@ impl CallEngine {
             .and_then(|m| m.video.as_mut())
             .map(|v| v.pipe.take_recovered_audio())
             .unwrap_or_default();
+        if recovered.is_empty() && carrier.is_none() {
+            return;
+        }
         for audio in recovered {
             if carrier
                 .and_then(parse_rtp_header)
@@ -4055,6 +4057,8 @@ impl CallEngine {
         if let Some(current) = carrier {
             self.on_piggybacked_audio(now, current);
         }
+        #[cfg(feature = "voip-mlow")]
+        self.finish_audio_batch(now);
     }
 
     /// A repair can fill an open gap until the decoder commits a later packet.
@@ -4066,7 +4070,7 @@ impl CallEngine {
             // Only committed decode order can tell whether a repair is too late.
             #[cfg(feature = "voip-mlow")]
             if let Some(pcm) = m.pcm.as_ref()
-                && m.active_format.codec == AudioCodec::Mlow
+                && self.group.is_none()
             {
                 if pcm.order.accepts_repair(header) {
                     self.on_piggybacked_audio(now, packet);
@@ -4150,18 +4154,38 @@ impl CallEngine {
             .media_stats
             .piggybacked_audio_received
             .saturating_add(1);
-        self.on_audio_rtp(now, header, payload.to_vec(), payload.len());
+        self.accept_audio_rtp(now, header, payload.to_vec());
+    }
+
+    fn on_audio_rtp(&mut self, now: Millis, header: crate::voip::rtp::RtpHeader, payload: Vec<u8>) {
+        self.accept_audio_rtp(now, header, payload);
+        #[cfg(feature = "voip-mlow")]
+        self.finish_audio_batch(now);
+    }
+
+    #[cfg(feature = "voip-mlow")]
+    fn finish_audio_batch(&mut self, now: Millis) {
+        // A repair can change the codec mid-batch. Release the remaining
+        // Opus backlog only after every repair has had a chance to fill it.
+        if self.group.is_none()
+            && let Some(m) = self.media.as_ref()
+            && m.active_format.codec == AudioCodec::Opus
+            && let Some(pcm) = m.pcm.as_ref()
+            && pcm.order.has_held()
+        {
+            self.release_audio(now, playout::Wake::BatchEnd);
+        }
     }
 
     /// The audio receive path from an authenticated, decrypted RTP packet onwards: reception
     /// statistics, SFrame, and the decoder the packet's codec selects.
-    fn on_audio_rtp(
+    fn accept_audio_rtp(
         &mut self,
         now: Millis,
         header: crate::voip::rtp::RtpHeader,
         payload: Vec<u8>,
-        payload_len: usize,
     ) {
+        let payload_len = payload.len();
         let Some(m) = self.media.as_mut() else {
             return;
         };
@@ -4194,31 +4218,33 @@ impl CallEngine {
         if encoded.is_empty() {
             self.health.on_padding_only_keepalive();
         }
+        let restart_probe = m.audio_reception.ssrc() != Some(header.ssrc);
         #[cfg(feature = "voip-mlow")]
         let mut direct_pcm = m.pcm.as_mut().filter(|_| self.group.is_none());
         #[cfg(feature = "voip-mlow")]
-        if let Some(pcm) = direct_pcm.as_deref_mut()
-            && m.active_format.codec == AudioCodec::Mlow
-            && pcm.order.changes_source(header.ssrc)
-            && !encoded.is_empty()
-        {
-            if unauthenticated
-                || !pcm.order.switch_source(
-                    header,
-                    now,
-                    pcm.packet_samps.div_ceil(16) as Millis,
-                    &mut self.media_stats,
-                )
-            {
-                return;
+        let restart_probe = match direct_pcm.as_deref_mut() {
+            Some(pcm) if pcm.order.changes_source(header.ssrc) && !encoded.is_empty() => {
+                if unauthenticated
+                    || !pcm.order.switch_source(
+                        header,
+                        now,
+                        pcm.packet_samps.div_ceil(16) as Millis,
+                        &mut self.media_stats,
+                    )
+                {
+                    return;
+                }
+                pcm.continuation.clear();
+                pcm.decoder.reset();
+                true
             }
-            pcm.continuation.clear();
-            pcm.decoder.reset();
-        }
+            Some(_) => false,
+            None => restart_probe,
+        };
         // A renumbered stream restarts the timestamp sequence, so differences across the change are
         // not comparable and the probe's streak has to start over. Its decision does not: a peer
         // must not be able to reopen the codec question by changing its SSRC.
-        if m.audio_reception.ssrc() != Some(header.ssrc) {
+        if restart_probe {
             m.codec_probe.stream_restarted();
         }
         m.audio_reception.observe(
@@ -4232,26 +4258,22 @@ impl CallEngine {
             .count_payload(header.ssrc, payload_len, now);
         #[cfg(feature = "voip-mlow")]
         if let Some(pcm) = direct_pcm {
-            if unauthenticated || encoded.is_empty() {
+            let first = if unauthenticated || encoded.is_empty() {
                 pcm.order.skip(header, now);
-                if m.active_format.codec == AudioCodec::Mlow {
-                    self.release_audio(now, playout::Wake::Arrival(None));
-                    return;
-                }
-            } else if m.active_format.codec == AudioCodec::Mlow {
-                let first = pcm.order.offer(
+                None
+            } else {
+                pcm.order.offer(
                     playout::Packet {
                         header,
                         encoded,
                         arrived: now,
                     },
+                    m.active_format.codec,
                     &mut self.media_stats,
-                );
-                self.release_audio(now, playout::Wake::Arrival(first));
-                return;
-            } else {
-                pcm.order.note_native(header, now);
-            }
+                )
+            };
+            self.release_audio(now, playout::Wake::Arrival(first));
+            return;
         }
         if encoded.is_empty() {
             return;

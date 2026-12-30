@@ -274,7 +274,7 @@ fn held_packets_are_bounded_and_do_not_cross_sources() {
             extension_word: None,
             video_extension: None,
         };
-        eng.on_audio_rtp(0, h, bytes.to_vec(), bytes.len());
+        eng.on_audio_rtp(0, h, bytes.to_vec());
         eng.media_stats()
     };
     send(0, 1, frame);
@@ -299,7 +299,7 @@ fn receive(eng: &mut CallEngine, now: Millis, ssrc: u32, seq: u16, data: &[u8]) 
         extension_word: None,
         video_extension: None,
     };
-    eng.on_audio_rtp(now, header, data.to_vec(), data.len());
+    eng.on_audio_rtp(now, header, data.to_vec());
 }
 
 #[test]
@@ -692,4 +692,87 @@ fn early_padding_supplies_timing_only_after_the_missing_packet_arrives() {
     }
     assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
     assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
+}
+
+fn opus_engine() -> CallEngine {
+    allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }))
+}
+
+#[test]
+fn late_native_speech_never_rewinds_the_decoder_after_correction() {
+    let mut eng = opus_engine();
+    for seq in [1, 2, 3, 4, 6, 7, 5, 9, 8] {
+        receive(&mut eng, 0, 1, seq, &[0x58, 1, 2]);
+    }
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 3);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 2);
+}
+
+#[test]
+fn opus_correction_leaves_room_for_the_rest_of_the_repair_batch() {
+    let mut eng = opus_engine();
+    let opus = &[0x58, 1, 2];
+    for seq in [1, 2, 3, 5, 7] {
+        receive(&mut eng, 0, peer_audio_ssrc(), seq, opus);
+    }
+    for seq in [4, 6] {
+        eng.on_recovered_audio(1, &plain_peer_audio(120, seq, opus));
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 3);
+}
+
+#[test]
+fn rtcp_padding_from_another_source_cannot_restart_the_speech_probe() {
+    let mut eng = opus_engine();
+    for seq in 1..=4 {
+        receive(&mut eng, 0, 1, seq, &[0x58, 1, 2]);
+        receive(&mut eng, 0, 2, seq, &[]);
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+}
+
+#[test]
+fn negotiated_switch_marks_discarded_slots_without_skipping_the_gap() {
+    let frames = mlow_tone_frames(4);
+    let mut eng = opus_engine();
+    for base in [10, 14] {
+        receive(&mut eng, 0, 1, base, &frames[0]);
+        receive(&mut eng, 0, 1, base + 2, &frames[2]);
+        for codec in [AudioCodec::Opus, AudioCodec::Mlow] {
+            eng.switch_audio_codec(codec, CodecDecisionSource::Negotiated)
+                .unwrap();
+        }
+        receive(&mut eng, 0, 1, base + 1, &frames[1]);
+        receive(&mut eng, 0, 1, base + 3, &frames[3]);
+    }
+    assert_eq!(eng.media_stats().audio_frames_decoded, 18);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 2);
+}
+
+#[test]
+fn native_repair_can_fill_a_gap_behind_padding() {
+    let mut eng = opus_engine();
+    eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
+        .unwrap();
+    receive(&mut eng, 0, peer_audio_ssrc(), 10, &[0x58, 1, 2]);
+    receive(&mut eng, 1, peer_audio_ssrc(), 12, &[]);
+    eng.on_recovered_audio(2, &plain_peer_audio(120, 11, &[0x58, 1, 2]));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 2);
+}
+
+#[test]
+fn an_accepted_but_unusable_packet_does_not_reopen_a_gap() {
+    let frames = mlow_tone_frames(3);
+    for oversized in [false, true] {
+        let mut eng = allocated_engine();
+        receive(&mut eng, 0, 1, 10, &frames[0]);
+        let payload: &[u8] = if oversized { &[0; 4097] } else { &frames[1] };
+        receive(&mut eng, 1, 1, 12, payload);
+        eng.handle_input(500, Input::Timeout);
+        receive(&mut eng, 501, 1, 11, &frames[1]);
+        receive(&mut eng, 502, 1, 13, &frames[2]);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+        assert_eq!(eng.media_stats().audio_reorder_dropped, 1);
+    }
 }

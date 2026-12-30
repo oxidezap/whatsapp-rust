@@ -18,6 +18,7 @@ pub(super) struct Packet {
 pub(super) enum Wake {
     Arrival(Option<Packet>),
     Deadline,
+    BatchEnd,
 }
 
 #[derive(Default)]
@@ -57,6 +58,27 @@ impl Cursor {
         }
     }
 
+    fn mark_skipped(&mut self, header: RtpHeader) {
+        let offset = usize::from(
+            header
+                .sequence_number
+                .wrapping_sub(self.sequence.wrapping_add(1)),
+        );
+        if offset >= crate::voip::session::SRTP_REPLAY_WINDOW_BITS as usize {
+            return;
+        }
+        if offset == 0 && self.skipped.is_empty() {
+            self.sequence = header.sequence_number;
+            self.slot_timestamp = header.timestamp;
+            return;
+        }
+        if self.skipped.len() <= offset {
+            self.skipped.resize(offset + 1, None);
+        }
+        self.skipped[offset] = Some(header.timestamp);
+        self.skip_contiguous();
+    }
+
     fn skip_contiguous(&mut self) {
         while let Some(Some(timestamp)) = self.skipped.front().copied() {
             self.sequence = self.sequence.wrapping_add(1);
@@ -67,12 +89,32 @@ impl Cursor {
 }
 
 impl Order {
-    // Native Opus bypasses the hold. Its RTP position still bounds repairs
-    // after a negotiated change back to MLow on the same stream.
-    pub fn note_native(&mut self, header: RtpHeader, now: Millis) {
-        if self.accepts_repair(header) {
-            self.commit(header, now);
-        }
+    pub fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub fn discard_for_switch(&mut self, stats: &mut super::CallMediaStats) {
+        self.discard_matching(stats, |_| true);
+        self.returning = None;
+    }
+
+    fn discard_matching(
+        &mut self,
+        stats: &mut super::CallMediaStats,
+        discard: impl Fn(&Packet) -> bool,
+    ) {
+        let Some(last) = self.last.as_mut() else {
+            return;
+        };
+        // SRTP already accepted these slots. No retransmit can fill them.
+        self.held.retain(|packet| {
+            if !discard(packet) {
+                return true;
+            }
+            last.mark_skipped(packet.header);
+            stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
+            false
+        });
     }
 
     pub fn accepts_repair(&self, header: RtpHeader) -> bool {
@@ -84,32 +126,17 @@ impl Order {
     }
 
     pub fn skip(&mut self, header: RtpHeader, now: Millis) {
-        let Some(last) = self.last.as_mut().filter(|last| last.ssrc == header.ssrc) else {
-            return;
-        };
-        let offset = usize::from(
-            header
-                .sequence_number
-                .wrapping_sub(last.sequence.wrapping_add(1)),
-        );
-        if offset >= crate::voip::session::SRTP_REPLAY_WINDOW_BITS as usize {
-            return;
+        if let Some(last) = self.last.as_mut()
+            && last.ssrc == header.ssrc
+            && header.sequence_number.wrapping_sub(last.sequence) as i16 > 0
+        {
+            last.latest_arrival = last.latest_arrival.max(now);
+            self.returning = None;
+            last.mark_skipped(header);
         }
-        last.latest_arrival = last.latest_arrival.max(now);
-        self.returning = None;
-        if offset == 0 && last.skipped.is_empty() {
-            last.sequence = header.sequence_number;
-            last.slot_timestamp = header.timestamp;
-            return;
-        }
-        if last.skipped.len() <= offset {
-            last.skipped.resize(offset + 1, None);
-        }
-        last.skipped[offset] = Some(header.timestamp);
-        last.skip_contiguous();
     }
 
-    pub fn discard_held(&mut self, stats: &mut super::CallMediaStats) {
+    fn discard_held(&mut self, stats: &mut super::CallMediaStats) {
         stats.audio_reorder_dropped = stats
             .audio_reorder_dropped
             .saturating_add(self.held.len() as u32);
@@ -168,7 +195,12 @@ impl Order {
         true
     }
 
-    pub fn offer(&mut self, packet: Packet, stats: &mut super::CallMediaStats) -> Option<Packet> {
+    pub fn offer(
+        &mut self,
+        packet: Packet,
+        codec: AudioCodec,
+        stats: &mut super::CallMediaStats,
+    ) -> Option<Packet> {
         let h = packet.header;
         let Some(last) = &mut self.last else {
             return Some(packet);
@@ -179,10 +211,14 @@ impl Order {
             stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
             return None;
         }
-        if step == 1 || (usize::from(step) > MAX_HELD + 1 && self.held.is_empty()) {
+        if step == 1
+            || (self.held.is_empty()
+                && (codec == AudioCodec::Opus || usize::from(step) > MAX_HELD + 1))
+        {
             return Some(packet);
         }
         if packet.encoded.capacity() > MAX_HELD_BYTES {
+            last.mark_skipped(h);
             stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
             return None;
         }
@@ -212,12 +248,7 @@ impl Order {
         if self.held.is_empty() {
             return None;
         }
-        let before = self.held.len();
-        self.held
-            .retain(|p| now.saturating_sub(p.arrived) <= MAX_AGE_MS);
-        stats.audio_reorder_dropped = stats
-            .audio_reorder_dropped
-            .saturating_add((before - self.held.len()) as u32);
+        self.discard_matching(stats, |p| now.saturating_sub(p.arrived) > MAX_AGE_MS);
         let first = self.held.first()?;
         let next = self.last.as_ref()?.sequence.wrapping_add(1);
         // The same timer can release several video repairs. Give them all
@@ -227,11 +258,8 @@ impl Order {
                 .held
                 .iter()
                 .any(|p| now.saturating_sub(p.arrived) >= HOLD_MS);
-        if codec == AudioCodec::Mlow
-            && first.header.sequence_number != next
-            && self.held.len() < MAX_HELD
-            && !due
-        {
+        let drain = codec == AudioCodec::Opus && !matches!(wake, Wake::Arrival(_));
+        if !drain && first.header.sequence_number != next && self.held.len() < MAX_HELD && !due {
             return None;
         }
         Some(self.held.remove(0))
