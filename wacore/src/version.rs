@@ -229,9 +229,7 @@ mod tests {
         );
         assert_eq!(parse_sw_js("client_revision == 12345"), None);
         assert_eq!(
-            parse_sw_js(
-                r#"{"client_revision":"12oops"};{"client_revision":12345}"#
-            ),
+            parse_sw_js(r#"{"client_revision":"12oops"};{"client_revision":12345}"#),
             Some((2, 3000, 12345))
         );
     }
