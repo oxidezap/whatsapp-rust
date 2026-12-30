@@ -18515,7 +18515,7 @@ mod tests {
         let shutdown = client.connection_shutdown_signal();
         let scope = crate::client::NotificationScope::new(generation, &shutdown);
         client
-            .queue_hashed_device_update(user.clone(), scope, binding.clone(), true)
+            .queue_hashed_device_update(user.clone(), None, scope, binding.clone(), true)
             .await;
         client
             .flush_recovered_offline_contact(&user, &binding)

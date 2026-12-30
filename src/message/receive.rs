@@ -3780,37 +3780,20 @@ impl Client {
         let skdm_only = skdm_carrier || wacore::messages::is_sender_key_distribution_only(&mut msg);
 
         if info.source.chat.is_group()
-            && let Some(protocol) = msg.protocol_message.as_option()
-            && protocol.r#type == Some(wa::message::protocol_message::Type::REVOKE)
-            && let Some(key) = protocol.key.as_option()
-            && let Some(id) = key.id.as_deref().filter(|id| !id.is_empty())
-            && key
-                .remote_jid
-                .as_deref()
-                .and_then(|jid| jid.parse::<Jid>().ok())
-                .is_some_and(|chat| chat == info.source.chat)
+            && edit_revoke::protocol_kind(&msg) == Some(edit_revoke::EditRevokeKind::Revoke)
         {
+            // Only a revoke that the dispatch gate accepts, and that targets our
+            // own message, may stop its pending resend.
             let snapshot = self.persistence_manager.get_device_snapshot();
-            let participant = key
-                .participant
-                .as_deref()
-                .and_then(|jid| jid.parse::<Jid>().ok());
-            let targets_self = participant.as_ref().is_some_and(|participant| {
-                snapshot
-                    .pn
-                    .iter()
-                    .chain(snapshot.lid.iter())
-                    .any(|own| wacore::types::jid::same_account_user(own, participant))
-            });
-            // Sender revokes use the authenticated sender's perspective of fromMe.
-            // Admin revokes name the original author explicitly.
-            let own_revoke = info.source.is_from_me
-                && key.from_me == Some(true)
-                && (key.participant.is_none() || targets_self);
-            let admin_revoke =
-                info.edit == wacore::types::message::EditAttribute::AdminRevoke && targets_self;
-            if own_revoke || admin_revoke {
-                self.cancel_group_message_repair(&info.source.chat, id);
+            let own = [snapshot.pn.as_ref(), snapshot.lid.as_ref()];
+            if let edit_revoke::Verdict::Accept(target) =
+                edit_revoke::authorize(&msg, info, info.source.sender_alt.as_ref(), own)
+                && own
+                    .into_iter()
+                    .flatten()
+                    .any(|own| wacore::types::jid::same_account_user(own, &target.author))
+            {
+                self.cancel_group_message_repair(&info.source.chat, target.id);
             }
         }
 

@@ -198,9 +198,9 @@ pub(super) fn established_origin(
 /// edit/revoke carries `from_me = true` (group edits also name the actor
 /// in `participant`, sender revokes never do) and, in a DM, names the
 /// receiver in `remote_jid`. Only an admin action names the author
-/// explicitly (`from_me = false` + `participant`). The key is therefore
-/// normalized against who actually sent this stanza before any chat or
-/// authorship check reads it.
+/// explicitly (`from_me = false` + `participant`), and a key with neither
+/// names the receiver. The key is therefore normalized against who
+/// actually sent this stanza before any chat or authorship check reads it.
 fn normalize_target<'a>(
     msg: &'a wa::Message,
     info: &MessageInfo,
@@ -293,9 +293,14 @@ fn normalize_target<'a>(
                     chat.clone()
                 }
             }
-            // Group/status keys name the author in `participant`;
-            // without it there is nobody to authorize against.
-            None => return Err(RejectReason::MissingTargetKey),
+            // WA Web `translateRegularMessageKeyToLocalReference`: outside our
+            // own frame, a key without a participant is the receiver's own
+            // message. Android writes that shape when an admin deletes a group
+            // status, and `authorize` still demands the admin stamp for it.
+            None => match own.into_iter().flatten().next() {
+                Some(own) if key.participant.is_none() && !info.source.is_from_me => own.clone(),
+                _ => return Err(RejectReason::MissingTargetKey),
+            },
         }
     };
     Ok(Target {
@@ -616,6 +621,39 @@ mod tests {
         assert!(matches!(
             verdict(&dm, &info(AUTHOR, AUTHOR, EditAttribute::SenderRevoke)),
             Verdict::Reject(RejectReason::AuthorMismatch)
+        ));
+    }
+
+    #[test]
+    fn group_key_without_participant_names_the_receiver() {
+        let msg = build_revoke_message(&jid(GROUP), false, "PARENT".to_owned(), None);
+        assert_eq!(
+            accepted_author(&msg, &info(GROUP, OTHER, EditAttribute::AdminRevoke)),
+            jid(OWN)
+        );
+        // Without the admin stamp nobody else may revoke our message.
+        for edit in [EditAttribute::SenderRevoke, EditAttribute::Empty] {
+            assert!(matches!(
+                verdict(&msg, &info(GROUP, OTHER, edit)),
+                Verdict::Reject(RejectReason::AuthorMismatch)
+            ));
+        }
+        // A participant that does not parse is a malformed key, not a missing one.
+        for participant in ["", "not a jid"] {
+            assert!(matches!(
+                verdict(
+                    &admin_revoke(GROUP, participant),
+                    &info(GROUP, OTHER, EditAttribute::AdminRevoke)
+                ),
+                Verdict::Reject(RejectReason::MissingTargetKey)
+            ));
+        }
+        // In our own frame the key names nobody.
+        let mut ours = info(GROUP, OWN, EditAttribute::AdminRevoke);
+        ours.source.is_from_me = true;
+        assert!(matches!(
+            verdict(&msg, &ours),
+            Verdict::Reject(RejectReason::MissingTargetKey)
         ));
     }
 
