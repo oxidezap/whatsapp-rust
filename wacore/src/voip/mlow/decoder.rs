@@ -316,16 +316,16 @@ impl MlowDecoder {
 
     fn decode_frame(&mut self, frame: &[u8], toc: MlowToc, samples: usize) -> Vec<f32> {
         if toc.std_opus {
+            log::debug!(
+                "mlow: standard-opus TOC 0x{:02x} -> {samples} samples silence",
+                frame[0]
+            );
             self.report.off_point = self.report.off_point.saturating_add(1);
             return vec![0.0; samples];
         }
-        // A SID (DTX/CNG) frame carries comfort noise rather than coded voice and is silenced without
-        // opening the range coder, so its geometry can never desync. Handle it before the
-        // operating-point guard so an off-point SID is the benign silence it is rather than tripping
-        // the "dropped" canary.
-        //
-        // A frame that is merely coded inactive is NOT silence: with DTX off the encoder keeps sending
-        // background noise this way, and the reference decodes it. It goes through the normal path.
+        // Silence comfort noise (SID) before the operating-point guard so it never trips the
+        // drop counter or opens the range coder. Coded inactive frames still carry background
+        // noise with DTX off and must go through the normal decode path.
         if toc.sid {
             log::trace!(
                 "mlow: SID TOC 0x{:02x} -> {samples} samples of silence",
