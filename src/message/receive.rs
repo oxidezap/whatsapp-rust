@@ -1179,12 +1179,7 @@ impl Client {
             } else {
                 EncDecryptFailureReason::NotAttempted
             };
-            self.report_enc_decrypt_failure(
-                info,
-                payload.enc_index,
-                payload.enc_type.as_wire_str(),
-                reason,
-            );
+            self.report_payload_decrypt_failure(info, payload, reason, true);
         }
     }
 
@@ -1709,11 +1704,11 @@ impl Client {
                 // plaintext on any delivery and there is no earlier success for
                 // the redelivery to stand in for.
                 for payload in &group_payloads {
-                    self.report_enc_decrypt_failure(
+                    self.report_payload_decrypt_failure(
                         &info,
-                        payload.enc_index,
-                        payload.enc_type.as_wire_str(),
+                        payload,
                         EncDecryptFailureReason::NotAttempted,
+                        true,
                     );
                 }
                 // Only show warning if session messages actually FAILED (not duplicates)
@@ -3157,11 +3152,11 @@ impl Client {
             && info.source.chat.server != wacore_binary::Server::Broadcast
         {
             for payload in payloads {
-                self.report_enc_decrypt_failure(
+                self.report_payload_decrypt_failure(
                     info,
-                    payload.enc_index,
-                    payload.enc_type.as_wire_str(),
+                    payload,
                     EncDecryptFailureReason::NotAttempted,
+                    true,
                 );
             }
             return Ok(GroupBatchOutcome {
@@ -3281,11 +3276,11 @@ impl Client {
                             skdm_only = false;
                             plaintext_failed = true;
                             log::warn!("Failed processing group plaintext (batch): {e:?}");
-                            self.report_enc_decrypt_failure(
+                            self.report_payload_decrypt_failure(
                                 info,
-                                enc_index,
-                                enc_type,
+                                payload,
                                 EncDecryptFailureReason::PlaintextUnusable,
+                                true,
                             );
                         }
                     }
@@ -3311,7 +3306,7 @@ impl Client {
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
                         // Expiry deliberately ends recovery for this slot, but
                         // cannot poison a useful sibling's durable receipt.
-                        self.report_skmsg_decrypt_failure(
+                        self.report_payload_decrypt_failure(
                             info,
                             payload,
                             EncDecryptFailureReason::NoSenderKey,
@@ -3329,7 +3324,7 @@ impl Client {
                     // a protocol-only sibling's successful response.
                     skdm_only = false;
                     expired_only = false;
-                    self.report_skmsg_decrypt_failure(
+                    self.report_payload_decrypt_failure(
                         info,
                         payload,
                         EncDecryptFailureReason::NoSenderKey,
@@ -3388,7 +3383,7 @@ impl Client {
                         reason => reason,
                     };
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
-                        self.report_skmsg_decrypt_failure(info, payload, reason, false);
+                        self.report_payload_decrypt_failure(info, payload, reason, false);
                         log::debug!(
                             "[msg:{}] Ignoring decrypt error for expired status from {}: {:?}",
                             ObservedId::new(info.id.as_str()),
@@ -3399,7 +3394,7 @@ impl Client {
                     }
                     skdm_only = false;
                     expired_only = false;
-                    self.report_skmsg_decrypt_failure(info, payload, reason, true);
+                    self.report_payload_decrypt_failure(info, payload, reason, true);
 
                     // Recoverable sender-key desync: retry receipt (prompts an SKDM
                     // resend), not a 500 NACK that would drop the message permanently.

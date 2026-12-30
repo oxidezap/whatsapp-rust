@@ -3620,8 +3620,8 @@ pub struct EncDecryptFailed {
 
 /// Which sender key, and how far along it, an `skmsg` names for itself.
 ///
-/// The header is outside the ciphertext and nothing verified it: on a failure
-/// there was no key to check its signature against.
+/// The header is outside the ciphertext, and on most failures nothing verified
+/// it: there was no key to check its signature against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct SenderKeyPosition {

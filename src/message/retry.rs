@@ -144,10 +144,10 @@ impl Client {
         );
     }
 
-    /// [`Self::report_enc_decrypt_failure`] for an `skmsg` that reached the
-    /// cipher, naming the chain it was encrypted under. The header is parsed
-    /// only past the forwarding gate.
-    pub(crate) fn report_skmsg_decrypt_failure(
+    /// [`Self::report_enc_decrypt_failure`] with the payload at hand, so that an
+    /// `skmsg` names the chain it was encrypted under. The header is parsed only
+    /// past the forwarding gate.
+    pub(crate) fn report_payload_decrypt_failure(
         &self,
         info: &Arc<MessageInfo>,
         payload: &EncPayload,
@@ -160,12 +160,17 @@ impl Client {
         if !self.enc_decrypt_failed_forwarding_enabled() {
             return;
         }
+        let sender_key = if payload.enc_type == EncType::SenderKey {
+            crate::types::events::SenderKeyPosition::from_skmsg(payload.ciphertext.clone())
+        } else {
+            None
+        };
         self.dispatch_enc_decrypt_failure(
             info,
             payload.enc_index,
             Some(std::borrow::Cow::Borrowed(payload.enc_type.as_wire_str())),
             reason,
-            crate::types::events::SenderKeyPosition::from_skmsg(payload.ciphertext.clone()),
+            sender_key,
         );
     }
 
