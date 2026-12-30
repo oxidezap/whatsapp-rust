@@ -137,10 +137,13 @@ impl Client {
     /// Identity forms whose issuance locks dedup one recipient across a
     /// PN-to-LID mapping learned mid-flight: the addressed form, the
     /// canonical resolved form, and, for a LID address, its reverse-mapped
-    /// PN form when known.
+    /// PN form when the pair is still current in both directions. A
+    /// historical PN row whose current LID moved to another account is not
+    /// included: that PN now belongs to a different recipient, and locking
+    /// it would let that account's issuance block this one.
     async fn tc_issuance_lock_ids(&self, to: &Jid, token_key: &str) -> Vec<Jid> {
         let mut ids = vec![to.to_non_ad()];
-        let mut push_unique = |ids: &mut Vec<Jid>, jid: Jid| {
+        let push_unique = |ids: &mut Vec<Jid>, jid: Jid| {
             if !ids.contains(&jid) {
                 ids.push(jid);
             }
@@ -150,6 +153,11 @@ impl Client {
         }
         if to.is_lid()
             && let Some(pn) = self.lid_pn_cache.get_phone_number(&to.user).await
+            && self
+                .lid_pn_cache
+                .get_current_lid(&pn)
+                .await
+                .is_some_and(|lid| lid == to.user)
         {
             push_unique(&mut ids, Jid::pn(pn));
         }
@@ -175,10 +183,18 @@ impl Client {
         // identity-change reissue lock.
         let token_key = self.resolve_tc_token_key(to).await;
         let lock_ids = self.tc_issuance_lock_ids(to, &token_key).await;
-        let mut in_flight = Vec::with_capacity(lock_ids.len());
-        for jid in &lock_ids {
-            let key = format!("tc-issue:{}", jid.to_non_ad_string());
-            let mutex = self.session_lock_for(&key).await;
+        // Acquire in sorted key order: concurrent PN- and LID-addressed
+        // sends build the same set in opposite insertion orders, and
+        // opposite orders would let each hold its first lock, fail the
+        // second try-lock, and both skip issuance.
+        let mut lock_keys: Vec<String> = lock_ids
+            .iter()
+            .map(|jid| format!("tc-issue:{}", jid.to_non_ad_string()))
+            .collect();
+        lock_keys.sort();
+        let mut in_flight = Vec::with_capacity(lock_keys.len());
+        for key in &lock_keys {
+            let mutex = self.session_lock_for(key).await;
             let Some(guard) = mutex.try_lock_arc() else {
                 return;
             };
