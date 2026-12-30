@@ -1918,28 +1918,32 @@ pub fn parse_message_info(
                 .and_then(|s| PollType::try_from(s.as_ref()).ok());
         }
     }
-    if let Some(reporting) = node.get_optional_child("reporting") {
-        if let Some(tag) = reporting.get_optional_child("reporting_tag") {
-            let meta_info = meta_info.get_or_insert_with(Default::default);
-            meta_info.reporting_tag = tag.content_bytes().map(ReportingBytes::from_slice);
-        }
-        if let Some(token) = reporting.get_optional_child("reporting_token") {
-            let meta_info = meta_info.get_or_insert_with(Default::default);
-            meta_info.reporting_token = token.content_bytes().map(ReportingBytes::from_slice);
-            // WA Web `I()`: `c.maybeAttrInt("v")!=null?_:1`. Missing `v` is
-            // not a parse failure — token format version defaults to 1.
-            meta_info.reporting_token_version = Some(
-                token
-                    .attrs()
-                    .optional_u64("v")
-                    .and_then(|v| i64::try_from(v).ok())
-                    .unwrap_or(1),
-            );
-        }
-        if let Some(policy) = reporting.attrs().optional_string("validation_policy") {
-            let meta_info = meta_info.get_or_insert_with(Default::default);
-            meta_info.reporting_validation_policy = Some(CompactString::from(policy));
-        }
+    if let Some(reporting) = node.get_optional_child("reporting")
+        && let Some(tag) = reporting.get_optional_child("reporting_tag")
+    {
+        let meta_info = meta_info.get_or_insert_with(Default::default);
+        meta_info.reporting_tag = tag.content_bytes().map(ReportingBytes::from_slice);
+    }
+    if let Some(reporting) = node.get_optional_child("reporting")
+        && let Some(token) = reporting.get_optional_child("reporting_token")
+    {
+        let meta_info = meta_info.get_or_insert_with(Default::default);
+        meta_info.reporting_token = token.content_bytes().map(ReportingBytes::from_slice);
+        // WA Web `I()`: `c.maybeAttrInt("v")!=null?_:1`. Missing `v` is
+        // not a parse failure — token format version defaults to 1.
+        meta_info.reporting_token_version = Some(
+            token
+                .attrs()
+                .optional_u64("v")
+                .and_then(|v| i64::try_from(v).ok())
+                .unwrap_or(1),
+        );
+    }
+    if let Some(reporting) = node.get_optional_child("reporting")
+        && let Some(policy) = reporting.attrs().optional_string("validation_policy")
+    {
+        let meta_info = meta_info.get_or_insert_with(Default::default);
+        meta_info.reporting_validation_policy = Some(CompactString::from(policy));
     }
 
     // <bot edit="..."> child. Mirror WA Web `f()`: read `edit_target_id`
