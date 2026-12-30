@@ -257,7 +257,7 @@ async fn read_durable_phone_candidates(
         // live alias into a collision.
         let lid = match client.read_durable_phone_hash_owner(&phone).await? {
             DurablePhoneMatch::Unsettled => return Ok(DurableHashMatch::Unsettled),
-            DurablePhoneMatch::Missing => continue,
+            DurablePhoneMatch::Missing | DurablePhoneMatch::Rejected => continue,
             DurablePhoneMatch::RejectedHistorical => {
                 rejected.push(phone);
                 continue;

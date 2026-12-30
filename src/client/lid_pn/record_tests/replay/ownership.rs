@@ -24,6 +24,136 @@ fn stale_pair() -> LidPnEntry {
 }
 
 #[tokio::test]
+async fn a_shared_device_hint_cannot_override_a_newer_durable_move() {
+    for fresh in [false, true] {
+        let host = Arc::new(HostMappings::default());
+        let client = host.open().await;
+        let seed = if fresh {
+            host.open().await
+        } else {
+            client.clone()
+        };
+        confirm(&seed, PHONE, 3).await;
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&row(FIRST, OTHER, 5))
+            .await
+            .unwrap();
+        let cache = &client.lid_pn_cache;
+        cache.evict_contact_hash_for_tests(PHONE).await;
+        cache.evict_contact_hash_for_tests(FIRST).await;
+        {
+            let guard = cache.lock_mutation().await;
+            cache.remember_unresolved_phone(PHONE.into(), &guard).await;
+        }
+        let hash = contact_notification_hash(PHONE);
+        for _ in 0..2 {
+            assert!(client.resolve_device_contact_hash(hash).await.is_none());
+            assert!(cache.lid_for_contact_hash(hash).await.is_none());
+            assert!(cache.recovered_device_phone(FIRST).await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_uses_the_latest_reverse_after_a_second_move() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    let reader = host.open().await;
+    let cache = &reader.lid_pn_cache;
+    let latest = "12025550103";
+    confirm(&writer, OTHER, 5).await;
+    host.slow_retirements.store(true, Ordering::Release);
+    let snapshot = LidPnEntry::with_timestamp(FIRST, PHONE, 10, LearningSource::Usync);
+    let mut startup = std::pin::pin!(cache.warm_up([snapshot]));
+    assert!(futures::poll!(startup.as_mut()).is_pending());
+    host.slow_retirements.store(false, Ordering::Release);
+    confirm(&writer, latest, 11).await;
+    startup.await;
+    assert_eq!(
+        cache
+            .lid_for_contact_hash(contact_notification_hash(latest))
+            .await
+            .as_deref(),
+        Some(FIRST)
+    );
+    assert!(
+        cache
+            .lid_for_contact_hash(contact_notification_hash(OTHER))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn startup_uses_the_strongest_confirmed_half_after_a_failed_phone_write() {
+    for source in [LearningSource::Other, LearningSource::Usync] {
+        let host = Arc::new(HostMappings::default());
+        let writer = host.open().await;
+        confirm(&writer, OTHER, 9).await;
+        writer
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(NEXT, PHONE, 3, source))
+            .await;
+        host.fail_read(Some(PHONE));
+        writer
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                NEXT,
+                "12025550104",
+                5,
+                LearningSource::Usync,
+            ))
+            .await;
+        host.fail_read(None);
+        host.store
+            .fail_set_for_keys
+            .lock()
+            .unwrap()
+            .push(PHONE.into());
+        assign(&writer, NEXT, 7).await;
+        host.store.fail_set_for_keys.lock().unwrap().clear();
+        let reader = host.open().await;
+        let cache = &reader.lid_pn_cache;
+        assert_eq!(cache.get_entry_by_lid(NEXT).await.unwrap().created_at, 7);
+        for _ in 0..2 {
+            cache.warm_up([stale_pair()]).await;
+            assert_eq!(
+                cache
+                    .lid_for_contact_hash(contact_notification_hash(PHONE))
+                    .await
+                    .as_deref(),
+                Some(NEXT),
+                "{source:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_preserves_the_reassigned_lid_picture_without_claiming_the_phone() {
+    use crate::lid_pn_cache::PictureHashMatch;
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    confirm(&writer, OTHER, 5).await;
+    assign(&writer, NEXT, 6).await;
+    let reader = host.open().await;
+    let cache = &reader.lid_pn_cache;
+    cache.warm_up([stale_pair()]).await;
+    assert!(
+        matches!(cache.picture_hash_match(contact_notification_hash(NEXT)).await,
+        PictureHashMatch::Candidate(hint) if hint.has_lid && hint.lid.as_ref() == NEXT && hint.phone().is_none())
+    );
+    assert!(matches!(
+        cache
+            .picture_hash_match(contact_notification_hash(PHONE))
+            .await,
+        PictureHashMatch::Missing
+    ));
+}
+
+#[tokio::test]
 async fn a_partial_confirmation_can_outrank_the_stored_owner() {
     let host = Arc::new(HostMappings::default());
     let client = host.open().await;

@@ -25,6 +25,23 @@ fn revision(entry: &LidPnEntry) -> (i64, wacore::types::LearningSource) {
     (entry.created_at, entry.learning_source)
 }
 
+// Either write can outlive the other. Compare confirmed revisions only
+// after both directions have been checked against the requested pair.
+fn strongest_confirmation<'a>(
+    forward: Option<&'a Arc<CachedMapping>>,
+    reverse: Option<&'a Arc<CachedMapping>>,
+) -> (Option<&'a Arc<CachedMapping>>, bool) {
+    let live = |row: &&Arc<CachedMapping>| {
+        !row.is_retired_phone_observation()
+            && crate::lid_pn_cache::is_live_phone_authority(row.learning_source)
+    };
+    match (forward.filter(live), reverse.filter(live)) {
+        (Some(a), Some(b)) if b.created_at > a.created_at => (Some(b), false),
+        (Some(a), Some(b)) => (Some(a), a.created_at == b.created_at),
+        (a, b) => (a.or(b), false),
+    }
+}
+
 impl ContactCandidate<'_> {
     pub(crate) async fn still_current(&self) -> StoreResult<bool> {
         // The guard orders this client only. Recheck shared ownership after
@@ -139,25 +156,25 @@ impl LidPnCache {
         // A move identifies a phone to look up, not its current owner. Keep
         // that phone for retry even if its next host read times out.
         let moved = async {
-            let known =
-                reverse.filter(|row| row.reverse_owner() && row.phone_number != entry.phone_number);
-            let phone = match known {
-                Some(row) => row.phone_number.clone(),
-                None => {
-                    let Some(Ok(Some(row))) = self
-                        .host_io(REPAIR_BUDGET, self.lid_to_entry.get_checked(&*entry.lid))
-                        .await
-                    else {
-                        return;
-                    };
-                    if !row.reverse_owner() || row.phone_number == entry.phone_number {
-                        return;
-                    }
-                    row.phone_number.clone()
-                }
+            let moved = |row: &&CachedMapping| {
+                row.reverse_owner() && row.phone_number != entry.phone_number
             };
-            self.index_device_phone(&phone, Some(&entry.lid), guard)
+            let known = reverse.filter(moved);
+            let latest = self
+                .host_io(REPAIR_BUDGET, self.lid_to_entry.get_checked(&*entry.lid))
                 .await;
+            let current = latest.and_then(Result::ok).flatten();
+            let updated = current.as_deref().filter(moved);
+            if let Some(old) = known
+                && updated.is_some_and(|new| new.phone_number != old.phone_number)
+            {
+                self.remember_unresolved_phone(old.phone_number.clone(), guard)
+                    .await;
+            }
+            if let Some(row) = updated.or(known) {
+                self.index_device_phone(&row.phone_number, Some(&entry.lid), guard)
+                    .await;
+            }
         };
         Box::pin(futures::future::join(
             moved,
@@ -177,7 +194,7 @@ impl LidPnCache {
             .host_io(REPAIR_BUDGET, self.shared_device_owner(phone, fallback))
             .await
         {
-            self.remember_recovered_lid_hash(&row.lid, guard).await;
+            self.remember_lid_hash(&row).await;
             self.remember_device_phone(&row).await;
         } else {
             self.remember_unresolved_phone(phone.clone(), guard).await;
@@ -195,16 +212,22 @@ impl LidPnCache {
             let forward = self.pn_to_entry.get_checked(phone).await.ok()?;
             let lid = forward.as_ref().map(|row| row.lid.as_ref()).or(fallback)?;
             let reverse = self.lid_to_entry.get_checked(lid).await.ok()?;
-            let owner = forward.as_ref().or(reverse.as_ref())?;
+            if forward
+                .iter()
+                .chain(reverse.iter())
+                .any(|row| row.phone_number.as_ref() != phone || row.lid.as_ref() != lid)
+            {
+                return None;
+            }
+            let (confirmed, _) = strongest_confirmation(forward.as_ref(), reverse.as_ref());
+            let owner = confirmed.or(forward.as_ref()).or(reverse.as_ref())?;
             let reciprocal = unchanged(forward.as_deref(), reverse.as_deref());
             let observed = !owner.reverse_owner();
             if owner.is_retired_phone_observation()
                 || (observed
                     && (!reciprocal || crate::lid_pn_cache::is_stale_source(owner.learning_source)))
-                || owner.phone_number.as_ref() != phone
-                || owner.lid.as_ref() != lid
-                || reverse.as_ref().is_some_and(|row| {
-                    row.phone_number.as_ref() != phone || row.lid.as_ref() != lid
+                || forward.as_ref().is_some_and(|row| {
+                    row.is_retired_phone_observation() && row.created_at >= owner.created_at
                 })
             {
                 return None;
@@ -226,7 +249,7 @@ impl LidPnCache {
             // the phone last and allow one change within the same deadline.
             let current = self.pn_to_entry.get_checked(phone).await.ok()?;
             if unchanged(forward.as_deref(), current.as_deref()) {
-                return forward.or(reverse);
+                return Some(Arc::clone(owner));
             }
         }
         None
@@ -333,26 +356,13 @@ impl LidPnCache {
         {
             return Ok(None);
         }
-        // Either direction can outlive a failed write. Preserve the strongest
-        // exact confirmation even if the pending work was lost on restart.
-        let current = |row: &&CachedMapping| {
-            !row.is_retired_phone_observation()
-                && crate::lid_pn_cache::is_live_phone_authority(row.learning_source)
-        };
-        let (owner, reciprocal) = match (
-            by_lid.as_deref().filter(current),
-            by_phone.as_deref().filter(current),
-        ) {
-            (Some(left), Some(right)) if left.created_at > right.created_at => (Some(left), false),
-            (Some(left), Some(right)) => (Some(right), left.created_at == right.created_at),
-            (left, right) => (left.or(right), false),
-        };
+        let (owner, reciprocal) = strongest_confirmation(by_phone.as_ref(), by_lid.as_ref());
         Ok(Some(ContactCandidate {
             cache: self,
             lid,
             phone,
             reciprocal,
-            owner: owner.map(CachedMapping::to_entry),
+            owner: owner.map(|row| row.to_entry()),
             retired: by_phone.filter(|row| row.is_retired_phone_observation()),
         }))
     }

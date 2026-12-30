@@ -11,6 +11,7 @@ pub(crate) enum DurablePhoneMatch {
     Stored(LidPnMappingEntry),
     Live(LidPnEntry),
     RejectedHistorical,
+    Rejected,
     Missing,
     Unsettled,
 }
@@ -79,6 +80,9 @@ impl Client {
                 }
                 (None, true)
             }
+            PicturePhoneOwner::Durable if mapping.is_none() => {
+                return Ok(DurablePhoneMatch::Missing);
+            }
             PicturePhoneOwner::Durable => (None, true),
         };
         if prefer_durable && let Some(mapping) = mapping {
@@ -91,7 +95,7 @@ impl Client {
                 return Ok(DurablePhoneMatch::RejectedHistorical);
             }
         }
-        Ok(cached.map_or(DurablePhoneMatch::Missing, DurablePhoneMatch::Live))
+        Ok(cached.map_or(DurablePhoneMatch::Rejected, DurablePhoneMatch::Live))
     }
 
     pub(super) async fn restore_warm_snapshot(
@@ -294,6 +298,25 @@ impl Client {
                     .read_durable_phone_hash_owner(phone)
                     .await
                     .map_err(|_| ())?;
+                // A shared device route can fill an empty index only. Check
+                // its durable reverse before taking the local mutation guard.
+                let fallback = if matches!(owner, DurablePhoneMatch::Missing)
+                    && cache.has_custom_store()
+                    && let Some(lid) = cache
+                        .get_forward_candidate_checked(phone)
+                        .await
+                        .map_err(|_| ())?
+                {
+                    let reverse = self
+                        .persistence_manager
+                        .backend_ref()
+                        .get_lid_mapping(&lid)
+                        .await
+                        .map_err(|_| ())?;
+                    Some((lid, reverse))
+                } else {
+                    None
+                };
                 let guard = cache.lock_mutation().await;
                 if snapshot
                     == (
@@ -312,9 +335,16 @@ impl Client {
                     {
                         return Err(());
                     }
-                    if matches!(owner, DurablePhoneMatch::Missing)
-                        && cache.has_custom_store()
+                    if let Some((lid, reverse)) = fallback
                         && let Some(entry) = Box::pin(cache.shared_device_route(phone)).await
+                        && entry.lid.as_ref() == lid.as_str()
+                        && reverse.is_none_or(|row| {
+                            row.phone_number == phone
+                                || (row.updated_at < entry.created_at
+                                    && crate::lid_pn_cache::is_live_phone_authority(
+                                        entry.learning_source,
+                                    ))
+                        })
                     {
                         owner = DurablePhoneMatch::Live(entry);
                     }
@@ -346,7 +376,9 @@ impl Client {
                 cache.index_device_pair(&entry, &guard).await;
                 entry.lid
             }
-            DurablePhoneMatch::Missing | DurablePhoneMatch::RejectedHistorical => return Ok(None),
+            DurablePhoneMatch::Missing
+            | DurablePhoneMatch::Rejected
+            | DurablePhoneMatch::RejectedHistorical => return Ok(None),
             DurablePhoneMatch::Unsettled => return Err(()),
         };
         if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
