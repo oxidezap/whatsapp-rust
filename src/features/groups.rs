@@ -9009,22 +9009,40 @@ impl Client {
 fn extract_invite_code(input: &str) -> Option<&str> {
     let input = input.trim();
 
-    // whatsapp://chat/?code=CODE or web.whatsapp.com/.../accept/?code=CODE
-    if let Some(code) = extract_code_param(input) {
-        return Some(code);
-    }
+    let code = if let Some((scheme, rest)) = input.split_once("://") {
+        // URL schemes and hosts are case-insensitive; invite codes are not.
+        // A fragment is never part of the invite.
+        let rest = rest.split_once('#').map_or(rest, |(url, _)| url);
+        let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (host, tail) = rest.split_at(authority_end);
+        let (path, query) = tail
+            .split_once('?')
+            .map_or((tail, None), |(path, query)| (path, Some(query)));
+        let http = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
 
-    // https://chat.whatsapp.com/invite/CODE or https://chat.whatsapp.com/CODE
-    let stripped = input
-        .strip_prefix("https://chat.whatsapp.com/")
-        .or_else(|| input.strip_prefix("http://chat.whatsapp.com/"));
-
-    let code = if let Some(path) = stripped {
-        let path = path.strip_prefix("invite/").unwrap_or(path);
-        path.split('?').next().unwrap_or(path).trim_end_matches('/')
-    } else if input.contains("://") || input.contains('?') {
-        // Looks like a URL we don't recognize or one with an empty code= param
-        return None;
+        if http && host.eq_ignore_ascii_case("chat.whatsapp.com") {
+            // The path identifies the group; query parameters do not replace it.
+            let path = path.strip_prefix('/').unwrap_or(path);
+            let path = path.strip_prefix("invite/").unwrap_or(path);
+            path.trim_end_matches('/')
+        } else if (http && host.eq_ignore_ascii_case("web.whatsapp.com"))
+            || (scheme.eq_ignore_ascii_case("whatsapp")
+                && host.eq_ignore_ascii_case("chat")
+                && (path.is_empty() || path == "/"))
+        {
+            extract_code_param(query?)?
+        } else {
+            // Unrecognized URLs must not supply an invite through a query parameter.
+            return None;
+        }
+    } else if input.contains('?') {
+        // Preserve support for query-based invite links copied without a scheme.
+        let (host, _) = input.split_once(['/', '?'])?;
+        if !host.eq_ignore_ascii_case("web.whatsapp.com") {
+            return None;
+        }
+        let input = input.split_once('#').map_or(input, |(url, _)| url);
+        extract_code_param(input.split_once('?')?.1)?
     } else {
         input.trim_end_matches('/')
     };
@@ -9032,8 +9050,7 @@ fn extract_invite_code(input: &str) -> Option<&str> {
     if code.is_empty() { None } else { Some(code) }
 }
 
-fn extract_code_param(input: &str) -> Option<&str> {
-    let query = input.split('?').nth(1)?;
+fn extract_code_param(query: &str) -> Option<&str> {
     for pair in query.split('&') {
         if let Some(val) = pair.strip_prefix("code=") {
             let val = val.trim_end_matches('/');
@@ -11486,6 +11503,49 @@ mod tests {
         assert!(extract_invite_code("https://chat.whatsapp.com/invite/").is_none());
         assert!(extract_invite_code("whatsapp://chat/?code=").is_none());
         assert!(extract_invite_code("whatsapp://chat/?code=&other=1").is_none());
+    }
+
+    #[test]
+    fn invite_links_use_the_code_from_the_supported_url() {
+        for (input, expected) in [
+            ("HTTPS://CHAT.WHATSAPP.COM/AbCdEfGh", "AbCdEfGh"),
+            ("Http://Chat.WhatsApp.Com/invite/AbCdEfGh/", "AbCdEfGh"),
+            ("https://chat.whatsapp.com/AbCdEfGh#section", "AbCdEfGh"),
+            (
+                "https://chat.whatsapp.com/AbCdEfGh/?utm=test#section",
+                "AbCdEfGh",
+            ),
+            ("https://chat.whatsapp.com/AbCdEfGh?code=Other", "AbCdEfGh"),
+            (
+                "https://chat.whatsapp.com/AbCdEfGh#section?code=Other",
+                "AbCdEfGh",
+            ),
+            (
+                "HTTPS://WEB.WHATSAPP.COM/accept/?code=AbCdEfGh#section",
+                "AbCdEfGh",
+            ),
+            ("WHATSAPP://CHAT/?code=AbCdEfGh&other=1", "AbCdEfGh"),
+            ("web.whatsapp.com/accept?code=AbCdEfGh", "AbCdEfGh"),
+        ] {
+            assert_eq!(extract_invite_code(input), Some(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn invite_links_reject_unrecognized_or_empty_urls() {
+        for input in [
+            "https://example.com/accept?code=AbCdEfGh",
+            "https://web.whatsapp.com.example.com/accept?code=AbCdEfGh",
+            "https://chat.whatsapp.com@example.com/AbCdEfGh?code=Other",
+            "ftp://chat.whatsapp.com/AbCdEfGh",
+            "whatsapp://send/?code=AbCdEfGh",
+            "https://chat.whatsapp.com/#section",
+            "https://chat.whatsapp.com/?code=AbCdEfGh",
+            "https://web.whatsapp.com/accept#section?code=AbCdEfGh",
+            "https://web.whatsapp.com/accept#section",
+        ] {
+            assert_eq!(extract_invite_code(input), None, "{input}");
+        }
     }
 
     #[tokio::test]
