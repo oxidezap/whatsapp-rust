@@ -41,7 +41,7 @@
     "src/features/chat_actions.rs": 2473,
     "src/features/community.rs": 1776,
     "src/features/group_history.rs": 1658,
-    "src/features/groups.rs": 21188,
+    "src/features/groups.rs": 21073,
     "src/features/labels.rs": 2256,
     "src/features/link_preview.rs": 3374,
     "src/features/message_edit.rs": 1465,

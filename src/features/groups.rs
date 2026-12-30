@@ -8998,52 +8998,8 @@ impl Client {
     }
 }
 
-/// Extract the invite code from any supported invite URL format.
-///
-/// Handles all WA Web patterns:
-/// - `https://chat.whatsapp.com/CODE?query`
-/// - `https://chat.whatsapp.com/invite/CODE?query`
-/// - `https://web.whatsapp.com/.../accept/?code=CODE&...`
-/// - `whatsapp://chat/?code=CODE`
-/// - bare code string
-fn extract_invite_code(input: &str) -> Option<&str> {
-    let input = input.trim();
-
-    // whatsapp://chat/?code=CODE or web.whatsapp.com/.../accept/?code=CODE
-    if let Some(code) = extract_code_param(input) {
-        return Some(code);
-    }
-
-    // https://chat.whatsapp.com/invite/CODE or https://chat.whatsapp.com/CODE
-    let stripped = input
-        .strip_prefix("https://chat.whatsapp.com/")
-        .or_else(|| input.strip_prefix("http://chat.whatsapp.com/"));
-
-    let code = if let Some(path) = stripped {
-        let path = path.strip_prefix("invite/").unwrap_or(path);
-        path.split('?').next().unwrap_or(path).trim_end_matches('/')
-    } else if input.contains("://") || input.contains('?') {
-        // Looks like a URL we don't recognize or one with an empty code= param
-        return None;
-    } else {
-        input.trim_end_matches('/')
-    };
-
-    if code.is_empty() { None } else { Some(code) }
-}
-
-fn extract_code_param(input: &str) -> Option<&str> {
-    let query = input.split('?').nth(1)?;
-    for pair in query.split('&') {
-        if let Some(val) = pair.strip_prefix("code=") {
-            let val = val.trim_end_matches('/');
-            if !val.is_empty() {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
+mod invite;
+use invite::extract_invite_code;
 
 #[cfg(test)]
 mod tests {
@@ -11415,77 +11371,6 @@ mod tests {
         assert_eq!(info.participants, vec![lid.clone()]);
         assert!(info.phone_jid_for_lid_user(&lid.user).is_none());
         assert_eq!(transport.sent().len(), 1);
-    }
-
-    #[test]
-    fn test_extract_invite_code() {
-        // Pattern 3: most common
-        assert_eq!(
-            extract_invite_code("https://chat.whatsapp.com/AbCdEfGh").unwrap(),
-            "AbCdEfGh"
-        );
-        assert_eq!(
-            extract_invite_code("http://chat.whatsapp.com/AbCdEfGh").unwrap(),
-            "AbCdEfGh"
-        );
-
-        // With query params
-        assert_eq!(
-            extract_invite_code("https://chat.whatsapp.com/AbCdEfGh?fbclid=123&utm_source=x")
-                .unwrap(),
-            "AbCdEfGh"
-        );
-
-        // Trailing slash
-        assert_eq!(
-            extract_invite_code("https://chat.whatsapp.com/AbCdEfGh/").unwrap(),
-            "AbCdEfGh"
-        );
-
-        // Pattern 2: /invite/ prefix
-        assert_eq!(
-            extract_invite_code("https://chat.whatsapp.com/invite/AbCdEfGh").unwrap(),
-            "AbCdEfGh"
-        );
-        assert_eq!(
-            extract_invite_code("https://chat.whatsapp.com/invite/AbCdEfGh?utm=test").unwrap(),
-            "AbCdEfGh"
-        );
-
-        // Pattern 1: web.whatsapp.com/accept?code=
-        assert_eq!(
-            extract_invite_code("https://web.whatsapp.com/accept?code=AbCdEfGh").unwrap(),
-            "AbCdEfGh"
-        );
-        assert_eq!(
-            extract_invite_code("https://web.whatsapp.com/accept/?code=AbCdEfGh&other=1").unwrap(),
-            "AbCdEfGh"
-        );
-
-        // Pattern 4: deep link
-        assert_eq!(
-            extract_invite_code("whatsapp://chat/?code=AbCdEfGh").unwrap(),
-            "AbCdEfGh"
-        );
-        assert_eq!(
-            extract_invite_code("whatsapp://chat?code=AbCdEfGh&extra=y").unwrap(),
-            "AbCdEfGh"
-        );
-
-        // Bare code
-        assert_eq!(extract_invite_code("AbCdEfGh").unwrap(), "AbCdEfGh");
-        assert_eq!(extract_invite_code("AbCdEfGh/").unwrap(), "AbCdEfGh");
-
-        // Whitespace
-        assert_eq!(extract_invite_code("  AbCdEfGh  ").unwrap(), "AbCdEfGh");
-
-        // Empty / malformed inputs return None
-        assert!(extract_invite_code("").is_none());
-        assert!(extract_invite_code("   ").is_none());
-        assert!(extract_invite_code("https://chat.whatsapp.com/").is_none());
-        assert!(extract_invite_code("https://chat.whatsapp.com/invite/").is_none());
-        assert!(extract_invite_code("whatsapp://chat/?code=").is_none());
-        assert!(extract_invite_code("whatsapp://chat/?code=&other=1").is_none());
     }
 
     #[tokio::test]
