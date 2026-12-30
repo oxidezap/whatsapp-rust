@@ -9,6 +9,7 @@ const REPAIR_BUDGET: Duration = Duration::from_secs(1);
 pub(super) enum RetirementQuery<'a> {
     Session(&'a CachedMapping),
     Ownership(Option<&'a str>),
+    Historical(&'a str),
 }
 
 fn marker_key(phone: &str, lid: Option<&str>) -> String {
@@ -110,11 +111,13 @@ impl LidPnCache {
             let lid = match query {
                 RetirementQuery::Session(entry) => Some(entry.lid.as_ref()),
                 RetirementQuery::Ownership(lid) => lid,
+                RetirementQuery::Historical(lid) => Some(lid),
             };
             let applies = |row: &Arc<CachedMapping>| {
                 row.is_retired_phone_observation()
                     && row.phone_number.as_ref() == phone
-                    && lid.is_none_or(|lid| row.lid.as_ref() == lid)
+                    && (matches!(query, RetirementQuery::Historical(_))
+                        || lid.is_none_or(|lid| row.lid.as_ref() == lid))
                     && !matches!(query, RetirementQuery::Session(entry) if row.created_at < entry.created_at)
             };
             let local = self.device_phone_entry(phone).await;

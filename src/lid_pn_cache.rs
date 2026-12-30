@@ -14,7 +14,7 @@ pub use wacore::types::{LearningSource, LidPnEntry};
 pub(crate) enum ContactMapping {
     Conflict,
     Compatible,
-    Owner { rank: i64, source: LearningSource },
+    Owner(LidPnEntry),
 }
 
 pub(crate) fn is_stale_source(source: LearningSource) -> bool {

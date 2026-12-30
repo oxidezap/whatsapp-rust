@@ -4,7 +4,7 @@ impl LidPnCache {
     #[cfg(test)]
     pub(crate) async fn hold_phone_read_for_test(&self) -> impl Drop + '_ {
         self.pn_to_entry
-            .local_for_tests()
+            .as_local()
             .unwrap()
             .hold_read_for_test()
             .await

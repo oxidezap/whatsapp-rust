@@ -76,45 +76,38 @@ async fn persist_contact_observations(
             continue;
         }
         let cache = &client.lid_pn_cache;
-        let mapping = cache
-            .contact_mapping(&lid, &phone)
-            .await
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
-        if matches!(mapping, ContactMapping::Conflict) {
+        let wacore::store::traits::LidPnMappingSnapshot { by_lid, by_phone } =
+            backend.get_lid_pn_mapping_snapshot(&phone, &lid).await?;
+        if by_lid
+            .as_ref()
+            .is_some_and(|row| row.phone_number != phone || row.lid != lid)
+            || by_phone
+                .as_ref()
+                .is_some_and(|row| row.lid != lid || row.phone_number != phone)
+        {
             reconcile.push(phone);
             continue;
         }
-        let wacore::store::traits::LidPnMappingSnapshot { by_lid, by_phone } =
-            backend.get_lid_pn_mapping_snapshot(&phone, &lid).await?;
-        if by_lid.as_ref().is_some_and(|row| row.phone_number != phone)
-            || by_phone.as_ref().is_some_and(|row| row.lid != lid)
-        {
-            reconcile.push(phone);
-        } else {
-            if let Some(stored) = by_lid.filter(crate::lid_pn_cache::is_historical_mapping) {
-                let ContactMapping::Owner { rank, source } = mapping else {
-                    if by_phone.is_some_and(|row| {
-                        row.phone_number == phone && row.updated_at == stored.updated_at
-                    }) && stored.lid == lid
-                        && cache.retired_phone_owner_checked(&phone).await?.is_none()
-                    {
-                        client.restore_historical_route(stored, &guard).await;
-                    }
-                    continue;
-                };
-                if rank > stored.updated_at
-                    && cache.has_pending_discovery_migration(&phone, &lid).await
-                    && !cache.is_retired_phone_pair(&phone, &lid).await?
-                {
-                    confirmations.push(crate::lid_pn_cache::LidPnEntry::with_timestamp(
-                        lid, phone, rank, source,
-                    ));
+        let historical = by_lid.filter(crate::lid_pn_cache::is_historical_mapping);
+        let mapping = cache
+            .contact_mapping(&lid, &phone, historical.as_ref().map(|row| row.updated_at))
+            .await
+            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        match (mapping, historical) {
+            (ContactMapping::Conflict, _) => reconcile.push(phone),
+            (ContactMapping::Compatible, Some(stored)) => {
+                if by_phone.is_some_and(|row| row.updated_at == stored.updated_at) {
+                    client.restore_historical_route(stored, &guard).await;
                 }
-                continue;
+            }
+            (ContactMapping::Owner(entry), Some(_)) => {
+                if cache.has_pending_discovery_migration(&phone, &lid).await {
+                    confirmations.push(entry);
+                }
             }
             // An earlier batch can have saved this exact pair before its
             // final write failed. Re-enter learning to finish owed migration.
-            seeds.push((lid, phone));
+            (_, None) => seeds.push((lid, phone)),
         }
     }
     if !seeds.is_empty() || !confirmations.is_empty() {
@@ -321,6 +314,78 @@ mod tests {
                     .map(|row| (row.created_at, row.learning_source)),
                 forward.then_some(expected)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn pair_marker_alone_blocks_historical_replay_after_restart() {
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let open = async || {
+            let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+                crate::cache_config::CacheStores::default().with_lid_pn_cache(store.clone()),
+            );
+            let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                Arc::new(wacore::store::InMemoryBackend::new()),
+                Arc::new(crate::TokioRuntime),
+                config,
+            )
+            .await;
+            wait_for_lid_pn_startup(&client).await;
+            client
+        };
+        let lid = "100000000000102";
+        let phone = "12025550101";
+        let client = open().await;
+        for (number, rank) in [(phone, 1), ("12025550102", 2)] {
+            client
+                .lid_pn_cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid,
+                    number,
+                    rank,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        drop(client);
+        {
+            let mut records = store.map.lock().unwrap();
+            let retired = records
+                .remove(&("lid_pn_by_pn".into(), phone.into()))
+                .unwrap();
+            records.clear();
+            records.insert(
+                ("lid_pn_by_pn".into(), format!("retired:{phone}:{lid}")),
+                retired,
+            );
+        }
+        let client = open().await;
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.into(),
+                phone_number: phone.into(),
+                created_at: -1,
+                updated_at: -1,
+                learning_source: LearningSource::MigrationSyncOld.as_str().into(),
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            persist_contact_observations(&client, vec![(lid.into(), phone.into())])
+                .await
+                .unwrap();
+            assert!(client.lid_pn_cache.get_current_lid(phone).await.is_none());
+            assert!(
+                client
+                    .get_lid_pn_entry_by_user(phone, false)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            client.warm_up_lid_pn_cache().await.unwrap();
+            assert!(client.lid_pn_cache.get_current_lid(phone).await.is_none());
         }
     }
 

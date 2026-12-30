@@ -103,6 +103,7 @@ impl CacheStore for HostMappings {
     }
 }
 
+mod restoration;
 mod retirement;
 
 #[tokio::test]

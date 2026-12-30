@@ -666,7 +666,7 @@ impl DeviceRegistryCache {
     pub(crate) fn local_for_tests(
         &self,
     ) -> Option<&crate::cache::Cache<Arc<str>, Arc<wacore::store::traits::DeviceListRecord>>> {
-        self.cache.local_for_tests()
+        self.cache.as_local()
     }
 
     pub(crate) fn new(

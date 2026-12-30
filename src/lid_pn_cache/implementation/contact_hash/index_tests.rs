@@ -480,7 +480,10 @@ async fn custom_phone_retirement_remains_readable_as_history() {
     );
     assert!(cache.get_current_lid(phone).await.is_none());
     assert!(matches!(
-        cache.contact_mapping(replacement, phone).await.unwrap(),
+        cache
+            .contact_mapping(replacement, phone, None)
+            .await
+            .unwrap(),
         crate::lid_pn_cache::ContactMapping::Compatible
     ));
     let durable = LidPnMappingEntry {

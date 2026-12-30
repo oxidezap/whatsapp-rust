@@ -267,7 +267,67 @@ fn decode_cached_value<V: DeserializeOwned>(namespace: &str, key: &str, bytes: &
         .ok()
 }
 
-// ── Internal storage variant ──────────────────────────────────────────────────
+#[cold]
+fn warn_host_failure(namespace: &str, key: &str, operation: &str) {
+    log::warn!(
+        "TypedCache[{namespace}]: {operation} failed for {}",
+        wacore_binary::jid::ObservedJid::from(key)
+    );
+}
+
+// Once the key and value are encoded, every cache shares the same host I/O.
+#[inline(never)]
+async fn read_host(
+    store: &Arc<dyn CacheStore>,
+    namespace: &'static str,
+    key: &str,
+) -> CacheResult<Option<Vec<u8>>> {
+    if suppressed_is_suppressed(store, namespace, key) {
+        return Err(CacheError::new(std::io::Error::other(
+            "cache entry is suppressed",
+        )));
+    }
+    store
+        .get(namespace, key)
+        .await
+        .inspect_err(|_| warn_host_failure(namespace, key, "get"))
+}
+
+#[inline(never)]
+async fn write_host(
+    store: &Arc<dyn CacheStore>,
+    namespace: &'static str,
+    key: String,
+    value: serde_json::Result<Vec<u8>>,
+    ttl: Option<Duration>,
+    watermark: u64,
+) -> CacheResult<()> {
+    let bytes = value.map_err(|error| {
+        warn_host_failure(namespace, &key, "serialise");
+        CacheError::new(error)
+    })?;
+    store
+        .set(namespace, &key, &bytes, ttl)
+        .await
+        .inspect_err(|_| warn_host_failure(namespace, &key, "set"))?;
+    suppressed_clear(store, namespace, Some(&key), watermark);
+    Ok(())
+}
+
+#[inline(never)]
+async fn delete_host(
+    store: &Arc<dyn CacheStore>,
+    namespace: &'static str,
+    key: String,
+    watermark: u64,
+) -> CacheResult<()> {
+    store
+        .delete(namespace, &key)
+        .await
+        .inspect_err(|_| warn_host_failure(namespace, &key, "delete"))?;
+    suppressed_clear(store, namespace, Some(&key), watermark);
+    Ok(())
+}
 
 enum Inner<K, V> {
     Local(Cache<K, V>),
@@ -278,8 +338,6 @@ enum Inner<K, V> {
         _marker: PhantomData<fn(K, V)>,
     },
 }
-
-// ── TypedCache ─────────────────────────────────────────────────────────────────
 
 /// A cache over `K → V` backed by either the in-process cache or any [`CacheStore`].
 ///
@@ -295,8 +353,7 @@ where
     K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    #[cfg(test)]
-    pub(crate) fn local_for_tests(&self) -> Option<&Cache<K, V>> {
+    pub(crate) fn as_local(&self) -> Option<&Cache<K, V>> {
         match &self.inner {
             Inner::Local(cache) => Some(cache),
             Inner::Custom { .. } => None,
@@ -393,20 +450,8 @@ where
                 store, namespace, ..
             } => {
                 let key_str = key.to_string();
-                if suppressed_is_suppressed(store, namespace, &key_str) {
-                    return None;
-                }
-                match store.get(namespace, &key_str).await {
-                    Ok(Some(bytes)) => decode_cached_value(namespace, &key_str, &bytes),
-                    Ok(None) => None,
-                    Err(_) => {
-                        log::warn!(
-                            "TypedCache[{namespace}]: get failed for {}",
-                            wacore_binary::jid::ObservedJid::from(key_str.as_str())
-                        );
-                        None
-                    }
-                }
+                let bytes = read_host(store, namespace, &key_str).await.ok()??;
+                decode_cached_value(namespace, &key_str, &bytes)
             }
         }
     }
@@ -425,12 +470,7 @@ where
                 store, namespace, ..
             } => {
                 let key_str = key.to_string();
-                if suppressed_is_suppressed(store, namespace, &key_str) {
-                    return Err(CacheError::new(std::io::Error::other(
-                        "cache entry is suppressed",
-                    )));
-                }
-                match store.get(namespace, &key_str).await? {
+                match read_host(store, namespace, &key_str).await? {
                     Some(bytes) => decode_cached_value(namespace, &key_str, &bytes)
                         .map(Some)
                         .ok_or_else(|| {
@@ -494,27 +534,15 @@ where
                 ttl,
                 ..
             } => {
-                let key_str = key.to_string();
-                match serde_json::to_vec(&value) {
-                    Ok(bytes) => {
-                        if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
-                            log::warn!(
-                                "TypedCache[{namespace}]: set failed for {}",
-                                wacore_binary::jid::ObservedJid::from(key_str.as_str())
-                            );
-                            return Err(e);
-                        }
-                        suppressed_clear(store, namespace, Some(&key_str), watermark);
-                        Ok(())
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "TypedCache[{namespace}]: serialise failed for {}",
-                            wacore_binary::jid::ObservedJid::from(key_str.as_str())
-                        );
-                        Err(CacheError::new(e))
-                    }
-                }
+                write_host(
+                    store,
+                    namespace,
+                    key.to_string(),
+                    serde_json::to_vec(&value),
+                    *ttl,
+                    watermark,
+                )
+                .await
             }
         }
     }
@@ -553,17 +581,7 @@ where
             Inner::Local(cache) => cache.invalidate(key).await,
             Inner::Custom {
                 store, namespace, ..
-            } => {
-                let key_str = key.to_string();
-                if let Err(error) = store.delete(namespace, &key_str).await {
-                    log::warn!(
-                        "TypedCache[{namespace}]: delete failed for {}",
-                        wacore_binary::jid::ObservedJid::from(key_str.as_str())
-                    );
-                    return Err(error);
-                }
-                suppressed_clear(store, namespace, Some(&key_str), watermark);
-            }
+            } => delete_host(store, namespace, key.to_string(), watermark).await?,
         }
         Ok(())
     }

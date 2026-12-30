@@ -610,9 +610,8 @@ impl LidPnCache {
     /// The cache holds `Arc<CachedMapping>`; return the LID user as an (inline for
     /// typical ~15-digit LIDs) `CompactString` instead of deep-cloning a `String`.
     pub async fn get_current_lid(&self, phone: &str) -> Option<CompactString> {
-        self.phone_entry(phone)
+        self.current_phone_entry(phone)
             .await
-            .filter(|entry| !entry.is_retired_phone_observation())
             .map(|e| CompactString::from(&*e.lid))
     }
 
@@ -636,10 +635,7 @@ impl LidPnCache {
         &self,
         phone: &str,
     ) -> Option<(CompactString, bool, bool)> {
-        let entry = self
-            .phone_entry(phone)
-            .await
-            .filter(|entry| !entry.is_retired_phone_observation())?;
+        let entry = self.current_phone_entry(phone).await?;
         let (persisted, value_pending) = match &self.persisted {
             Some(cache) => cache.get(phone).await.map_or((false, false), |stored| {
                 let matches = stored.lid.as_ref() == &*entry.lid;
@@ -880,9 +876,8 @@ impl LidPnCache {
 
     /// Get the full entry for a phone number.
     pub async fn get_entry_by_phone(&self, phone: &str) -> Option<LidPnEntry> {
-        self.phone_entry(phone)
+        self.current_phone_entry(phone)
             .await
-            .filter(|entry| !entry.is_retired_phone_observation())
             .map(|entry| entry.to_entry())
     }
 
@@ -1288,19 +1283,12 @@ impl LidPnCache {
         }
     }
 
-    /// Warm up the cache with entries from persistent storage.
-    ///
-    /// This should be called during client initialization to populate
-    /// the cache from the database. Initial bootstrap preserves locally written
-    /// LID directions and prefers live PN entries on equal timestamps. Newer PN
-    /// timestamps still win. Local hashes are rebuilt from the winning entries.
+    /// Bootstrap preserves local LID writes and prefers live phone entries
+    /// on equal timestamps. The winning entries supply the local hashes.
     #[cfg(any(test, feature = "bench-harness"))]
     pub async fn warm_up(&self, entries: impl IntoIterator<Item = LidPnEntry>) {
-        self.warm_up_impl(
-            entries.into_iter().map(|entry| (entry, true)),
-            WarmPending::Empty,
-        )
-        .await;
+        let owners = entries.into_iter().map(|entry| (entry, true));
+        self.warm_up_impl(owners, WarmPending::Empty).await;
     }
 
     pub(crate) async fn warm_up_impl(
@@ -1342,6 +1330,12 @@ impl LidPnCache {
         }
 
         for (entry, owner) in entries {
+            if owner
+                && super::is_ranked_historical_alias(entry.learning_source, entry.created_at)
+                && !self.can_warm_historical_owner(&entry).await
+            {
+                continue;
+            }
             let preserve_lid = live_lids.contains(&entry.lid)
                 || self.retained_phone_conflicts(&entry.lid, &entry.phone_number);
             let write = MappingWrite::WarmUp {

@@ -1,5 +1,6 @@
 use super::retirement::RetirementQuery;
 use super::*;
+use crate::lid_pn_cache::ContactMapping;
 use std::future::Future;
 use wacore::store::error::{Result as StoreResult, StoreError};
 
@@ -11,28 +12,26 @@ enum ReversePhoneEvidence {
 }
 
 impl LidPnCache {
-    pub(in super::super) fn phone_entry<'a>(
+    pub(in super::super) fn current_phone_entry<'a>(
         &'a self,
         phone: &'a str,
     ) -> impl Future<Output = Option<Arc<CachedMapping>>> + 'a {
-        use futures::future::Either;
-        if !self.pn_to_entry.is_custom() {
-            return Either::Left(self.pn_to_entry.get(phone));
-        }
-        Either::Right(Box::pin(async move {
-            self.host_phone_entry(phone).await.ok().flatten()
-        }))
+        use futures::FutureExt;
+        self.phone_entry_checked(phone).map(|result| {
+            result
+                .ok()?
+                .filter(|entry| !entry.is_retired_phone_observation())
+        })
     }
 
-    pub(super) fn phone_entry_checked<'a>(
-        &'a self,
-        phone: &'a str,
-    ) -> impl Future<Output = CacheResult<Option<Arc<CachedMapping>>>> + 'a {
-        use futures::{FutureExt, future::Either};
-        if !self.pn_to_entry.is_custom() {
-            return Either::Left(self.pn_to_entry.get(phone).map(Ok));
+    pub(super) async fn phone_entry_checked(
+        &self,
+        phone: &str,
+    ) -> CacheResult<Option<Arc<CachedMapping>>> {
+        if let Some(local) = self.pn_to_entry.as_local() {
+            return Ok(local.get(phone).await);
         }
-        Either::Right(Box::pin(self.host_phone_entry(phone)))
+        Box::pin(self.host_phone_entry(phone)).await
     }
 
     #[inline(never)]
@@ -59,12 +58,13 @@ impl LidPnCache {
         Ok(Some(entry))
     }
 
+    #[inline(never)]
     pub(crate) async fn contact_mapping(
         &self,
         lid: &str,
         phone: &str,
-    ) -> CacheResult<crate::lid_pn_cache::ContactMapping> {
-        use crate::lid_pn_cache::ContactMapping;
+        historical_rank: Option<i64>,
+    ) -> CacheResult<ContactMapping> {
         let (by_lid, by_phone) = futures::future::try_join(
             self.lid_to_entry.get_checked(lid),
             self.pn_to_entry.get_checked(phone),
@@ -92,14 +92,65 @@ impl LidPnCache {
             by_lid.as_deref().filter(current),
             by_phone.as_deref().filter(current),
         ) {
-            (Some(left), Some(right)) if left.created_at > right.created_at => left,
-            (_, Some(right)) => right,
-            (Some(left), None) => left,
-            (None, None) => return Ok(ContactMapping::Compatible),
+            (Some(left), Some(right)) if left.created_at > right.created_at => Some(left),
+            (_, Some(right)) => Some(right),
+            (left, None) => left,
         };
-        Ok(ContactMapping::Owner {
-            rank: owner.created_at,
-            source: owner.learning_source,
+        if let Some(rank) = historical_rank {
+            // History needs a vacant number. A newer confirmation need only
+            // outrank the exclusions for its own pair, including partial writes.
+            let query = match owner {
+                Some(entry) if entry.created_at <= rank => return Ok(ContactMapping::Conflict),
+                Some(_) => RetirementQuery::Ownership(Some(lid)),
+                None => RetirementQuery::Historical(lid),
+            };
+            let excludes = |retired: &CachedMapping| {
+                retired.is_retired_phone_observation()
+                    && owner.is_none_or(|live| {
+                        retired.lid == live.lid && retired.created_at >= live.created_at
+                    })
+            };
+            if by_phone.as_deref().is_some_and(excludes)
+                || self
+                    .retained_retirement(phone, query)
+                    .await?
+                    .as_deref()
+                    .is_some_and(excludes)
+            {
+                return Ok(ContactMapping::Conflict);
+            }
+        }
+        Ok(owner.map_or(ContactMapping::Compatible, |entry| {
+            ContactMapping::Owner(entry.to_entry())
+        }))
+    }
+
+    pub(in super::super) async fn can_warm_historical_owner(&self, entry: &LidPnEntry) -> bool {
+        matches!(
+            self.contact_mapping(&entry.lid, &entry.phone_number, Some(entry.created_at))
+                .await,
+            Ok(ContactMapping::Compatible)
+        )
+    }
+
+    #[inline(never)]
+    pub(crate) async fn phone_restoration(
+        &self,
+        durable: &LidPnMappingEntry,
+    ) -> StoreResult<ContactMapping> {
+        if crate::lid_pn_cache::is_historical_mapping(durable) {
+            return Box::pin(self.contact_mapping(
+                &durable.lid,
+                &durable.phone_number,
+                Some(durable.updated_at),
+            ))
+            .await
+            .map_err(alias_cache_read_error);
+        }
+        Ok(if self.phone_alias_retired(durable).await? {
+            ContactMapping::Conflict
+        } else {
+            ContactMapping::Compatible
         })
     }
 
@@ -107,20 +158,10 @@ impl LidPnCache {
         &self,
         durable: &LidPnMappingEntry,
     ) -> StoreResult<bool> {
-        if !crate::lid_pn_cache::is_historical_mapping(durable) {
-            return Ok(!self.phone_alias_retired(durable).await?);
-        }
-        // Winning the phone index cannot displace even an observational
-        // reverse binding. Only a live confirmation can settle that conflict.
-        Ok(matches!(
-            self.contact_mapping(&durable.lid, &durable.phone_number)
-                .await
-                .map_err(alias_cache_read_error)?,
-            crate::lid_pn_cache::ContactMapping::Compatible
-        ) && self
-            .retired_phone_owner_checked(&durable.phone_number)
-            .await?
-            .is_none())
+        Ok(!matches!(
+            self.phone_restoration(durable).await?,
+            ContactMapping::Conflict
+        ))
     }
 
     pub(crate) fn append_retained_picture_phones(&self, hash: [u8; 3], phones: &mut Vec<String>) {

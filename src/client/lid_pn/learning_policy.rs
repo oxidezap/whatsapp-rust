@@ -484,16 +484,20 @@ impl Client {
         guard: &LidPnMutationGuard<'_>,
     ) -> Result<Option<RecordOutcome>, MappingLearningError> {
         let backend = self.persistence_manager.backend();
-        let LidPnMappingSnapshot { by_phone, by_lid } = backend
-            .get_lid_pn_mapping_snapshot(phone, lid)
+        let Some(incumbent) = backend
+            .get_pn_mapping(phone)
             .await
-            .map_err(mapping_read_error)?;
-        let Some(incumbent) = by_phone else {
+            .map_err(mapping_read_error)?
+        else {
             return Ok(None);
         };
         if incumbent.lid == lid {
             return Ok(None);
         }
+        let by_lid = backend
+            .get_lid_mapping(lid)
+            .await
+            .map_err(mapping_read_error)?;
         if let Some(entry) = self
             .newer_confirmed_phone_entry(lid, phone, by_lid.as_ref())
             .await?

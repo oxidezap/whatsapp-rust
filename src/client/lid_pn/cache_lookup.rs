@@ -3,7 +3,7 @@ use super::{
     Client, Jid, LidPnEntry, LidPnMappingEntry, MigrationWork, RecordOutcome, mapping_to_entry,
 };
 use crate::client::NotificationScope;
-use crate::lid_pn_cache::{LidPnMutationGuard, PicturePhoneOwner, WarmPending};
+use crate::lid_pn_cache::{ContactMapping, LidPnMutationGuard, PicturePhoneOwner, WarmPending};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use wacore::store::error::{Result as StoreResult, StoreError};
 
@@ -86,8 +86,10 @@ impl Client {
             PicturePhoneOwner::Durable => (None, true),
         };
         if prefer_durable && let Some(mapping) = mapping {
-            if cache.can_restore_phone_owner(&mapping).await? {
-                return Ok(DurablePhoneMatch::Stored(mapping));
+            match cache.phone_restoration(&mapping).await? {
+                ContactMapping::Owner(entry) => return Ok(DurablePhoneMatch::Live(entry.lid)),
+                ContactMapping::Compatible => return Ok(DurablePhoneMatch::Stored(mapping)),
+                ContactMapping::Conflict => {}
             }
             if cached.is_none() && crate::lid_pn_cache::is_historical_mapping(&mapping) {
                 return Ok(DurablePhoneMatch::RejectedHistorical);
@@ -362,31 +364,32 @@ impl Client {
         self.stage_durable_phone_owner(row, guard).await
     }
 
+    #[inline(never)]
     pub(super) async fn stage_durable_phone_owner(
         &self,
         mut row: LidPnMappingEntry,
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
-        match self.lid_pn_cache.can_restore_phone_owner(&row).await {
-            Ok(false) => return RecordOutcome::Skipped,
+        let retry = match self.lid_pn_cache.phone_restoration(&row).await {
+            Ok(ContactMapping::Conflict) => return RecordOutcome::Skipped,
             Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
-            Ok(true) => {}
-        }
-        let retry = match self
-            .newer_confirmed_phone_entry(&row.lid, &row.phone_number, Some(&row))
-            .await
-        {
-            Ok(entry) => entry,
-            Err(error) => return RecordOutcome::Failed(error),
+            Ok(ContactMapping::Owner(entry)) => Some(entry),
+            Ok(ContactMapping::Compatible) if crate::lid_pn_cache::is_historical_mapping(&row) => {
+                self.restore_historical_route(row, guard).await;
+                return RecordOutcome::Skipped;
+            }
+            Ok(ContactMapping::Compatible) => match self
+                .newer_confirmed_phone_entry(&row.lid, &row.phone_number, Some(&row))
+                .await
+            {
+                Ok(entry) => entry,
+                Err(error) => return RecordOutcome::Failed(error),
+            },
         };
         let (entry, work) = if let Some(live) = retry {
             self.lid_pn_cache.add_guarded(&live, guard).await;
             (live, MigrationWork::Full)
         } else {
-            if crate::lid_pn_cache::is_historical_mapping(&row) {
-                self.restore_historical_route(row, guard).await;
-                return RecordOutcome::Skipped;
-            }
             row.created_at = row.updated_at;
             let entry = mapping_to_entry(row);
             self.lid_pn_cache.restore_guarded(&entry, guard).await;
@@ -506,7 +509,11 @@ impl Client {
             }
         }
         let rejected = match owner {
-            Some(true) => !self.lid_pn_cache.can_restore_phone_owner(&mapping).await?,
+            Some(true) => match self.lid_pn_cache.phone_restoration(&mapping).await? {
+                ContactMapping::Owner(entry) => return Ok(Some(entry)),
+                ContactMapping::Conflict => true,
+                ContactMapping::Compatible => false,
+            },
             _ => self.lid_pn_cache.phone_alias_retired(&mapping).await?,
         };
         if rejected {
