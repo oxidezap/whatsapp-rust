@@ -47,6 +47,7 @@ voip-control = []
 voip = ["voip-control", "dep:aes-gcm", "dep:zerocopy", "wacore-derive/verify-protobuf"]
 # Built-in PCM/MLOW adapter. Encoded audio transport needs only `voip`.
 voip-mlow = ["voip"]
+voip-neteq = ["voip-mlow", "dep:neteq"]
 # Heap profiling of the codec hot paths via the `voip_profile` example (dhat as global allocator).
 # Dev/profiling only; off by default and not pulled into normal builds.
 dhat-heap = []
@@ -56,6 +57,7 @@ dhat-heap = []
 bench-internals = []
 
 [dependencies]
+neteq = { version = "=1.0.4", default-features = false, optional = true }
 aes = { workspace = true }
 aes-gcm = { workspace = true, optional = true }
 async-channel = { workspace = true }
