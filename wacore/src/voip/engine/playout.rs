@@ -49,6 +49,9 @@ impl Release {
         seq == next
             || covers(self.due)
             || (needs_audio && covers(self.before_underrun))
+            // A codec correction can strand Opus behind a second gap.
+            // Stop at the last speech packet so trailing loss markers
+            // leave earlier speech a chance to arrive.
             || (codec == AudioCodec::Opus && covers(self.speech))
     }
 
@@ -253,6 +256,9 @@ impl Order {
             .retain(|old| now.saturating_sub(old.left) < MAX_AGE_MS);
         if let Some(old) = self.retired.iter_mut().find(|old| old.ssrc == header.ssrc) {
             let advancing = (header.sequence_number.wrapping_sub(old.sequence) as i16) > 0;
+            // One delayed packet can look like a handover. Require fresh
+            // progress from the old source and a missed interval on the
+            // active one before discarding its queued speech.
             if !advancing
                 || self.returning != Some(old.ssrc)
                 || now.saturating_sub(last.latest_arrival) < cadence
@@ -325,6 +331,9 @@ impl Order {
             return Some(packet);
         }
         if let Payload::Speech(bytes) = &packet.payload {
+            // Keep native Opus latency unchanged. MLow waits to protect its
+            // predictor only for gaps that fit the queue. Bypassing a
+            // nonempty queue could skip earlier speech.
             if self.held.is_empty()
                 && (codec == AudioCodec::Opus || usize::from(step) > MAX_HELD_SPEECH + 1)
             {
