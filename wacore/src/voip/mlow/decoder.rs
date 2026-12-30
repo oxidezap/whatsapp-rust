@@ -186,18 +186,8 @@ impl MlowDecoder {
         }
         if self.redundancy > 0 {
             return match depack_split_red(payload) {
-                // the main (current) frame is last; its slice borrows `payload`, not `self`, so it
-                // can drive the decode directly (no copy).
-                //
-                // Through `decode_inner`, not `decode_frame`: a redundancy wrapper is chosen by the
-                // payload type, and nothing stops the frame inside it from being a multiframe
-                // envelope. Going straight to `decode_frame` would read that envelope's indicator
-                // as a SID and answer comfort noise -- the same total silence this triage exists to
-                // prevent, just reached through the RED payload type instead of the bare one.
-                Ok(frames) => match frames.last() {
-                    Some(main) => self.decode_inner(main.data),
-                    None => self.decode_frame(&[]),
-                },
+                // SplitRed can wrap a multiframe envelope, whose indicator resembles a SID.
+                Ok(main) => self.decode_inner(main.data),
                 Err(e) => {
                     log::warn!("mlow RED depacketization failed: {e:?}");
                     self.report.concealed = self.report.concealed.saturating_add(1);

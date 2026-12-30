@@ -37,8 +37,8 @@ pub struct MlowPcmFrame {
 }
 
 /// Per-stream decoder for clients using encoded audio on direct calls.
-/// One backend handles every duration at the current PCM rate, preserving
-/// predictor history when duration changes. If the backend is unavailable
+/// Each rate keeps its own predictor across duration and rate changes.
+/// Backend availability is checked once per rate until reset. If unavailable
 /// at 16 kHz, [MlowDecoder] handles 20, 60 and 120 ms frames and 10 ms frames
 /// are concealed. The application handles resampling and playout. Encoded
 /// endpoints also require an application-provided transmit source. Route
@@ -57,13 +57,14 @@ pub struct MlowPcmFrame {
 /// }
 /// ```
 pub struct MlowSwbDecoder<B> {
-    wideband: MlowDecoder,
-    decoder: Option<ActiveDecoder<B>>,
+    wideband: Option<Decoder<B>>,
+    superwideband: Option<Decoder<B>>,
 }
 
-enum ActiveDecoder<B> {
-    Builtin,
-    External { sample_rate: u32, backend: B },
+enum Decoder<B> {
+    Builtin(Box<MlowDecoder>),
+    External(B),
+    Unsupported,
 }
 
 impl<B: MlowSwbBackend> Default for MlowSwbDecoder<B> {
@@ -75,15 +76,14 @@ impl<B: MlowSwbBackend> Default for MlowSwbDecoder<B> {
 impl<B: MlowSwbBackend> MlowSwbDecoder<B> {
     pub fn new() -> Self {
         Self {
-            wideband: MlowDecoder::new(),
-            decoder: None,
+            wideband: None,
+            superwideband: None,
         }
     }
 
     /// Call on a source change or stream discontinuity.
     pub fn reset(&mut self) {
-        self.wideband.reset();
-        self.decoder = None;
+        *self = Self::new();
     }
 
     /// Feed one MLow payload in sequence order. Returns None for an unsupported
@@ -95,6 +95,7 @@ impl<B: MlowSwbBackend> MlowSwbDecoder<B> {
             || packet.format.rtp_profile != AudioRtpProfile::Mlow
             || packet.format.channels != 1
             || packet.format.rtp_clock_rate != 16_000
+            || !packet.format.is_valid()
             || packet.payload_type > 127
             || !packet.format.accepts_rtp_payload_type(packet.payload_type)
         {
@@ -102,8 +103,7 @@ impl<B: MlowSwbBackend> MlowSwbDecoder<B> {
         }
         let main = match packet.payload_type {
             RTP_PAYLOAD_TYPE_MLOW_RED => {
-                let blocks = depack_split_red(&packet.data).ok()?;
-                let main = blocks.last()?;
+                let main = depack_split_red(&packet.data).ok()?;
                 // Do not guess at the time unit of a nonzero main offset.
                 if main.time_code != 0 {
                     return None;
@@ -170,63 +170,32 @@ impl<B: MlowSwbBackend> MlowSwbDecoder<B> {
         if !(2..=1276).contains(&frame.len()) {
             return None;
         }
-        match &mut self.decoder {
-            Some(ActiveDecoder::Builtin) if sample_rate == 16_000 => {
-                return self.decode_builtin(frame, count);
+        let slot = match sample_rate {
+            16_000 => &mut self.wideband,
+            32_000 => &mut self.superwideband,
+            _ => return None,
+        };
+        match slot.get_or_insert_with(|| match B::new(sample_rate) {
+            Some(backend) => Decoder::External(backend),
+            None if sample_rate == 16_000 => Decoder::Builtin(Box::default()),
+            None => Decoder::Unsupported,
+        }) {
+            Decoder::Unsupported => None,
+            Decoder::Builtin(_) if count == 160 => None,
+            Decoder::Builtin(decoder) => {
+                let pcm = decoder.decode(frame);
+                Some((pcm, decoder.take_frame_report()))
             }
-            Some(ActiveDecoder::External {
-                sample_rate: current,
-                backend,
-            }) if *current == sample_rate => {
+            Decoder::External(backend) => {
                 let pcm = backend.decode(frame)?;
                 if !valid_pcm(&pcm, count) {
-                    // A backend violating its output contract may already have advanced.
-                    self.decoder = None;
+                    // A contract violation can advance this rate's predictor.
+                    *slot = None;
                     return None;
                 }
-                return Some((pcm, external_report()));
+                Some((pcm, external_report()))
             }
-            _ => {}
         }
-
-        // Commit a rate change only after decoding successfully, so losing a
-        // packet with a different rate does not discard a working predictor.
-        if let Some(mut backend) = B::new(sample_rate) {
-            let pcm = backend.decode(frame)?;
-            if !valid_pcm(&pcm, count) {
-                return None;
-            }
-            if matches!(self.decoder, Some(ActiveDecoder::Builtin)) {
-                self.wideband.reset();
-            }
-            self.decoder = Some(ActiveDecoder::External {
-                sample_rate,
-                backend,
-            });
-            return Some((pcm, external_report()));
-        }
-        if sample_rate != 16_000 {
-            return None;
-        }
-        let (pcm, report) = self.decode_builtin(frame, count)?;
-        if report.decoded != 0 {
-            self.decoder = Some(ActiveDecoder::Builtin);
-        }
-        Some((pcm, report))
-    }
-
-    fn decode_builtin(
-        &mut self,
-        frame: &[u8],
-        count: usize,
-    ) -> Option<(Vec<f32>, MlowFrameReport)> {
-        // The built-in decoder cannot advance on a 10 ms frame. Leave it
-        // selected and conceal that slot for the caller.
-        if count == 160 {
-            return None;
-        }
-        let pcm = self.wideband.decode(frame);
-        Some((pcm, self.wideband.take_frame_report()))
     }
 }
 
@@ -358,6 +327,12 @@ mod tests {
         p.format.rtp_payload_type = 128;
         p.payload_type = 128;
         assert!(d.decode(&p).is_none());
+        p.payload_type = RTP_PAYLOAD_TYPE_MLOW_SEPARATE;
+        assert!(d.decode(&p).is_none());
+        p.format = AudioFormat::MLOW_16KHZ_60MS;
+        p.format.sample_rate = 0;
+        assert!(d.decode(&p).is_none());
+        p.format = AudioFormat::MLOW_16KHZ_60MS;
 
         p.format.rtp_payload_type = RTP_PAYLOAD_TYPE_MLOW_RED;
         p.payload_type = RTP_PAYLOAD_TYPE_MLOW_RED;
@@ -418,7 +393,7 @@ mod tests {
         let mut red = packet(&[0x80]);
         red.payload_type = RTP_PAYLOAD_TYPE_MLOW_RED;
         assert!(d.decode(&red).is_none());
-        assert!(d.decoder.is_none());
+        assert!(d.wideband.is_none() && d.superwideband.is_none());
     }
 
     #[test]
@@ -454,6 +429,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rate_switches_and_invalid_output_isolate_predictors() {
+        let mut d = MlowSwbDecoder::<Probe>::new();
+        for (toc, body, expected) in [
+            (0x40, 7, 0.125),
+            (0x60, 7, 0.125),
+            (0x50, 7, 0.25),
+            (0x70, 7, 0.25),
+            (0x40, 1, 0.0),
+            (0x60, 7, 0.375),
+            (0x40, 7, 0.125),
+        ] {
+            assert_eq!(
+                d.decode(&packet(&[toc, body])).unwrap()[0].samples[0],
+                expected
+            );
+        }
+        d.reset();
+        for toc in [0x40, 0x60] {
+            assert_eq!(d.decode(&packet(&[toc, 7])).unwrap()[0].samples[0], 0.125);
+        }
+    }
+
     struct SuperwidebandOnly(Probe);
 
     impl MlowSwbBackend for SuperwidebandOnly {
@@ -477,7 +475,7 @@ mod tests {
         let mut encoder = MlowEncoder::new();
         let p = packet(&[0x60, 7]);
         d.decode(&p).unwrap();
-        for _ in 0..3 {
+        for i in 0..3 {
             let payload = encoder.encode(&[0.05; 960]).unwrap();
             let frames = d.decode(&packet(&payload)).unwrap();
             assert_eq!(frames[0].samples, control.decode(&payload));
@@ -487,7 +485,9 @@ mod tests {
             let short = d.decode(&packet(&[0x40, 7])).unwrap();
             assert_eq!(short[0].samples, vec![0.0; 160]);
             assert_eq!(short[0].report.concealed, 1);
+            assert_eq!(d.decode(&p).unwrap()[0].samples[0], (i + 2) as f32 / 8.0);
         }
+        d.reset();
         assert_eq!(d.decode(&p).unwrap()[0].samples[0], 0.125);
     }
 }
