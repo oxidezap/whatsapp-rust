@@ -177,7 +177,9 @@ pub(crate) use wacore::types::jid::same_user_device;
 #[cfg(test)]
 mod account_tests;
 mod alias;
+mod audience;
 pub(crate) use alias::RetryAlias;
+use audience::{RetryDenial, envelope_authorizes};
 mod sender_key;
 
 #[cfg(test)]
@@ -854,100 +856,6 @@ impl RetryAudience {
             Self::Member { index, .. } => Some(*index),
         }
     }
-}
-
-/// Shared authorization for one stored envelope unit. The exact
-/// device hit is scanned from the unit bytes; the participant
-/// check additionally accepts the verified alias of the requester
-/// pair, resolved the same way the history path resolves it.
-/// Content encoding is deferred until hit, participation, and a
-/// non-own requester all hold.
-#[allow(clippy::too_many_arguments)]
-async fn envelope_authorizes(
-    client: &Client,
-    bytes: &[u8],
-    wire_requester: &Jid,
-    encryption_jid: &Jid,
-    own_pn: Option<&Jid>,
-    own_lid: Option<&Jid>,
-    roster: Option<&wacore::client::context::GroupRoutingInfo>,
-    check_stored: Option<&Jid>,
-    scheduled_tuple: Option<(u8, i64)>,
-    message: &wa::Message,
-    pre_encoded: Option<&[u8]>,
-) -> Result<RetryAudience, RetryPrepareError> {
-    let requesters = [wire_requester.clone(), encryption_jid.clone()];
-    if own_device_verified(&requesters, own_pn, own_lid) {
-        return Ok(RetryAudience::Own);
-    }
-    let Some((hit, payload)) = group_audience_hit(bytes, &[wire_requester, encryption_jid]) else {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    };
-    if !hit {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    }
-    // The listed device and the roster can name different namespaces.
-    // A missing or stale mapping must never join those two hits.
-    let Some(forms) = verified_history_retry_addresses(client, &requesters).await else {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    };
-    let roster = roster.ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
-    let participants = &roster.participants;
-    let direct = participants
-        .iter()
-        .position(|p| same_participant_jid(p, wire_requester));
-    let index = direct
-        .or_else(|| {
-            participants
-                .iter()
-                .position(|p| same_participant_jid(p, &forms[1]))
-        })
-        .ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
-    let member = &participants[index];
-    let (envelope_scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(payload);
-    let content_matches = match pre_encoded {
-        Some(encoded) => payload == encoded,
-        None => payload == waproto::codec::message_to_vec(message).as_slice(),
-    };
-    if !group_retry_authorized(
-        &forms,
-        own_pn,
-        own_lid,
-        Some(std::slice::from_ref(member)),
-        true,
-        content_matches
-            && envelope_scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at))
-                == scheduled_tuple,
-    ) {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    }
-    let alias = if direct.is_some() && same_exact_jid(wire_requester, encryption_jid) {
-        None
-    } else {
-        let [wire, other] = forms;
-        let (pn, lid) = if wire.is_pn() {
-            (wire, other)
-        } else {
-            (other, wire)
-        };
-        let pair = RetryAlias {
-            pn: pn.user,
-            lid: lid.user,
-        };
-        if !pair.agrees_with(roster) {
-            return Err(RetryPrepareError::GroupRecipientUnauthorized);
-        }
-        Some(pair)
-    };
-    if let Some(chat) = check_stored
-        && !client
-            .groups()
-            .retry_recipient_agrees(chat, roster, member, alias.as_ref())
-            .await
-    {
-        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-    }
-    Ok(RetryAudience::Member { index, alias })
 }
 
 fn group_retry_authorized(
@@ -3554,16 +3462,9 @@ impl Client {
             None
         };
 
-        // Authorize ordinary group resends before install or
-        // sender-key marking can mutate state for a resend that
-        // will not happen. The return is deferred until after the
-        // pre-existing unknown-device rotation below, preserving
-        // the established install-then-rotate order on the accepted
-        // path; on the denied path only that rotation runs. The
-        // common gate in retransmit_message_prepared_inner
-        // rechecks authoritatively.
-        let mut authorized = true;
-        let mut member = None;
+        // A bound audience without a roster permits repair only. Keep this
+        // distinct from a failed audience check through device rotation.
+        let mut permission = Ok(None);
         if matches!(route, RetransmissionRoute::Group)
             && !wacore::send::contains_group_history_payload(&original_msg)
         {
@@ -3575,7 +3476,7 @@ impl Client {
                     stored.as_ref().map_or(&[][..], |v| v.as_slice())
                 }
             };
-            let audience = envelope_authorizes(
+            permission = envelope_authorizes(
                 self,
                 bytes,
                 &info.requester,
@@ -3590,10 +3491,9 @@ impl Client {
                 &original_msg,
                 None,
             )
-            .await;
-            authorized = audience.is_ok();
-            member = audience.ok().and_then(|audience| audience.member());
-            if !authorized {
+            .await
+            .map(|audience| audience.member());
+            if matches!(permission, Err(RetryDenial::Unauthorized)) {
                 debug!(
                     "Dropping group resend of {} to {}: requester is not a verified recipient",
                     ObservedId::new(&message_id),
@@ -3602,12 +3502,9 @@ impl Client {
             }
         }
 
-        // Install only after rate admission, on every route, and
-        // only for an authorized resend. The installed policy is
-        // honored on direct receipts; group-like routes resend
-        // classic, as they did when they installed before the lookup.
+        // Only direct resends use the policy returned by the bundle install.
         let mut session_policy = RetrySessionPolicy::Classic;
-        if authorized {
+        if permission.is_ok() {
             let Some(installed_policy) = self
                 .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
                 .await
@@ -3635,8 +3532,7 @@ impl Client {
 
         // Missing local metadata for a history notice says nothing about
         // the sender. Its separate history policy resolves membership later.
-        let mut rotated_sender_key = false;
-        if session_repair.rotate_sender_key(info.requester.is_lid(), false)
+        let rotation = if session_repair.rotate_sender_key(info.requester.is_lid(), false)
             && (original_msg.message_history_notice.is_unset() || cached_group_info.is_some())
         {
             let group_jid = info.chat.to_string();
@@ -3648,7 +3544,7 @@ impl Client {
                     .participants
                     .iter()
                     .any(|p| same_account_user(p, &info.requester)),
-                None if !authorized => {
+                None if permission.is_err() => {
                     // Bounded: a stalled tracking read must not hold
                     // the denied receipt. Unknown tracking skips
                     // rotation; the resend is already denied.
@@ -3694,54 +3590,75 @@ impl Client {
                 None => true,
             };
 
-            if !skip_rotation {
-                log::warn!(
-                    "Unknown device {} in group {} — forcing full sender key rotation \
+            (!skip_rotation).then_some(group_jid)
+        } else {
+            None
+        };
+
+        // Decide rotation from the original tracking rows. Install outside
+        // the distribution lock, then clear any delivery made with the old
+        // session before the repair could take effect.
+        let repaired = matches!(permission, Err(RetryDenial::MissingRoster))
+            && !is_peer
+            && self
+                .repair_cold_group_session(&info, &resolved_jid, nr, generation)
+                .await;
+        let reset = if let Some(group_jid) = rotation {
+            log::warn!(
+                "Unknown device {} in group {} — forcing full sender key rotation \
                      (matches WA Web's rotateKey behavior)",
-                    info.requester.observe(),
-                    info.chat.observe()
-                );
-                let _distribution_guard = self.group_distribution_lock(&info.chat).await;
+                info.requester.observe(),
+                info.chat.observe()
+            );
+            let distribution_guard = self.group_distribution_lock(&info.chat).await;
 
-                // WA Web: deleteGroupSenderKeyInfo(groupWid, ownWid) — delete our own
-                // sender key for forward secrecy. When addressing mode is known,
-                // delete only that namespace; otherwise both.
-                let addressing_mode = cached_group_info.as_ref().map(|g| g.addressing_mode);
-                use wacore::types::message::AddressingMode;
-                let own = match addressing_mode {
-                    Some(AddressingMode::Lid) => [device_snapshot.lid.as_ref(), None],
-                    Some(AddressingMode::Pn) => [device_snapshot.pn.as_ref(), None],
-                    None => [device_snapshot.lid.as_ref(), device_snapshot.pn.as_ref()],
-                };
-                for own_jid in own.into_iter().flatten() {
-                    use wacore::libsignal::store::sender_key_name::SenderKeyName;
-                    let sk_name = SenderKeyName::from_parts(
-                        &group_jid,
-                        own_jid.to_protocol_address().as_str(),
-                    );
-                    self.signal_cache
-                        .delete_sender_key(sk_name.cache_key())
-                        .await;
-                }
-
-                // DB first, then cache invalidate — prevents a concurrent
-                // resolve_skdm_targets from reviving stale cache entries.
-                if let Err(e) = self.reset_sender_key_device_tracking(&group_jid).await {
-                    log::warn!("Failed to clear sender key devices for rotation: {}", e);
-                }
-                rotated_sender_key = true;
+            // WA Web: deleteGroupSenderKeyInfo(groupWid, ownWid) — delete our own
+            // sender key for forward secrecy. When addressing mode is known,
+            // delete only that namespace; otherwise both.
+            let addressing_mode = cached_group_info.as_ref().map(|g| g.addressing_mode);
+            use wacore::types::message::AddressingMode;
+            let own = match addressing_mode {
+                Some(AddressingMode::Lid) => [device_snapshot.lid.as_ref(), None],
+                Some(AddressingMode::Pn) => [device_snapshot.pn.as_ref(), None],
+                None => [device_snapshot.lid.as_ref(), device_snapshot.pn.as_ref()],
+            };
+            for own_jid in own.into_iter().flatten() {
+                use wacore::libsignal::store::sender_key_name::SenderKeyName;
+                let sk_name =
+                    SenderKeyName::from_parts(&group_jid, own_jid.to_protocol_address().as_str());
+                self.signal_cache
+                    .delete_sender_key(sk_name.cache_key())
+                    .await;
             }
-        }
-        if rotated_sender_key {
+
+            // DB first, then cache invalidate — prevents a concurrent
+            // resolve_skdm_targets from reviving stale cache entries.
+            let result = self.reset_sender_key_device_tracking(&group_jid).await;
+            drop(distribution_guard);
             self.flush_signal_cache_batch_safe_logged("unknown-participant rotation", None)
                 .await;
-        }
-        if !authorized {
+            if let Err(error) = &result {
+                log::warn!("Failed to clear sender key devices for rotation: {error}");
+            }
+            result.is_ok()
+        } else {
+            false
+        };
+        let Ok(member) = permission else {
+            if repaired && !reset {
+                self.mark_requester_for_fresh_skdm(&info, &resolved_jid, None)
+                    .await;
+            }
             return Ok(());
-        }
+        };
 
-        self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr, session_policy)
-            .await;
+        self.reconcile_retry_session(
+            &resolved_jid,
+            Some((&message_id, retry_count)),
+            nr,
+            session_policy,
+        )
+        .await;
 
         // A keyless retry can also retire a ratchet that silently fell out
         // of sync without a registration mismatch or base-key collision.
@@ -4231,7 +4148,8 @@ impl Client {
                 &message,
                 pre_encoded.as_deref().map(|v| &**v),
             )
-            .await?
+            .await
+            .map_err(|_| RetryPrepareError::GroupRecipientUnauthorized)?
             {
                 RetryAudience::Own => None,
                 RetryAudience::Member { index, alias } => {
@@ -4856,25 +4774,14 @@ impl Client {
     ///   3. retry == 2 → save current base key, return (no delete)
     ///   4. retry > 2 AND same base key → delete session (force re-establish)
     ///
-    /// Steps 2-4 live here. Every one of them either deletes a session or writes
-    /// a row keyed by the message id, and both are only undone by the resend the
-    /// lookup gates: a deleted session is rebuilt by the pairwise
-    /// `ensure_e2e_sessions_resolved` call in `retransmit_message_prepared` (the
-    /// status route rebuilds it inside `prepare_group_stanza` under
-    /// `SenderKeyDistributionPolicy::Required`), and a saved base key is cleared
-    /// only by a later retry for the same id. So this stays behind the lookup for
-    /// every route, and a retry naming a message we no longer hold changes nothing.
-    ///
-    /// Unlike the previous DM-only path, this does NOT unconditionally delete
-    /// the session on every retry — WA Web preserves it on retry==1 and on
-    /// retry>2 when the base key already changed (session was regenerated
-    /// legitimately).
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.retry.reconcile_session", level = "debug", skip_all, fields(peer = %resolved_jid.observe(), retry = retry_count)))]
+    /// A listed device with no current roster can report a new registration.
+    /// Its next ordinary send needs a fresh session, but only an authorized
+    /// resend can save or consume a base key for this message.
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.retry.reconcile_session", level = "debug", skip_all, fields(peer = %resolved_jid.observe(), retry = resend.map(|(_, count)| count))))]
     async fn reconcile_retry_session(
         &self,
         resolved_jid: &Jid,
-        message_id: &str,
-        retry_count: u8,
+        resend: Option<(&str, u8)>,
         node: &NodeRef<'_>,
         policy: RetrySessionPolicy,
     ) {
@@ -4925,8 +4832,7 @@ impl Client {
                 &signal_address,
                 selected_address,
                 pq_address.as_ref(),
-                message_id,
-                retry_count,
+                resend,
                 node,
             )
             .await
@@ -4947,8 +4853,7 @@ impl Client {
         signal_address: &wacore::libsignal::protocol::ProtocolAddress,
         selected_address: &wacore::libsignal::protocol::ProtocolAddress,
         pq_address: Option<&wacore::libsignal::protocol::ProtocolAddress>,
-        message_id: &str,
-        retry_count: u8,
+        resend: Option<(&str, u8)>,
         node: &NodeRef<'_>,
     ) -> Option<&'static str> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
@@ -4987,8 +4892,7 @@ impl Client {
             }
         }
 
-        // 3-4. Base-key collision logic (WA Web L66-80). Applied to ALL chat
-        //      types now — previously only ran in the DM branch.
+        let (message_id, retry_count) = resend?;
         let session = self
             .signal_cache
             .peek_session(selected_address, &*device_snapshot.backend)
@@ -11692,8 +11596,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-RETRY-1",
-                1,
+                Some(("MSG-RETRY-1", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -11744,8 +11647,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-REGID",
-                1,
+                Some(("MSG-REGID", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -11784,8 +11686,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-REGID",
-                1,
+                Some(("MSG-REGID", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -11815,8 +11716,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-NOSESS",
-                1,
+                Some(("MSG-NOSESS", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -11845,8 +11745,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-GRP-1",
-                1,
+                Some(("MSG-GRP-1", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -14410,8 +14309,7 @@ pub(crate) mod tests {
                 client
                     .reconcile_retry_session(
                         &peer,
-                        "RECONCILELOCK001",
-                        1,
+                        Some(("RECONCILELOCK001", 1)),
                         &node.as_node_ref(),
                         RetrySessionPolicy::AllowPq,
                     )

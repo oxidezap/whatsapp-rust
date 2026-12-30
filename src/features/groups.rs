@@ -1451,15 +1451,15 @@ pub struct CreateGroupResult {
     pub metadata: GroupMetadata,
 }
 
+mod retry_repair;
+
 pub struct Groups<'a> {
     client: &'a Client,
 }
 
-/// Metadata queries in flight, so a burst of callers for one group shares a
-/// single round trip instead of sending one query each.
-///
-/// Only [`Groups::fetch_metadata`] needs this: every other read goes through the
-/// group cache, whose cold path is already serialized by the per-group lock.
+/// [`Groups::fetch_metadata`] shares one in-flight query per group.
+/// Other cold reads already serialize through the group cache's per-group
+/// lock and do not need a registry entry.
 #[derive(Default)]
 pub(crate) struct GroupMetadataRegistry {
     /// Flights and bulk state behind one mutex, allocated on first use of
