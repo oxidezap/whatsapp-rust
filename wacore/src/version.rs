@@ -136,12 +136,12 @@ fn sw_revision_value(after_key: &str) -> Option<u32> {
     // The live service worker embeds its data as an escaped JSON string.
     let rest = after_key
         .strip_prefix(r#"\""#)
-        .or_else(|| after_key.strip_prefix('"'))
+        .or_else(|| after_key.strip_prefix(['"', '\'']))
         .unwrap_or(after_key);
     let rest = rest.trim_start().strip_prefix(':')?.trim_start();
     let rest = rest
         .strip_prefix(r#"\""#)
-        .or_else(|| rest.strip_prefix('"'))
+        .or_else(|| rest.strip_prefix(['"', '\'']))
         .unwrap_or(rest);
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
@@ -197,6 +197,18 @@ mod tests {
     fn test_parse_sw_js_client_revision_unquoted() {
         let s = r#"client_revision:12345;"#;
         assert_eq!(parse_sw_js(s), Some((2, 3000, 12345)));
+    }
+
+    #[test]
+    fn test_parse_sw_js_client_revision_single_quoted() {
+        assert_eq!(
+            parse_sw_js("{'client_revision':12345}"),
+            Some((2, 3000, 12345))
+        );
+        assert_eq!(
+            parse_sw_js("{client_revision:'12345'}"),
+            Some((2, 3000, 12345))
+        );
     }
 
     #[test]
@@ -401,3 +413,4 @@ mod tests {
         assert_eq!(parse_sw_js(s), Some((2, 3000, 0)));
     }
 }
+
