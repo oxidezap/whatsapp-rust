@@ -5,8 +5,8 @@
 //! Shutdown disables scheduling and wakes blocked acquisitions before joining workers.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How long a thread waits for its turn before taking it anyway.
@@ -27,16 +27,14 @@ const STRICT_TIMEOUT: Duration = Duration::from_millis(25);
 pub struct Scheduler {
     state: Mutex<State>,
     turn_available: Condvar,
-    /// Threads currently blocked waiting for a turn. Read without the lock so
-    /// the common case — nobody waiting — costs one atomic load per host call
-    /// rather than a lock acquisition.
-    waiting: AtomicUsize,
+    /// An uncontended host call needs only one atomic load.
+    contended: AtomicBool,
     /// Times a thread gave up waiting and ran anyway.
     forced: AtomicU64,
-    enabled: std::sync::atomic::AtomicBool,
+    enabled: AtomicBool,
     /// Whether the turn must be held across every guest-execution window rather
     /// than only around a thread's routine. See `STRICT_TIMEOUT`.
-    strict: std::sync::atomic::AtomicBool,
+    strict: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -44,6 +42,19 @@ struct State {
     /// The thread holding the turn, if any.
     holder: Option<u64>,
     queue: VecDeque<u64>,
+    // A timeout transfers ownership, but the displaced routine still has a
+    // turn to return. Guest start and exit imports have no such claim.
+    displaced: Vec<u64>,
+}
+
+impl State {
+    fn remove_displaced(&mut self, thread: u64) -> bool {
+        let Some(index) = self.displaced.iter().position(|id| *id == thread) else {
+            return false;
+        };
+        self.displaced.swap_remove(index);
+        true
+    }
 }
 
 impl Scheduler {
@@ -57,6 +68,8 @@ impl Scheduler {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         self.enabled.store(false, Ordering::SeqCst);
         state.holder = None;
+        state.displaced.clear();
+        self.contended.store(false, Ordering::SeqCst);
         self.turn_available.notify_all();
     }
 
@@ -96,14 +109,27 @@ impl Scheduler {
         if !self.is_enabled() || state.holder == Some(thread) {
             return;
         }
+        state.remove_displaced(thread);
+        self.acquire_locked(thread, state);
+    }
+
+    fn update_contention(&self, state: &State) {
+        self.contended.store(
+            !state.queue.is_empty() || !state.displaced.is_empty(),
+            Ordering::SeqCst,
+        );
+    }
+
+    fn acquire_locked(&self, thread: u64, mut state: MutexGuard<'_, State>) {
         if state.holder.is_none() && state.queue.is_empty() {
             state.holder = Some(thread);
+            self.update_contention(&state);
             return;
         }
         // A yielding caller must queue behind the workers it just woke.
         // The OS can immediately schedule the same caller again.
         state.queue.push_back(thread);
-        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.contended.store(true, Ordering::SeqCst);
         let deadline = Instant::now()
             + if self.is_strict() {
                 STRICT_TIMEOUT
@@ -127,10 +153,11 @@ impl Scheduler {
             state.queue.remove(index);
         }
         if self.is_enabled() {
-            state.holder = Some(thread);
+            if let Some(previous) = state.holder.replace(thread) {
+                state.displaced.push(previous);
+            }
+            self.update_contention(&state);
         }
-
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Takes a turn for `thread` and gives it back when the guard is dropped.
@@ -151,33 +178,34 @@ impl Scheduler {
 
     /// Gives up the turn held by `thread`.
     pub fn release(&self, thread: u64) {
-        self.release_if_held(thread);
-    }
-
-    fn release_if_held(&self, thread: u64) -> bool {
         if !self.is_enabled() {
-            return false;
+            return;
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.holder != Some(thread) {
-            return false;
+        if state.holder == Some(thread) {
+            state.holder = None;
+            self.turn_available.notify_all();
+        } else if state.remove_displaced(thread) {
+            self.update_contention(&state);
         }
-        state.holder = None;
-        self.turn_available.notify_all();
-        true
     }
 
-    /// A yield point: hands the turn on if anything is waiting for it.
-    ///
-    /// Called from every host call. When nothing is waiting this is a single
-    /// atomic load, so the guest's own hot paths — the VoIP worker polls the
-    /// clock constantly — do not pay for the machinery.
+    /// Hand off to queued workers or rejoin after losing a turn to a timeout.
     pub fn yield_point(&self, thread: u64) {
-        // Guest start and exit can call imports outside a Turn guard. Only
-        // reacquire a turn this call actually handed off.
-        if self.waiting.load(Ordering::SeqCst) != 0 && self.release_if_held(thread) {
-            self.acquire(thread);
+        if !self.contended.load(Ordering::SeqCst) {
+            return;
         }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.holder == Some(thread) {
+            if state.queue.is_empty() {
+                return;
+            }
+            state.holder = None;
+            self.turn_available.notify_all();
+        } else if !state.remove_displaced(thread) {
+            return;
+        }
+        self.acquire_locked(thread, state);
     }
 }
 
@@ -200,7 +228,7 @@ mod tests {
 
     fn wait_for_workers(scheduler: &Scheduler, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(3);
-        while scheduler.waiting.load(Ordering::SeqCst) < count {
+        while scheduler.state.lock().unwrap().queue.len() < count {
             assert!(
                 Instant::now() < deadline,
                 "worker never reached scheduler acquisition"
@@ -285,6 +313,55 @@ mod tests {
     }
 
     #[test]
+    fn displaced_worker_rejoins_behind_queued_workers() {
+        let scheduler = Scheduler::default();
+        scheduler.enable();
+        for _ in 0..2 {
+            let original = scheduler.turn(1);
+            scheduler.demand_strict();
+            let replacement = scheduler.turn(2);
+            scheduler.strict.store(false, Ordering::SeqCst);
+            std::thread::scope(|scope| {
+                scope.spawn(|| drop(scheduler.turn(3)));
+                wait_for_workers(&scheduler, 1);
+                scope.spawn(|| {
+                    wait_for_workers(&scheduler, 2);
+                    assert_eq!(scheduler.state.lock().unwrap().queue, [3, 1]);
+                    drop(replacement);
+                });
+                scheduler.yield_point(1);
+            });
+            assert_eq!(scheduler.state.lock().unwrap().holder, Some(1));
+            drop(original);
+        }
+        assert_eq!(scheduler.forced_turns(), 2);
+    }
+
+    #[test]
+    fn successive_timeouts_keep_only_live_claims() {
+        let scheduler = Scheduler::default();
+        scheduler.enable();
+        scheduler.demand_strict();
+        let first = scheduler.turn(1);
+        let second = scheduler.turn(2);
+        let third = scheduler.turn(3);
+        drop(second);
+        drop(third);
+        scheduler.yield_point(2);
+        assert_eq!(scheduler.state.lock().unwrap().holder, None);
+        scheduler.yield_point(1);
+        assert_eq!(scheduler.state.lock().unwrap().holder, Some(1));
+        assert!(!scheduler.contended.load(Ordering::SeqCst));
+        let last = scheduler.turn(4);
+        scheduler.shutdown();
+        drop((first, last));
+        let state = scheduler.state.lock().unwrap();
+        assert!(state.displaced.is_empty());
+        assert!(state.holder.is_none());
+        assert!(!scheduler.contended.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn timeout_removes_the_waiter_before_the_next_turn() {
         let scheduler = Scheduler::default();
         scheduler.enable();
@@ -296,7 +373,7 @@ mod tests {
         drop(replacement);
         let _next = scheduler.turn(3);
         assert_eq!(scheduler.forced_turns(), 1);
-        assert_eq!(scheduler.waiting.load(Ordering::SeqCst), 0);
+        assert!(!scheduler.contended.load(Ordering::SeqCst));
         assert!(scheduler.state.lock().unwrap().queue.is_empty());
     }
 
