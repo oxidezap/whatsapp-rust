@@ -673,3 +673,30 @@ fn neteq_rejected_handover_preserves_reception_history() {
         2 * frame.len()
     );
 }
+
+#[test]
+fn neteq_retired_stream_cannot_confirm_below_its_highest_sequence() {
+    let frame = &mlow_tone_frames(1)[0];
+    for base in [10u16, u16::MAX - 2] {
+        let mut eng = allocated_engine();
+        eng.enable_neteq();
+        neteq_packet(&mut eng, 0, 1, base, 0, 120, frame);
+        neteq_packet(&mut eng, 20, 2, 0, 0, 120, frame);
+        for (now, step) in [(30, 3u16), (50, 1), (90, 2)] {
+            neteq_packet(
+                &mut eng,
+                now,
+                1,
+                base.wrapping_add(step),
+                u32::from(step) * 960,
+                120,
+                frame,
+            );
+        }
+        assert_eq!(eng.media_stats().neteq_resets, 1);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+        neteq_packet(&mut eng, 100, 1, base.wrapping_add(4), 3840, 120, frame);
+        assert_eq!(eng.media_stats().neteq_resets, 2);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+    }
+}
