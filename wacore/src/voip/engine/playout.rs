@@ -1,6 +1,6 @@
 //! Direct-call PCM playout. RTP reception observes arrival order, while the
 //! predictive decoder consumes each stream in sequence order.
-use super::{Millis, PLAYOUT_DRAIN, PLAYOUT_MS};
+use super::{AudioCodec, Millis, PLAYOUT_DRAIN, PLAYOUT_MS};
 use crate::voip::rtp::RtpHeader;
 
 const HOLD_MS: Millis = 2 * PLAYOUT_MS;
@@ -44,6 +44,16 @@ struct Cursor {
 }
 
 impl Cursor {
+    fn new(header: RtpHeader, arrived: Millis) -> Self {
+        Self {
+            ssrc: header.ssrc,
+            sequence: header.sequence_number,
+            timestamp: header.timestamp,
+            arrived,
+            skipped: 0,
+        }
+    }
+
     fn skip_contiguous(&mut self) {
         let slots = self.skipped.trailing_ones();
         self.sequence = self.sequence.wrapping_add(slots as u16);
@@ -52,8 +62,13 @@ impl Cursor {
 }
 
 impl Order {
-    pub fn started(&self) -> bool {
-        self.last.is_some()
+    // Native Opus bypasses the hold. Its RTP position still bounds repairs
+    // after a negotiated change back to MLow on the same stream.
+    pub fn note_native(&mut self, header: RtpHeader, now: Millis) {
+        if self.accepts_repair(header) {
+            self.returning = None;
+            self.commit(header, now);
+        }
     }
 
     pub fn accepts_repair(&self, header: RtpHeader) -> bool {
@@ -78,17 +93,17 @@ impl Order {
         }
     }
 
-    fn discard_held(&mut self, stats: &mut super::CallMediaStats) {
+    pub fn discard_held(&mut self, stats: &mut super::CallMediaStats) {
         stats.audio_reorder_dropped = stats
             .audio_reorder_dropped
             .saturating_add(self.held.len() as u32);
         self.held.clear();
-        self.last = None;
         self.returning = None;
     }
 
     pub fn reset(&mut self, stats: &mut super::CallMediaStats) {
         self.discard_held(stats);
+        self.last = None;
         self.retired.clear();
     }
 
@@ -107,10 +122,16 @@ impl Order {
         self.retired
             .retain(|old| now.saturating_sub(old.left) < MAX_AGE_MS);
         if let Some(old) = self.retired.iter_mut().find(|old| old.ssrc == header.ssrc) {
+            // A packet waiting for a predecessor is evidence of live speech
+            // even though the decoder cannot advance to it yet.
+            let latest = self
+                .held
+                .iter()
+                .fold(last.arrived, |at, p| at.max(p.arrived));
             let advancing = (header.sequence_number.wrapping_sub(old.sequence) as i16) > 0;
             if !advancing
                 || self.returning != Some(old.ssrc)
-                || now.saturating_sub(last.arrived) < cadence
+                || now.saturating_sub(latest) < cadence
             {
                 if advancing {
                     old.sequence = header.sequence_number;
@@ -133,6 +154,7 @@ impl Order {
             left: now,
         });
         self.discard_held(stats);
+        self.last = None;
         true
     }
 
@@ -168,6 +190,7 @@ impl Order {
         &mut self,
         now: Millis,
         wake: &mut Wake,
+        codec: AudioCodec,
         stats: &mut super::CallMediaStats,
     ) -> Option<Packet> {
         if let Wake::Arrival(slot) = wake
@@ -193,22 +216,19 @@ impl Order {
                 .held
                 .iter()
                 .any(|p| now.saturating_sub(p.arrived) >= HOLD_MS);
-        if first.header.sequence_number != next && self.held.len() < MAX_HELD && !due {
+        if codec == AudioCodec::Mlow
+            && first.header.sequence_number != next
+            && self.held.len() < MAX_HELD
+            && !due
+        {
             return None;
         }
         Some(self.held.remove(0))
     }
 
-    pub fn commit(&mut self, packet: &Packet) -> Option<u32> {
-        let header = packet.header;
-        let mut next = Cursor {
-            ssrc: header.ssrc,
-            sequence: header.sequence_number,
-            timestamp: header.timestamp,
-            arrived: packet.arrived,
-            skipped: 0,
-        };
-        let previous = self.last.take();
+    pub fn commit(&mut self, header: RtpHeader, arrived: Millis) -> Option<u32> {
+        let mut next = Cursor::new(header, arrived);
+        let previous = self.last.take().filter(|last| last.ssrc == header.ssrc);
         if let Some(last) = &previous {
             let distance = header.sequence_number.wrapping_sub(last.sequence);
             next.skipped = last.skipped.checked_shr(u32::from(distance)).unwrap_or(0);

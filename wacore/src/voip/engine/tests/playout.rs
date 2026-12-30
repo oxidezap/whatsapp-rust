@@ -510,3 +510,142 @@ fn skipping_a_full_window_does_not_alias_the_next_sequence() {
     assert_eq!(eng.media_stats().audio_frames_decoded, 6);
     assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
 }
+
+#[test]
+fn native_opus_stops_waiting_for_gaps_after_correction() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+    let opus = &[0x58, 1, 2];
+    for seq in [1, 2, 3, 5, 7, 4] {
+        receive(&mut eng, 0, 1, seq, opus);
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 2);
+    receive(&mut eng, 60, 1, 9, opus);
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 3);
+    assert_eq!(eng.jitter_len(), 3 * 960);
+}
+
+#[test]
+fn a_held_packet_counts_as_progress_against_returning_sources() {
+    let mut eng = allocated_engine();
+    let frames = mlow_tone_frames(3);
+    receive(&mut eng, 0, 1, 10, &frames[0]);
+    receive(&mut eng, 60, 2, 20, &frames[0]);
+    receive(&mut eng, 180, 2, 22, &frames[2]);
+    receive(&mut eng, 181, 1, 11, &frames[1]);
+    receive(&mut eng, 182, 1, 12, &frames[2]);
+    assert_eq!(eng.media.as_ref().unwrap().audio_reception.ssrc(), Some(2));
+    receive(&mut eng, 183, 2, 21, &frames[1]);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 2);
+}
+
+#[test]
+fn padding_tracks_the_new_rtcp_source_without_taking_playout() {
+    let mut eng = allocated_engine();
+    let frames = mlow_tone_frames(3);
+    receive(&mut eng, 0, 1, 10, &frames[0]);
+    receive(&mut eng, 10, 1, 12, &frames[2]);
+    for seq in [20, 21, 22] {
+        receive(&mut eng, u64::from(seq), 2, seq, &[]);
+    }
+    let report = eng
+        .media
+        .as_mut()
+        .unwrap()
+        .audio_reception
+        .report(23)
+        .unwrap();
+    assert_eq!(
+        (
+            report.ssrc,
+            report.extended_highest_sequence,
+            report.bytes_received
+        ),
+        (2, 22, 0)
+    );
+    receive(&mut eng, 30, 1, 11, &frames[1]);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
+}
+
+#[test]
+fn negotiated_codec_switch_keeps_the_committed_repair_boundary() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+    eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
+        .unwrap();
+    receive(&mut eng, 0, peer_audio_ssrc(), 12, &[0x58, 1, 2]);
+    assert_eq!(eng.jitter_len(), 960);
+    eng.switch_audio_codec(AudioCodec::Mlow, CodecDecisionSource::Negotiated)
+        .unwrap();
+    let frames = mlow_tone_frames(2);
+    eng.on_recovered_audio(20, &plain_peer_audio(120, 11, &frames[0]));
+    assert_eq!(eng.jitter_len(), 960);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 0);
+    eng.on_recovered_audio(30, &plain_peer_audio(120, 13, &frames[1]));
+    assert_eq!(eng.media_stats().audio_frames_decoded, 3);
+}
+
+#[test]
+fn queued_opus_cannot_seed_mlow_concealment() {
+    use crate::voip::audio::ForeignCodecError;
+    struct Tone;
+    impl ForeignAudioCodec for Tone {
+        fn decode(&mut self, _: &[u8], out: &mut Vec<i16>) -> Result<(), ForeignCodecError> {
+            out.extend((0..960).map(|i| (12000.0 * (i as f32 * 0.07).sin()) as i16));
+            Ok(())
+        }
+        fn conceal(&mut self, _: usize, _: &mut Vec<i16>) {
+            unreachable!()
+        }
+        fn encode(&mut self, _: &[i16], _: &mut Vec<u8>) -> Result<(), ForeignCodecError> {
+            unreachable!()
+        }
+    }
+    let mut eng = allocated_engine().with_foreign_audio_codec(Box::new(Tone));
+    eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
+        .unwrap();
+    for seq in [10, 11] {
+        receive(&mut eng, 0, 1, seq, &[0x58, 1, 2]);
+    }
+    eng.switch_audio_codec(AudioCodec::Mlow, CodecDecisionSource::Negotiated)
+        .unwrap();
+    for tick in 1..=7 {
+        eng.handle_input(tick * PLAYOUT_MS, Input::Timeout);
+        let frame = drain(&mut eng)
+            .0
+            .into_iter()
+            .find_map(|o| {
+                if let Output::Playout(pcm) = o {
+                    Some(pcm)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(frame.iter().any(|&s| s != 0), tick <= 6);
+    }
+    assert_eq!(eng.media_stats().playout_concealed_samples, 0);
+}
+
+#[test]
+fn native_padding_survives_the_negotiated_switch_without_becoming_a_gap() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+    let frames = mlow_tone_frames(2);
+    for (i, frame) in frames.iter().enumerate() {
+        eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
+            .unwrap();
+        let base = 10 + 4 * i as u16;
+        let now = i as u64 * 100;
+        receive(&mut eng, now + 10, 1, base, &[0x58, 1, 2]);
+        receive(&mut eng, now + 20, 1, base + 2, &[]);
+        receive(&mut eng, now + 30, 1, base + 1, &[0x58, 1, 2]);
+        eng.switch_audio_codec(AudioCodec::Mlow, CodecDecisionSource::Negotiated)
+            .unwrap();
+        receive(&mut eng, now + 40, 1, base + 3, frame);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 3 * (i as u32 + 1));
+    }
+}
