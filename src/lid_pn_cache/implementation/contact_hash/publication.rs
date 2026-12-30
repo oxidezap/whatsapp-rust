@@ -11,7 +11,8 @@ enum PhoneLookup<'a> {
 
 enum DeviceUpdate<'a> {
     Bind(DeviceRoute),
-    MappedLid(&'a CachedMapping),
+    ReverseLid(&'a CachedMapping),
+    ForwardLid(&'a CachedMapping),
     Publish(&'a Arc<CachedMapping>),
     Forget(&'a CachedMapping),
 }
@@ -269,7 +270,7 @@ impl LidPnCache {
     }
 
     pub(super) fn remember_mapped_lid(&self, row: &CachedMapping) -> impl Future<Output = ()> {
-        self.update_device_route(row.lid_hash_key(), DeviceUpdate::MappedLid(row))
+        self.update_device_route(row.lid_hash_key(), DeviceUpdate::ReverseLid(row))
     }
 
     pub(super) async fn remember_device_phone(&self, mapping: &Arc<CachedMapping>) {
@@ -306,10 +307,21 @@ impl LidPnCache {
                 }
                 None
             }
-            DeviceUpdate::MappedLid(row) => {
-                if current.is_some_and(|route| route.retains_pair(row)) {
-                    return;
-                }
+            // Only the reverse row can change a recovered number for this LID.
+            // A surviving forward row can still displace a colliding LID.
+            DeviceUpdate::ForwardLid(row)
+                if current.is_some_and(|route| {
+                    route.lid() == &row.lid || row.is_retired_phone_observation()
+                }) =>
+            {
+                return;
+            }
+            DeviceUpdate::ReverseLid(row)
+                if current.is_some_and(|route| route.retains_pair(row)) =>
+            {
+                return;
+            }
+            DeviceUpdate::ReverseLid(row) | DeviceUpdate::ForwardLid(row) => {
                 Some(DeviceRoute::Lid(row.lid.clone()))
             }
             DeviceUpdate::Bind(DeviceRoute::Lid(_)) if current.is_some() => return,
@@ -380,10 +392,11 @@ impl LidPnCache {
                 self.remember_lid_hash(&existing).await;
                 self.remember_phone_hash(&existing).await;
             } else {
-                // A surviving forward row alone cannot replace a recovered
-                // phone under the LID hash.
-                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
-                    .await;
+                self.update_device_route(
+                    existing.lid_hash_key(),
+                    DeviceUpdate::ForwardLid(&existing),
+                )
+                .await;
                 self.remember_device_phone(&existing).await;
             }
         }
