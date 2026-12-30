@@ -22,6 +22,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 members = [
     ".",
     "examples/voip-cli",
+    "examples/mlow-swb",
     "http_clients/ureq-client",
     "plugins/metrics",
     "plugins/wam",

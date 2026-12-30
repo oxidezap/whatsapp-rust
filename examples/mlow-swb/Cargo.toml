@@ -1,0 +1,17 @@
+[package]
+name = "mlow-swb-example"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+wacore = { workspace = true, features = ["voip-mlow"] }
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true
