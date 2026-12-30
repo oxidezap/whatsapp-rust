@@ -13,8 +13,9 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::time::Instant;
 use wacore::handshake::{NoiseCipher, NoiseHandshake};
 use wacore::libsignal::protocol::{KeyPair, SenderKeyName};
 use wacore::store::traits::Backend;
@@ -333,6 +334,79 @@ pub struct Session {
     reader: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
+/// A paired store and synthetic peer prepared before the timed reconnect.
+pub struct Account {
+    backend: Arc<dyn Backend>,
+    peer: Peer,
+}
+
+struct Peer {
+    lid: Jid,
+    identity: KeyPair,
+    ephemeral: KeyPair,
+    hello: OnceLock<Instant>,
+    success: OnceLock<Instant>,
+    active: OnceLock<Instant>,
+}
+
+pub struct ConnectionSample {
+    pub started: Instant,
+    pub session: Session,
+    pub restored: Instant,
+    pub built: Instant,
+    pub hello: Instant,
+    pub success: Instant,
+    pub active: Instant,
+    pub ready: Instant,
+}
+
+impl Account {
+    pub async fn prepare(index: u16, backend: Arc<dyn Backend>) -> Result<Self> {
+        use rand::SeedableRng;
+        let pm = PersistenceManager::new(backend.clone()).await?;
+        let pn = Jid::new(format!("190455{index:05}"), Server::Pn).with_device(1);
+        let lid = Jid::new(format!("1000000000{index:05}"), Server::Lid).with_device(1);
+        Session::pair(&pm, pn, lid.clone()).await;
+        pm.modify_device(|device| device.server_has_prekeys = true)
+            .await;
+        pm.process_command(DeviceCommand::SetAppVersion((2, 3000, 0)))
+            .await;
+        pm.flush().await?;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(u64::from(index));
+        Ok(Self {
+            backend,
+            peer: Peer {
+                lid,
+                identity: KeyPair::generate(&mut rng),
+                ephemeral: KeyPair::generate(&mut rng),
+                hello: OnceLock::new(),
+                success: OnceLock::new(),
+                active: OnceLock::new(),
+            },
+        })
+    }
+
+    pub async fn connect(self) -> Result<ConnectionSample> {
+        let started = Instant::now();
+        let pm = Arc::new(PersistenceManager::new(self.backend).await?);
+        let restored = Instant::now();
+        let (session, built) = Session::start(pm, None, Some(Box::new(self.peer))).await?;
+        session.client.wait_for_session_ready(DEADLINE).await?;
+        let ready = Instant::now();
+        let peer = session.wire.peer.as_ref().context("missing peer")?;
+        Ok(ConnectionSample {
+            started,
+            restored,
+            built,
+            hello: *peer.hello.get().context("missing hello")?,
+            success: *peer.success.get().context("missing success")?,
+            active: *peer.active.get().context("missing active IQ")?,
+            ready,
+            session,
+        })
+    }
+}
+
 impl Session {
     /// Connect with production XX, login and keepalive, leaving the initial offline
     /// marker to `receive_activity`/`finish_control`. Requires a running Tokio runtime.
@@ -345,15 +419,32 @@ impl Session {
         outgoing_capture: Option<OutgoingCapture>,
     ) -> Result<Self> {
         let pm = Arc::new(PersistenceManager::new(backend).await?);
+        Self::pair(
+            &pm,
+            Jid::new(super::OWN_USER, Server::Pn).with_device(1),
+            Jid::new("100000000000001", Server::Lid).with_device(1),
+        )
+        .await;
+        let (session, _) = Self::start(pm, outgoing_capture, None).await?;
+        // Activity exercises the initial drain before publication.
+        session
+            .wait_until(|| session.wire.active.load(Ordering::Relaxed) > 0)
+            .await?;
+        ensure!(
+            session.client.is_socket_connected(),
+            "login lost its connection"
+        );
+        Ok(session)
+    }
+
+    async fn pair(pm: &PersistenceManager, pn: Jid, lid: Jid) {
         // A valid fixed-width synthetic registration ID. Random varint widths
         // otherwise change the retained serialized Signal session by a byte.
         pm.modify_device(|device| device.registration_id = 0x1234_5678)
             .await;
         for command in [
-            DeviceCommand::SetId(Some(Jid::new(super::OWN_USER, Server::Pn).with_device(1))),
-            DeviceCommand::SetLid(Some(
-                Jid::new("100000000000001", Server::Lid).with_device(1),
-            )),
+            DeviceCommand::SetId(Some(pn)),
+            DeviceCommand::SetLid(Some(lid)),
             DeviceCommand::SetPushName("Synthetic idle fixture".into()),
             DeviceCommand::SetAccount(Some({
                 let mut proto_value = wa::ADVSignedDeviceIdentity::default();
@@ -366,8 +457,16 @@ impl Session {
         ] {
             pm.process_command(command).await;
         }
+    }
+
+    async fn start(
+        pm: Arc<PersistenceManager>,
+        outgoing_capture: Option<OutgoingCapture>,
+        peer: Option<Box<Peer>>,
+    ) -> Result<(Self, Instant)> {
         let (server_tx, server_rx) = async_channel::bounded(256);
         let wire = Arc::new(Wire {
+            peer,
             state: Mutex::new(State::Hello),
             server_tx,
             server_rx,
@@ -379,18 +478,22 @@ impl Session {
             outgoing_capture: outgoing_capture.map(Arc::new),
         });
         let counts = Arc::new(Counts::default());
-        let client = ClientBuilder::new()
+        let builder = ClientBuilder::new()
             .with_runtime(TokioRuntime)
             .with_persistence_manager(pm)
             .with_transport_factory(Factory(wire.clone()))
             .with_http_client(NoHttp)
-            .with_version_override((2, 3000, 0))
-            .with_noise_cert_policy(NoiseCertPolicy::DangerSkipCertChainVerify)
-            .with_inbound_durability_hook(Commit(counts.clone()))
-            .build()
-            .await?
-            .into_client();
+            .with_noise_cert_policy(NoiseCertPolicy::DangerSkipCertChainVerify);
+        let builder = if wire.peer.is_none() {
+            builder
+                .with_version_override((2, 3000, 0))
+                .with_inbound_durability_hook(Commit(counts.clone()))
+        } else {
+            builder
+        };
+        let client = builder.build().await?.into_client();
         let subscription = client.subscribe_handler(counts.clone());
+        let built = Instant::now();
         let reader = tokio::spawn({
             let client = client.clone();
             async move {
@@ -399,23 +502,16 @@ impl Session {
                 Ok(())
             }
         });
-        let session = Self {
-            client,
-            wire,
-            counts,
-            _subscription: subscription,
-            reader: Some(reader),
-        };
-        // Fully-ready waits include offline completion, deliberately withheld
-        // here so activity exercises the real initial drain before publication.
-        session
-            .wait_until(|| session.wire.active.load(Ordering::Relaxed) > 0)
-            .await?;
-        ensure!(
-            session.client.is_socket_connected(),
-            "login lost its connection"
-        );
-        Ok(session)
+        Ok((
+            Self {
+                client,
+                wire,
+                counts,
+                _subscription: subscription,
+                reader: Some(reader),
+            },
+            built,
+        ))
     }
 
     async fn prepare_encrypted_texts(
@@ -1161,6 +1257,7 @@ impl OutgoingCapture {
 }
 
 struct Wire {
+    peer: Option<Box<Peer>>,
     state: Mutex<State>,
     server_tx: async_channel::Sender<TransportEvent>,
     server_rx: async_channel::Receiver<TransportEvent>,
@@ -1220,8 +1317,18 @@ impl Wire {
                     .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
                         "ephemeral length".into()
                     })?;
-                let identity = KeyPair::generate(&mut rand::rng());
-                let ephemeral = KeyPair::generate(&mut rand::rng());
+                let (identity, ephemeral) = if let Some(server) = &self.peer {
+                    server
+                        .hello
+                        .set(Instant::now())
+                        .map_err(|_| "duplicate hello")?;
+                    (server.identity.clone(), server.ephemeral.clone())
+                } else {
+                    (
+                        KeyPair::generate(&mut rand::rng()),
+                        KeyPair::generate(&mut rand::rng()),
+                    )
+                };
                 // The same harness is compiled against the PR base and head.
                 let identity_pub_bytes: &[u8] = identity.public_key.public_key_bytes();
                 let identity_pub: [u8; 32] = identity_pub_bytes
@@ -1363,12 +1470,16 @@ impl Wire {
                     .await?;
             }
             if logged_in {
-                self.reply(
-                    NodeBuilder::new("success")
-                        .attr("lid", "100000000000001:1@lid")
-                        .build(),
-                )
-                .await?;
+                let lid = if let Some(peer) = &self.peer {
+                    peer.success
+                        .set(Instant::now())
+                        .map_err(|_| "duplicate login")?;
+                    peer.lid.to_string()
+                } else {
+                    "100000000000001:1@lid".to_owned()
+                };
+                self.reply(NodeBuilder::new("success").attr("lid", lid).build())
+                    .await?;
             }
             let Some(node) = &decoded else { continue };
             if let Some(capture) = &self.outgoing_capture
@@ -1401,6 +1512,17 @@ impl Wire {
                 self.reply(reply.build()).await?;
                 if active {
                     self.active.fetch_add(1, Ordering::Relaxed);
+                    if let Some(peer) = &self.peer {
+                        peer.active
+                            .set(Instant::now())
+                            .map_err(|_| "duplicate active")?;
+                        self.reply(
+                            NodeBuilder::new("ib")
+                                .children([NodeBuilder::new("offline").attr("count", "0").build()])
+                                .build(),
+                        )
+                        .await?;
+                    }
                 }
                 if ping {
                     self.pongs.fetch_add(1, Ordering::Relaxed);
@@ -1498,6 +1620,7 @@ mod tests {
     fn wire() -> Wire {
         let (server_tx, server_rx) = async_channel::bounded(1);
         Wire {
+            peer: None,
             state: Mutex::new(State::Hello),
             server_tx,
             server_rx,
