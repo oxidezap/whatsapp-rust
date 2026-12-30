@@ -307,11 +307,14 @@ impl LidPnCache {
                 }
                 None
             }
-            // Only the reverse row can change a recovered number for this LID.
-            // A surviving forward row can still displace a colliding LID.
+            // A forward row alone cannot change this LID's recovered number
+            // or displace a live phone indexed under its own hash.
             DeviceUpdate::ForwardLid(row)
                 if current.is_some_and(|route| {
-                    route.lid() == &row.lid || row.is_retired_phone_observation()
+                    route.lid() == &row.lid
+                        || row.is_retired_phone_observation()
+                        || matches!(route, DeviceRoute::Phone(active)
+                            if !active.is_retired_phone_observation() && active.phone_hash_key() == key)
                 }) =>
             {
                 return;

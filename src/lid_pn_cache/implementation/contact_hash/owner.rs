@@ -182,11 +182,13 @@ impl LidPnCache {
             };
             futures::future::join(intermediate, latest).await;
         };
-        Box::pin(futures::future::join(
+        // Erase the nested joins here so callers spawning Client::run can
+        // prove Send within the default trait recursion limit.
+        let recovery: wacore::runtime::BoxFuture<'_, _> = Box::pin(futures::future::join(
             moved,
             self.index_device_phone(&entry.phone_number, None, guard),
-        ))
-        .await;
+        ));
+        recovery.await;
         self.remember_recovered_lid_hash(&entry.lid, guard).await;
     }
 

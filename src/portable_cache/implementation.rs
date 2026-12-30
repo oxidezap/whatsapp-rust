@@ -1396,7 +1396,7 @@ impl<K, V, S> PortableCache<K, V, S> {
 }
 
 impl<K, V> PortableCache<K, V, RandomState> {
-    /// Use the default process seed unless [`PortableCacheBuilder::hash_builder`] overrides it.
+    /// Keep this impl unbounded so `PortableCache::builder()` infers the default hasher.
     pub fn builder() -> PortableCacheBuilder<K, V, RandomState> {
         PortableCacheBuilder::new()
     }
@@ -1423,7 +1423,7 @@ where
         cache
     }
 
-    /// Only expiring caches observe timestamps.
+    /// Non-expiring caches never inspect timestamps, so each access can skip the clock read.
     #[inline]
     fn entry_time(&self) -> Instant {
         if self.ttl.is_some() || self.tti.is_some() {
@@ -1445,7 +1445,7 @@ where
                 .is_some_and(|tti| elapsed(now, entry.last_accessed_at, tti))
     }
 
-    /// Defer the write lock until the idle timestamp needs renewal.
+    /// Limit hot keys to one renewal write lock per `tti / TTI_RENEWAL_DIVISOR` window.
     fn needs_tti_renewal(&self, entry: &Slot<K, V>, now: Instant) -> bool {
         self.tti
             .is_some_and(|tti| renewal_due(now, entry.last_accessed_at, tti))
