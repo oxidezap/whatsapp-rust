@@ -432,6 +432,13 @@ pub struct MsgMetaInfo {
     /// `v` attr on `<reporting_token>`. WA Web defaults to 1 when missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reporting_token_version: Option<i64>,
+    /// `<reporting validation_policy="…">`: what the server asks the receiver to
+    /// do with a message whose token is missing or invalid. Kept verbatim because
+    /// WA Web's enum is still moving: 2.3000.1054751086 lists
+    /// `log_missing_reporting_token` and `drop_{missing,invalid}_reporting_token`,
+    /// a later bundle replaced the two drops with `reject`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporting_validation_policy: Option<CompactString>,
     /// Schedule information accompanying a conditional-reveal envelope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<Box<crate::scheduled::ScheduledMessageMetadata>>,
@@ -621,6 +628,7 @@ impl crate::stats::HeapSize for MsgMetaInfo {
             &self.thread_message_id,
             &self.content_type,
             &self.appdata,
+            &self.reporting_validation_policy,
         ]
         .iter()
         .filter_map(|s| s.as_ref())
