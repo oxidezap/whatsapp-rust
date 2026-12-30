@@ -797,13 +797,12 @@ impl PcmAudioState {
         &mut self,
         samples: impl ExactSizeIterator<Item = i16>,
         stats: &mut CallMediaStats,
-        #[cfg(feature = "voip-neteq")] timing: Option<(Millis, super::rtp::RtpHeader)>,
+        #[cfg(feature = "voip-neteq")] timing: (Millis, super::rtp::RtpHeader),
     ) {
         #[cfg(feature = "voip-neteq")]
         if let Some(rx) = &mut self.adaptive {
-            if let Some((now, header)) = timing {
-                rx.insert(now, header, samples, stats);
-            }
+            let (now, header) = timing;
+            rx.insert(now, header, samples, stats);
             return;
         }
         self.jitter.extend(samples);
@@ -4157,7 +4156,7 @@ impl CallEngine {
         // stream's reception tracking, codec probe or decoder history.
         #[cfg(feature = "voip-neteq")]
         if let Some(rx) = m.pcm.as_mut().and_then(|pcm| pcm.adaptive.as_mut())
-            && rx.reject_retired(now, header.ssrc, &mut self.media_stats)
+            && rx.reject_retired(now, header, &mut self.media_stats)
         {
             return;
         }
@@ -4209,6 +4208,19 @@ impl CallEngine {
             // has authenticated lands here too -- see `sframe_authenticated`.
             Some(SframeIn::AuthFailed | SframeIn::Plaintext) | None => payload,
         };
+        #[cfg(feature = "voip-neteq")]
+        if let Some(pcm) = m.pcm.as_mut()
+            && let Some(rx) = &pcm.adaptive
+        {
+            // Reject before decoding so a discarded packet cannot advance the predictor.
+            if unauthenticated {
+                return;
+            }
+            if rx.changes_source(header.ssrc) {
+                pcm.decoder.reset();
+                pcm.last_packet_decoded = false;
+            }
+        }
         let codec = m.active_format.inbound_codec(header.payload_type, &encoded);
         // Asked HERE, before the Opus branch returns. That branch decodes inbound audio perfectly
         // well without the call-wide format ever moving, which leaves `on_mic` encoding MLOW at a
@@ -4288,7 +4300,7 @@ impl CallEngine {
                         m.foreign_pcm.iter().copied(),
                         &mut self.media_stats,
                         #[cfg(feature = "voip-neteq")]
-                        (!unauthenticated).then_some((now, header)),
+                        (now, header),
                     );
                 }
                 // This branch returns before the tail that normally applies it, and a verdict
@@ -4400,7 +4412,7 @@ impl CallEngine {
                     .map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16),
                 &mut self.media_stats,
                 #[cfg(feature = "voip-neteq")]
-                (!unauthenticated).then_some((now, header)),
+                (now, header),
             );
             pcm.decoder.take_frame_report()
         };
@@ -8093,258 +8105,7 @@ mod tests {
     }
 
     #[cfg(feature = "voip-neteq")]
-    fn neteq_packet(
-        eng: &mut CallEngine,
-        now: Millis,
-        ssrc: u32,
-        seq: u16,
-        ts: u32,
-        pt: u8,
-        data: &[u8],
-    ) {
-        let header = crate::voip::rtp::RtpHeader {
-            marker: false,
-            payload_type: pt,
-            sequence_number: seq,
-            timestamp: ts,
-            ssrc,
-            extension_word: None,
-            video_extension: None,
-        };
-        eng.on_audio_rtp(now, header, data.to_vec(), data.len());
-    }
-
-    #[cfg(feature = "voip-neteq")]
-    #[test]
-    fn neteq_multiframe_and_following_packet_do_not_overlap() {
-        let frames = mlow_tone_frames(3);
-        for red in [false, true] {
-            let mut eng = allocated_engine();
-            eng.enable_neteq();
-            let mut envelope = if red { vec![0xc0, 1, 0, 0x90] } else { vec![] };
-            envelope.extend_from_slice(&[0x82 | (frames[0][0] & 0x39), 2, frames[0].len() as u8]);
-            envelope.extend_from_slice(&frames[0]);
-            envelope.extend_from_slice(&frames[1]);
-            // Timestamp belongs to the second frame. The first starts before wrap.
-            let pt = if red { RTP_PAYLOAD_TYPE_MLOW_RED } else { 120 };
-            neteq_packet(&mut eng, 0, 1, 1, 480, pt, &envelope);
-            neteq_packet(&mut eng, 1, 1, 2, 1440, 120, &frames[2]);
-            eng.handle_input(60, Input::Timeout);
-            let stats = eng.media_stats();
-            assert_eq!(stats.audio_frames_decoded, 9);
-            assert!(
-                stats.neteq_buffer_ms >= 155,
-                "red={red}: {}",
-                stats.neteq_buffer_ms
-            );
-            assert_eq!(stats.neteq_discarded_packets, 0);
-        }
-    }
-
-    #[cfg(feature = "voip-neteq")]
-    #[test]
-    fn neteq_delayed_packet_from_retired_source_cannot_restart_playout() {
-        let frames = mlow_tone_frames(4);
-        // Handover normally, during a device stall, or just after a stalled
-        // speaker has already discarded the previous source's buffer.
-        for (switch, render_first) in [(20, false), (210, false), (210, true)] {
-            let mut eng = allocated_engine();
-            eng.enable_neteq();
-            neteq_packet(&mut eng, 0, 1, 0, 0, 120, &frames[0]);
-            if render_first {
-                eng.handle_input(200, Input::Timeout);
-            }
-            neteq_packet(&mut eng, switch, 2, 0, 0, 120, &frames[1]);
-            neteq_packet(&mut eng, switch + 20, 1, 1, 960, 120, &frames[2]);
-            neteq_packet(&mut eng, switch + 40, 2, 1, 960, 120, &frames[3]);
-            assert_eq!(
-                eng.media_stats().neteq_resets,
-                1,
-                "switch at {switch}, render_first={render_first}"
-            );
-            assert_eq!(eng.media_stats().audio_frames_decoded, 9);
-            eng.handle_input(switch + 60, Input::Timeout);
-            assert_eq!(eng.media_stats().neteq_pulls, 2);
-            neteq_packet(&mut eng, switch + 800, 1, 2, 1920, 120, &frames[0]);
-            assert_eq!(eng.media_stats().audio_frames_decoded, 12);
-        }
-    }
-
-    #[cfg(feature = "voip-neteq")]
-    #[test]
-    fn neteq_group_promotion_clears_only_live_gauges() {
-        let mut eng = engine(true);
-        eng.enable_neteq();
-        let frame = &mlow_tone_frames(1)[0];
-        neteq_packet(&mut eng, 0, 1, 0, 0, 120, frame);
-        let pcm = eng.media.as_mut().unwrap().pcm.as_mut().unwrap();
-        pcm.adaptive
-            .as_mut()
-            .unwrap()
-            .render(60, &mut eng.media_stats);
-        assert!(eng.media_stats().neteq_buffer_ms > 0);
-        eng.apply_group_update(80, &group_update("audio")).unwrap();
-        assert!(eng.is_group());
-        let stats = eng.media_stats();
-        assert_eq!(stats.neteq_pulls, 2);
-        assert_eq!((stats.neteq_buffer_ms, stats.neteq_target_ms), (0, 0));
-    }
-
-    #[cfg(feature = "voip-neteq")]
-    #[test]
-    fn neteq_negotiated_opus_before_media_uses_fifo() {
-        let mut cfg = config(true);
-        cfg.direction = CallDirection::Outgoing;
-        let mut eng = CallEngine::new(cfg, TxIdSource::sequential())
-            .unwrap()
-            .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
-        eng.enable_neteq();
-        eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
-            .unwrap();
-        neteq_packet(&mut eng, 0, 1, 0, 0, 120, &[0x58, 0x11, 0x22]);
-        assert_eq!(eng.jitter_len(), 960);
-    }
-
-    #[cfg(feature = "voip-neteq")]
-    #[test]
-    fn neteq_direct_mlow_playout_on_a_controlled_timeline() {
-        let frames = mlow_tone_frames(120);
-        for scenario in ["clean", "loss", "burst", "reorder", "late_wake"] {
-            for adaptive in [false, true] {
-                let mut eng = allocated_engine();
-                if adaptive {
-                    eng.enable_neteq();
-                }
-                let mut peer = direct_peer_audio(&config(true).call_key);
-                let mut arrivals = Vec::new();
-                for (i, frame) in frames.iter().enumerate() {
-                    let pkt = peer.protect_audio(frame);
-                    if scenario == "loss" && i % 12 == 6 {
-                        continue;
-                    }
-                    let delay = match scenario {
-                        "burst" if i >= 6 => 3 * (3 - i % 4),
-                        "reorder" if i % 12 == 6 => 4,
-                        _ => 0,
-                    };
-                    arrivals.push((i * 3 + delay, pkt));
-                }
-                arrivals.sort_by_key(|(tick, _)| *tick);
-                let mut arrivals = arrivals.into_iter().peekable();
-                let mut silent = 0;
-                let mut count = 0;
-                let mut max_ms = 0;
-                for tick in 0..360 {
-                    let now = tick as Millis * PLAYOUT_MS;
-                    while arrivals.peek().is_some_and(|(due, _)| *due == tick) {
-                        let (_, packet) = arrivals.next().unwrap();
-                        eng.handle_input(now, Input::RelayPacket(&packet));
-                        let _ = drain(&mut eng);
-                    }
-                    if tick == 0 || (scenario == "late_wake" && tick % 15 == 5) {
-                        continue;
-                    }
-                    eng.handle_input(now, Input::Timeout);
-                    let (outputs, _) = drain(&mut eng);
-                    for o in outputs {
-                        if let Output::Playout(samples) = o {
-                            assert_eq!(samples.len(), PLAYOUT_DRAIN);
-                            count += 1;
-                            if tick >= 15 && samples.iter().all(|s| *s == 0) {
-                                silent += 1;
-                            }
-                        }
-                    }
-                    max_ms = max_ms.max(if adaptive {
-                        eng.media_stats().neteq_buffer_ms
-                    } else {
-                        eng.jitter_len() as u32 / 16
-                    });
-                }
-                let s = eng.media_stats();
-                eprintln!(
-                    "{scenario} adaptive={adaptive} silent_ms={} peak_ms={max_ms} trimmed={} pulls={} errors={} plc={} accel={} expand={} discarded={} target={} decoded={}",
-                    silent * 20,
-                    s.playout_trimmed_samples,
-                    s.neteq_pulls,
-                    s.neteq_errors,
-                    s.neteq_concealed_samples,
-                    s.neteq_accelerated_samples,
-                    s.neteq_expanded_samples,
-                    s.neteq_discarded_packets,
-                    s.neteq_target_ms,
-                    s.audio_frames_decoded
-                );
-                assert_eq!(count, if scenario == "late_wake" { 335 } else { 359 });
-                assert_eq!(s.neteq_errors, 0);
-                if adaptive {
-                    assert!(s.neteq_pulls > 600);
-                    assert_eq!(eng.jitter_len(), 0);
-                    assert_eq!(s.playout_trimmed_samples, 0);
-                    assert!(max_ms <= 400);
-                    if scenario == "loss" {
-                        assert!(s.neteq_concealed_samples > 0);
-                        assert_eq!(silent, 0);
-                    }
-                    if scenario == "burst" {
-                        assert!(s.neteq_target_ms > 60);
-                        assert_eq!(silent, 0);
-                    }
-                    if scenario == "late_wake" {
-                        assert!(s.neteq_accelerated_samples > 0);
-                    }
-                    if scenario == "clean" {
-                        assert_eq!(silent, 0);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "voip-neteq")]
-    #[test]
-    fn neteq_silent_sid_then_opus_on_the_same_timeline() {
-        let mut eng = allocated_engine()
-            .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
-        eng.enable_neteq();
-        let mut peer = peer_pipeline();
-        let mut heard = false;
-        for tick in 0..60 {
-            let now = tick * PLAYOUT_MS;
-            if tick == 30 {
-                eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
-                    .unwrap();
-            }
-            if tick % 3 == 0 {
-                let packet = if tick < 30 {
-                    peer.protect_audio(&[0x90, 0xaa, 0xbb, 0xcc])
-                } else {
-                    peer.protect_audio(&[0x58, 0x11, 0x22])
-                };
-                eng.handle_input(now, Input::RelayPacket(&packet));
-                let _ = drain(&mut eng);
-            }
-            if tick > 0 {
-                eng.handle_input(now, Input::Timeout);
-                let (outputs, _) = drain(&mut eng);
-                for o in outputs {
-                    if let Output::Playout(samples) = o {
-                        if tick < 30 {
-                            assert!(samples.iter().all(|&s| s == 0));
-                        } else {
-                            heard |= samples.contains(&1234);
-                        }
-                    }
-                }
-            }
-        }
-        let stats = eng.media_stats();
-        assert!(stats.mlow_inactive_or_sid > 0);
-        assert!(stats.foreign_frames_decoded > 0 && heard);
-        assert_eq!(eng.jitter_len(), 0);
-        assert_eq!(stats.neteq_errors, 0);
-        assert!(stats.neteq_pulls > 100);
-    }
+    mod neteq;
 
     #[test]
     fn playout_emits_silence_every_tick() {
