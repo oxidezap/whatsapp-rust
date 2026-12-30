@@ -18,7 +18,7 @@ use super::smpl_synth::{
     SMPL_INTF_LEN, SmplDecodeRollback, SmplDecoderState, load_smpl_synth_tables,
     smpl_reconstruct_nlsf,
 };
-use super::toc::parse_mlow_toc;
+use super::toc::{MlowToc, parse_mlow_toc};
 
 const OPUS_FRAME_SAMPS: usize = 960; // 60 ms @ 16 kHz
 /// The decoder synthesises at 16 kHz regardless of the internal rate a TOC declares.
@@ -33,13 +33,19 @@ const OUTPUT_SAMPLES_PER_MS: i32 = 16;
 /// expansion from real audio.
 pub(super) const MAX_PACKET_SAMPS: usize = 1920;
 
-/// Samples a frame that produced no audio should occupy.
-///
-/// Its own declared duration, not a fixed 60 ms slot. A fixed slot makes a run of concealed 20 ms
-/// frames arrive at three times real time, which floods the jitter buffer and gets speech trimmed
-/// off its head to hold the latency ceiling: the concealment evicts the audio that did decode.
-fn silence_samps(declared: usize) -> usize {
-    declared.clamp(1, MAX_PACKET_SAMPS)
+fn frame_samples(frame: &[u8], toc: MlowToc) -> Option<usize> {
+    if !toc.std_opus {
+        return Some((OUTPUT_SAMPLES_PER_MS * toc.frame_ms) as usize);
+    }
+    // A CELT escape can pack several frames. Each 2.5 ms frame
+    // occupies exactly 40 ticks, even when its PCM is concealed.
+    let count = if frame[0] & 1 == 0 {
+        1
+    } else {
+        usize::from(frame.get(1)? & 63)
+    };
+    let samples = super::toc::celt_frame_samples(frame[0]) * count;
+    ((1..=48).contains(&count) && samples <= MAX_PACKET_SAMPS).then_some(samples)
 }
 
 /// Internal 20 ms frames chained inside one packet, or `None` for a duration this decoder cannot
@@ -116,13 +122,40 @@ pub struct MlowDecoder {
     /// What the in-flight `decode` call has done so far. Reset at the top of every `decode` and
     /// drained by the caller through [`MlowDecoder::take_frame_report`].
     report: MlowFrameReport,
-    /// Samples the last packet DECLARED, from its TOC, which is not always what `decode` returned:
-    /// a SID, a drop or a standard-Opus escape emits a fixed slot regardless of duration. Consumers
-    /// sizing a jitter cushion need the declared value, since that is what sets arrival cadence.
     last_packet_samps: usize,
-    /// 16 kHz samples preceding the sub-frame stamped by RTP.
+}
+
+pub(in crate::voip) struct Packet<'a> {
+    frames: Frames<'a>,
+    pub samples: usize,
     #[cfg(feature = "voip-neteq")]
-    pub(in crate::voip) rtp_backshift: u32,
+    pub backshift: u32,
+}
+
+enum Frames<'a> {
+    Single(&'a [u8], MlowToc),
+    Multiple(Vec<&'a [u8]>),
+    Conceal,
+}
+
+impl<'a> Packet<'a> {
+    fn single(frames: Frames<'a>, samples: usize) -> Self {
+        Self {
+            frames,
+            samples,
+            #[cfg(feature = "voip-neteq")]
+            backshift: 0,
+        }
+    }
+
+    fn conceal() -> Self {
+        Self::single(Frames::Conceal, OPUS_FRAME_SAMPS)
+    }
+
+    #[cfg(feature = "voip-neteq")]
+    pub(in crate::voip) fn malformed(&self) -> bool {
+        matches!(self.frames, Frames::Conceal)
+    }
 }
 
 impl Default for MlowDecoder {
@@ -142,8 +175,6 @@ impl MlowDecoder {
             malformed: 0,
             report: MlowFrameReport::default(),
             last_packet_samps: OPUS_FRAME_SAMPS,
-            #[cfg(feature = "voip-neteq")]
-            rtp_backshift: 0,
         }
     }
 
@@ -181,139 +212,123 @@ impl MlowDecoder {
         self.had_error = false;
     }
 
-    /// Decode one RTP MLow payload into a PCM frame, float in [-1, 1]. The sample count follows
-    /// the packet's declared duration; a dropped or silenced frame yields a 60 ms slot.
+    /// Decode one RTP MLow payload to 16 kHz mono PCM.
     pub fn decode(&mut self, payload: &[u8]) -> Vec<f32> {
-        self.report = MlowFrameReport::default();
-        #[cfg(feature = "voip-neteq")]
-        {
-            self.rtp_backshift = 0;
-        }
-        if payload.is_empty() {
-            self.report.concealed = self.report.concealed.saturating_add(1);
-            return vec![0.0; OPUS_FRAME_SAMPS];
-        }
-        if self.redundancy > 0 {
-            return match depack_split_red(payload) {
-                // SplitRed can wrap a multiframe envelope, whose indicator resembles a SID.
-                Ok(main) => self.decode_inner(main.data),
+        let packet = self.prepare(payload);
+        self.decode_prepared(packet)
+    }
+
+    /// Playout must know the first timestamp and queue cost before the predictor advances.
+    pub(in crate::voip) fn prepare<'a>(&mut self, payload: &'a [u8]) -> Packet<'a> {
+        let payload = if self.redundancy > 0 {
+            match depack_split_red(payload) {
+                Ok(main) => main.data,
                 Err(e) => {
                     log::warn!("mlow RED depacketization failed: {e:?}");
-                    self.report.concealed = self.report.concealed.saturating_add(1);
-                    vec![0.0; OPUS_FRAME_SAMPS]
+                    return Packet::conceal();
                 }
+            }
+        } else {
+            payload
+        };
+        let Some(&header) = payload.first() else {
+            return Packet::conceal();
+        };
+        if !is_multiframe(payload) {
+            let toc = parse_mlow_toc(header);
+            return match frame_samples(payload, toc) {
+                Some(samples) => Packet::single(Frames::Single(payload, toc), samples),
+                None => Packet::conceal(),
             };
         }
-        self.decode_inner(payload)
-    }
-
-    /// Route one bare MLow payload: multiframe envelope, or a single frame.
-    ///
-    /// The envelope is checked before the TOC is read, because under the TOC grammar its first byte
-    /// reads as a SID (bit 7 set). A decoder that skips this check answers every packet of such a
-    /// call with comfort noise and reports nothing: total silence with no symptom at all.
-    fn decode_inner(&mut self, payload: &[u8]) -> Vec<f32> {
-        if is_multiframe(payload) {
-            return self.decode_multiframe(payload);
-        }
-        self.decode_frame(payload)
-    }
-
-    /// Decode every sub-frame of an envelope, in transmission order, into one contiguous packet.
-    ///
-    /// Order matters and is not obvious: the envelope's RTP timestamp belongs to the LAST sub-frame
-    /// and the earlier ones run backwards from it, so array order is time order and concatenating
-    /// is what puts the audio back where it belongs.
-    fn decode_multiframe(&mut self, payload: &[u8]) -> Vec<f32> {
         let frames = match split_multiframe(payload) {
             Ok(frames) => frames,
             Err(e) => {
                 self.malformed += 1;
                 if self.malformed == 1 || self.malformed.is_multiple_of(100) {
-                    log::warn!(
-                        "mlow: failed to parse multiframe packet #{} (indicator 0x{:02x}): {e}",
-                        self.malformed,
-                        payload[0]
-                    );
+                    log::warn!("mlow: malformed multiframe packet #{}: {e}", self.malformed);
                 }
-                self.report.concealed = self.report.concealed.saturating_add(1);
-                self.last_packet_samps = OPUS_FRAME_SAMPS;
-                return vec![0.0; OPUS_FRAME_SAMPS];
+                return Packet::conceal();
             }
         };
-        // Refuse before decoding anything, not while appending: a packet whose sub-frames total
-        // more than the format allows is malformed as a whole, and half-decoding it would leave the
-        // predictor advanced by frames the peer never meant as one packet. The shipped client
-        // applies the same 120 ms ceiling when it totals an envelope.
-        let mut declared = 0usize;
+        // The RTP timestamp names the last sub-frame. Reject oversized envelopes
+        // before decoding even the first frame so history stays intact.
+        let mut samples = 0;
+        #[cfg(feature = "voip-neteq")]
+        let mut backshift = 0;
         for frame in &frames {
-            let ms = frame.first().map_or(0, |&b| parse_mlow_toc(b).frame_ms);
-            declared += silence_samps((16 * ms.max(0)) as usize);
+            #[cfg(feature = "voip-neteq")]
+            {
+                backshift = samples as u32;
+            }
+            let Some(count) = frame_samples(frame, parse_mlow_toc(frame[0])) else {
+                return Packet::conceal();
+            };
+            samples += count;
         }
-        if declared == 0 || declared > MAX_PACKET_SAMPS {
+        if samples == 0 || samples > MAX_PACKET_SAMPS {
             self.malformed += 1;
             if self.malformed == 1 || self.malformed.is_multiple_of(100) {
                 log::warn!(
-                    "mlow: multiframe packet #{} declares {declared} samples, past the {MAX_PACKET_SAMPS} ceiling",
+                    "mlow: multiframe packet #{} declares {samples} samples",
                     self.malformed
                 );
             }
-            self.report.concealed = self.report.concealed.saturating_add(1);
-            self.last_packet_samps = OPUS_FRAME_SAMPS;
-            return vec![0.0; OPUS_FRAME_SAMPS];
+            return Packet::conceal();
         }
-
-        let mut out = Vec::with_capacity(declared);
-        for frame in frames {
+        Packet {
+            frames: Frames::Multiple(frames),
+            samples,
             #[cfg(feature = "voip-neteq")]
-            {
-                self.rtp_backshift = out.len() as u32;
-            }
-            out.extend_from_slice(&self.decode_frame(frame));
+            backshift,
         }
-        // The playout cushion sizes to the whole envelope, not to one sub-frame: the packet is what
-        // arrives on the wire, and its cadence is what the buffer has to absorb.
-        self.last_packet_samps = declared;
-        out
     }
 
-    fn decode_frame(&mut self, frame: &[u8]) -> Vec<f32> {
-        if frame.is_empty() {
-            self.report.concealed = self.report.concealed.saturating_add(1);
-            return vec![0.0; OPUS_FRAME_SAMPS];
-        }
-        let toc = parse_mlow_toc(frame[0]);
-        // In OUTPUT samples, always 16 kHz: the synthesis runs at one rate, so a frame declaring a
-        // 32 kHz internal rate still occupies its duration's worth of 16 kHz samples. Sizing this
-        // from the declared rate would double the cushion for a frame the decoder then drops.
-        if toc.frame_ms > 0 {
-            self.last_packet_samps = (OUTPUT_SAMPLES_PER_MS * toc.frame_ms) as usize;
-        }
+    pub(in crate::voip) fn decode_prepared(&mut self, packet: Packet<'_>) -> Vec<f32> {
+        self.report = MlowFrameReport::default();
+        let pcm = match packet.frames {
+            Frames::Conceal => {
+                self.report.concealed = 1;
+                vec![0.0; packet.samples]
+            }
+            Frames::Single(frame, toc) => self.decode_frame(frame, toc, packet.samples),
+            Frames::Multiple(frames) => {
+                let mut out = Vec::with_capacity(packet.samples);
+                for frame in frames {
+                    let toc = parse_mlow_toc(frame[0]);
+                    out.extend_from_slice(&self.decode_frame(
+                        frame,
+                        toc,
+                        frame_samples(frame, toc).expect("validated envelope duration"),
+                    ));
+                }
+                out
+            }
+        };
+        debug_assert_eq!(pcm.len(), packet.samples);
+        self.last_packet_samps = packet.samples;
+        pcm
+    }
+
+    fn decode_frame(&mut self, frame: &[u8], toc: MlowToc, samples: usize) -> Vec<f32> {
         if toc.std_opus {
-            let out_len = silence_samps((OUTPUT_SAMPLES_PER_MS * toc.frame_ms) as usize);
-            log::debug!(
-                "mlow: standard-opus TOC 0x{:02x} -> {out_len} samples silence",
-                frame[0]
-            );
             self.report.off_point = self.report.off_point.saturating_add(1);
-            return vec![0.0; out_len];
+            return vec![0.0; samples];
         }
         // A SID (DTX/CNG) frame carries comfort noise rather than coded voice and is silenced without
         // opening the range coder, so its geometry can never desync. Handle it before the
         // operating-point guard so an off-point SID is the benign silence it is rather than tripping
-        // the "dropped" canary. A full 60ms slot keeps the playout cadence regardless of the frame's
-        // nominal duration.
+        // the "dropped" canary.
         //
         // A frame that is merely coded inactive is NOT silence: with DTX off the encoder keeps sending
         // background noise this way, and the reference decodes it. It goes through the normal path.
         if toc.sid {
-            let samps = silence_samps(self.last_packet_samps);
             log::trace!(
-                "mlow: SID TOC 0x{:02x} -> {samps} samples of silence",
+                "mlow: SID TOC 0x{:02x} -> {samples} samples of silence",
                 frame[0]
             );
             self.report.inactive_or_sid = self.report.inactive_or_sid.saturating_add(1);
-            return vec![0.0; samps];
+            return vec![0.0; samples];
         }
         // Operating-point guard for active frames: a different internal rate, or a duration whose
         // internal geometry differs, would consume the payload with the wrong symbol count and desync
@@ -339,7 +354,7 @@ impl MlowDecoder {
                 );
             }
             self.report.off_point = self.report.off_point.saturating_add(1);
-            return vec![0.0; silence_samps(self.last_packet_samps)];
+            return vec![0.0; samples];
         }
         let frames = frames.expect("the guard above rejected every unsupported duration");
         self.decode_active_frame(frame, frames * SMPL_INTF_LEN, frames, toc.active)

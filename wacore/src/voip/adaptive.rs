@@ -23,7 +23,7 @@ pub(super) struct Receiver {
     frame: AudioFrame,
     bytes: Vec<u8>,
     source: Option<Source>,
-    retired: Option<(Source, Millis)>,
+    retired: Option<Retired>,
     first_ms: Option<Millis>,
     last_ms: Millis,
     newest_ts: u32,
@@ -36,6 +36,12 @@ struct Source {
     ssrc: u32,
     sequence: u16,
     duration_ms: u8,
+}
+
+struct Retired {
+    source: Source,
+    switched: Millis,
+    candidate: Option<u16>,
 }
 
 impl Source {
@@ -109,15 +115,45 @@ impl Receiver {
         header: RtpHeader,
         stats: &mut CallMediaStats,
     ) -> bool {
-        // A single packet in flight can advance the old sequence. Allow the
-        // source back when a talkspurt starts or the new source misses a packet.
-        if let Some((previous, switched)) = self.retired
-            && previous.ssrc == header.ssrc
-            && now.saturating_sub(switched) < IDLE_MS
-            && let Some(active) = self.source
-            && (!previous.advances(header.sequence_number)
-                || (!header.marker
-                    && now.saturating_sub(self.last_ms) < u64::from(active.duration_ms)))
+        let Some(retired) = &mut self.retired else {
+            return false;
+        };
+        if now.saturating_sub(retired.switched) >= IDLE_MS {
+            self.retired = None;
+            return false;
+        }
+        if retired.source.ssrc != header.ssrc {
+            return false;
+        }
+        // A marker can also arrive late. Require two advancing packets
+        // without intervening progress from the active source.
+        if retired.source.advances(header.sequence_number) {
+            if let Some(first) = retired.candidate
+                && (header.sequence_number.wrapping_sub(first) as i16) > 0
+                && let Some(active) = self.source
+                && now.saturating_sub(self.last_ms) >= u64::from(active.duration_ms)
+            {
+                return false;
+            }
+            retired.candidate.get_or_insert(header.sequence_number);
+        }
+        self.count_drop(stats);
+        true
+    }
+
+    pub(super) fn reject_late(
+        &mut self,
+        now: Millis,
+        header: RtpHeader,
+        samples: usize,
+        stats: &mut CallMediaStats,
+    ) -> bool {
+        if let Some(first) = self.first_ms
+            && !self.changes_source(header.ssrc)
+            && (header.timestamp.wrapping_sub(self.newest_ts) as i32) <= 0
+            && !self.stalled(now, first)
+            && now.saturating_sub(self.last_ms) <= IDLE_MS
+            && self.depth_ms() + samples.div_ceil(16) > MAX_DELAY_MS as usize
         {
             self.count_drop(stats);
             return true;
@@ -156,10 +192,10 @@ impl Receiver {
         header: RtpHeader,
         samples: impl ExactSizeIterator<Item = i16>,
         stats: &mut CallMediaStats,
-    ) {
-        if samples.len() == 0 || samples.len() > 1920 {
+    ) -> bool {
+        if !(1..=1920).contains(&samples.len()) {
             stats.neteq_errors = stats.neteq_errors.saturating_add(1);
-            return;
+            return false;
         }
         self.clock.set_time_us(micros(now));
         let incoming_ms = samples.len().div_ceil(16);
@@ -174,7 +210,7 @@ impl Receiver {
             } else if before + incoming_ms > MAX_DELAY_MS as usize {
                 if !newer {
                     self.count_drop(stats);
-                    return;
+                    return false;
                 }
                 // NetEq exposes no head trim. Consume only the excess in 10 ms
                 // blocks. Bound work to one maximum packet even during loss,
@@ -190,12 +226,13 @@ impl Receiver {
                     }
                     depth = self.depth_ms();
                 }
+                if depth + incoming_ms > MAX_DELAY_MS as usize {
+                    self.flush(stats);
+                    depth = 0;
+                }
                 stats.playout_trimmed_samples = stats
                     .playout_trimmed_samples
                     .saturating_add((before.saturating_sub(depth) * 16) as u32);
-                if depth + incoming_ms > MAX_DELAY_MS as usize {
-                    self.flush(stats);
-                }
             }
         }
         let local = neteq::api::RtpHeader {
@@ -213,7 +250,7 @@ impl Receiver {
         if self.eq.insert_packet(&local, &self.bytes, info).is_err() {
             stats.neteq_errors = stats.neteq_errors.saturating_add(1);
             self.flush(stats);
-            return;
+            return false;
         }
         if self.first_ms.is_none() || newer {
             self.newest_ts = header.timestamp;
@@ -221,7 +258,11 @@ impl Receiver {
         if let Some(previous) = self.source
             && previous.ssrc != header.ssrc
         {
-            self.retired = (now.saturating_sub(self.last_ms) <= IDLE_MS).then_some((previous, now));
+            self.retired = (now.saturating_sub(self.last_ms) <= IDLE_MS).then_some(Retired {
+                source: previous,
+                switched: now,
+                candidate: None,
+            });
         }
         // A reordered packet can fill a gap but cannot set the next arrival deadline.
         if self.first_ms.is_none()
@@ -234,10 +275,14 @@ impl Receiver {
                 sequence: header.sequence_number,
                 duration_ms: incoming_ms as u8,
             });
+            if let Some(retired) = &mut self.retired {
+                retired.candidate = None;
+            }
             self.last_ms = now;
         }
         self.first_ms.get_or_insert(now);
         self.publish(stats);
+        true
     }
 
     /// The driver expects a 20 ms slice, NetEq produces 10 ms per pull.
@@ -335,10 +380,11 @@ mod tests {
         rx.insert(20, other(2), [1000; 1920].into_iter(), &mut stats);
         rx.insert(30, other(1), [1000; 320].into_iter(), &mut stats);
         assert!(rx.reject_retired(139, header(1), &mut stats));
-        assert!(!rx.reject_retired(140, header(1), &mut stats));
+        assert!(rx.reject_retired(140, header(1), &mut stats));
+        assert!(!rx.reject_retired(140, header(2), &mut stats));
         rx.insert(140, other(4), [1000; 320].into_iter(), &mut stats);
         assert!(rx.reject_retired(159, header(1), &mut stats));
-        assert!(!rx.reject_retired(160, header(1), &mut stats));
+        assert!(!rx.reject_retired(160, header(2), &mut stats));
         assert!(rx.reject_retired(161, header(0), &mut stats));
     }
 
@@ -465,5 +511,18 @@ mod tests {
         assert!((360..=400).contains(&stats.neteq_buffer_ms));
         assert!(rx.render(60, &mut stats).iter().any(|&s| s != 0));
         assert_eq!(stats.neteq_errors, 0);
+    }
+    #[test]
+    fn overflow_flush_counts_the_remaining_queue() {
+        let mut rx = Receiver::new().unwrap();
+        let mut stats = CallMediaStats::default();
+        rx.insert(0, header(0), [1200; 560].into_iter(), &mut stats);
+        for i in [2, 4, 6] {
+            rx.insert(0, header(i), [1200; 1920].into_iter(), &mut stats);
+        }
+        let before = stats.neteq_buffer_ms;
+        rx.insert(0, header(8), [1200; 1920].into_iter(), &mut stats);
+        assert_eq!(stats.neteq_resets, 1);
+        assert_eq!(stats.playout_trimmed_samples, before * 16);
     }
 }

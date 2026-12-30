@@ -93,6 +93,8 @@ fn neteq_handover_follows_the_latest_packet_duration() {
     assert_eq!(eng.media_stats().audio_frames_decoded, 12);
     eng.handle_input(140, Input::Timeout);
     neteq_packet(&mut eng, 205, 1, 2, 1920, 120, &frames[2]);
+    assert_eq!(eng.media_stats().neteq_resets, 1);
+    neteq_packet(&mut eng, 265, 1, 3, 2880, 120, &frames[2]);
     assert_eq!(eng.media_stats().neteq_resets, 2);
     assert_eq!(eng.media_stats().audio_frames_decoded, 15);
 }
@@ -102,11 +104,23 @@ fn neteq_resumes_an_advancing_source_across_sequence_wrap() {
     let frame = &mlow_tone_frames(1)[0];
     let mut eng = allocated_engine();
     eng.enable_neteq();
-    for (i, (ssrc, seq)) in [(1, u16::MAX), (2, 8), (1, 0), (2, 9), (1, 1)]
+    for (i, (ssrc, seq)) in [(1, u16::MAX - 1), (2, 8), (1, 0), (2, 10), (1, 2)]
         .into_iter()
         .enumerate()
     {
-        let now = i as Millis * 80;
+        let now = i as Millis * 140;
+        if i >= 2 {
+            neteq_packet(
+                &mut eng,
+                now - 60,
+                ssrc,
+                seq.wrapping_sub(1),
+                i as u32 * 960 - 960,
+                120,
+                frame,
+            );
+            assert_eq!(eng.media_stats().neteq_resets, i as u32 - 1);
+        }
         neteq_packet(&mut eng, now, ssrc, seq, i as u32 * 960, 120, frame);
         eng.handle_input(now + 60, Input::Timeout);
         let stats = eng.media_stats();
@@ -117,7 +131,7 @@ fn neteq_resumes_an_advancing_source_across_sequence_wrap() {
                 &mut eng,
                 now + 65,
                 3 - ssrc,
-                if ssrc == 2 { u16::MAX } else { 8 },
+                if ssrc == 2 { u16::MAX - 1 } else { 8 },
                 0,
                 120,
                 frame,
@@ -338,4 +352,99 @@ fn neteq_silent_sid_then_opus_on_the_same_timeline() {
     assert_eq!(eng.jitter_len(), 0);
     assert_eq!(stats.neteq_errors, 0);
     assert!(stats.neteq_pulls > 100);
+}
+
+#[test]
+fn neteq_full_buffer_rejects_late_speech_before_decode() {
+    let frames = mlow_tone_frames(8);
+    let mut eng = allocated_engine();
+    eng.enable_neteq();
+    let mut control = mlow::MlowDecoder::new();
+    for (i, frame) in frames[..6].iter().enumerate() {
+        neteq_packet(
+            &mut eng,
+            0,
+            1,
+            i as u16 + 1,
+            (i as u32 + 1) * 960,
+            120,
+            frame,
+        );
+        control.decode(frame);
+    }
+    neteq_packet(&mut eng, 1, 1, 0, 0, 120, &frames[6]);
+    assert_eq!(eng.media_stats().neteq_discarded_packets, 1);
+    let pcm = eng.media.as_mut().unwrap().pcm.as_mut().unwrap();
+    assert!(pcm.decoder.decode(&frames[7]) == control.decode(&frames[7]));
+    assert_eq!(eng.media_stats().audio_frames_decoded, 18);
+}
+
+#[test]
+fn neteq_unused_foreign_audio_preserves_the_mlow_predictor() {
+    let frames = mlow_tone_frames(2);
+    for samples in [None, Some(0), Some(1921)] {
+        let mut eng = allocated_engine();
+        if let Some(samples) = samples {
+            eng = eng.with_foreign_audio_codec(Box::new(StubForeignCodec { samples }));
+        }
+        eng.enable_neteq();
+        let mut control = mlow::MlowDecoder::new();
+        control.decode(&frames[0]);
+        neteq_packet(&mut eng, 0, 1, 0, 0, 120, &frames[0]);
+        for data in [&[0xc1][..], &[0xcc, 1, 2], &[0x82, 2, 2, 0x50]] {
+            neteq_packet(&mut eng, 1, 2, 0, 0, 120, data);
+        }
+        let pcm = eng.media.as_mut().unwrap().pcm.as_mut().unwrap();
+        assert!(pcm.last_packet_decoded);
+        assert!(pcm.decoder.decode(&frames[1]) == control.decode(&frames[1]));
+        assert_eq!(eng.media_stats().neteq_resets, 0);
+    }
+}
+
+#[test]
+fn neteq_short_celt_escape_occupies_exactly_forty_ticks() {
+    for red in [false, true] {
+        let mut decoder = mlow::MlowDecoder::new();
+        decoder.set_redundancy(i32::from(red));
+        let mut data = if red { vec![0] } else { vec![] };
+        data.extend([0x82, 2, 2, 0xc0, 7, 0x90]);
+        let packet = decoder.prepare(&data);
+        assert_eq!(packet.backshift, 40);
+        let pcm = decoder.decode_prepared(packet);
+        assert_eq!(pcm.len(), 1000);
+
+        let mut packed = if red { vec![0] } else { vec![] };
+        packed.extend([0x82, 2, 4, 0xc1, 2, 7, 8, 0x90]);
+        let packet = decoder.prepare(&packed);
+        assert_eq!(packet.backshift, 80);
+        assert_eq!(decoder.decode_prepared(packet).len(), 1040);
+        for count in [0, 49] {
+            packed[usize::from(red) + 4] = count;
+            assert!(decoder.prepare(&packed).malformed());
+        }
+    }
+}
+
+#[test]
+fn neteq_one_delayed_packet_cannot_take_back_playout() {
+    let frame = &mlow_tone_frames(1)[0];
+    for marker in [false, true] {
+        let mut eng = allocated_engine();
+        eng.enable_neteq();
+        neteq_packet(&mut eng, 0, 1, 0, 0, 120, frame);
+        neteq_packet(&mut eng, 20, 2, 0, 0, 120, frame);
+        let late = crate::voip::rtp::RtpHeader {
+            marker,
+            payload_type: 120,
+            sequence_number: 1,
+            timestamp: 960,
+            ssrc: 1,
+            extension_word: None,
+            video_extension: None,
+        };
+        eng.on_audio_rtp(100, late, frame.clone(), frame.len());
+        neteq_packet(&mut eng, 101, 2, 1, 960, 120, frame);
+        assert_eq!(eng.media_stats().neteq_resets, 1);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+    }
 }

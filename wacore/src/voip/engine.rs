@@ -796,15 +796,20 @@ impl PcmAudioState {
     fn queue_pcm(
         &mut self,
         samples: impl ExactSizeIterator<Item = i16>,
+        packet_samps: usize,
         stats: &mut CallMediaStats,
         #[cfg(feature = "voip-neteq")] timing: (Millis, super::rtp::RtpHeader),
-    ) {
+    ) -> bool {
         #[cfg(feature = "voip-neteq")]
         if let Some(rx) = &mut self.adaptive {
             let (now, header) = timing;
-            rx.insert(now, header, samples, stats);
-            return;
+            if !rx.insert(now, header, samples, stats) {
+                return false;
+            }
+            self.packet_samps = packet_samps;
+            return true;
         }
+        self.packet_samps = packet_samps;
         self.jitter.extend(samples);
         // Preserve the FIFO feed-side cap for builds and streams without NetEq.
         self.playout_cap =
@@ -815,6 +820,7 @@ impl PcmAudioState {
             stats.playout_trimmed_samples =
                 stats.playout_trimmed_samples.saturating_add(excess as u32);
         }
+        true
     }
 }
 
@@ -4209,17 +4215,8 @@ impl CallEngine {
             Some(SframeIn::AuthFailed | SframeIn::Plaintext) | None => payload,
         };
         #[cfg(feature = "voip-neteq")]
-        if let Some(pcm) = m.pcm.as_mut()
-            && let Some(rx) = &pcm.adaptive
-        {
-            // Reject before decoding so a discarded packet cannot advance the predictor.
-            if unauthenticated {
-                return;
-            }
-            if rx.changes_source(header.ssrc) {
-                pcm.decoder.reset();
-                pcm.last_packet_decoded = false;
-            }
+        if unauthenticated && m.pcm.as_ref().is_some_and(|pcm| pcm.adaptive.is_some()) {
+            return;
         }
         let codec = m.active_format.inbound_codec(header.payload_type, &encoded);
         // Asked HERE, before the Opus branch returns. That branch decodes inbound audio perfectly
@@ -4268,40 +4265,48 @@ impl CallEngine {
                     .and_then(|shape| shape.total_samples(m.active_format.rtp_clock_rate))
                     .unwrap_or(m.active_format.samples_per_frame)
                     as usize;
-                let mut decoded_ok = false;
-                match foreign.decode(&encoded, &mut m.foreign_pcm) {
-                    Ok(()) => {
-                        decoded_ok = true;
-                        // Not credited when the tag did not authenticate, for the reason the other
-                        // production sites are not: these bytes are whatever the wrong key produced,
-                        // and a decoder succeeding on them says nothing about the peer. The samples
-                        // still reach playout -- silencing them is a behaviour change this finding
-                        // did not ask for -- but they must not reset the silence window or count
-                        // toward `audio_produced()`, which is what let a sustained tag failure
-                        // suppress the alarm that names it.
-                        if !unauthenticated {
-                            self.media_stats.foreign_frames_decoded =
-                                self.media_stats.foreign_frames_decoded.saturating_add(1);
-                            self.health.on_audio_produced();
-                        }
-                    }
+                #[cfg(feature = "voip-neteq")]
+                if let Some(rx) = m.pcm.as_mut().and_then(|pcm| pcm.adaptive.as_mut())
+                    && rx.reject_late(now, header, samples, &mut self.media_stats)
+                {
+                    return;
+                }
+                let decoded_ok = match foreign.decode(&encoded, &mut m.foreign_pcm) {
+                    Ok(()) => true,
                     Err(e) => {
                         log::debug!("voip: foreign audio decode failed: {e}");
                         m.foreign_pcm.clear();
                         foreign.conceal(samples, &mut m.foreign_pcm);
                         self.media_stats.audio_frames_concealed =
                             self.media_stats.audio_frames_concealed.saturating_add(1);
+                        false
                     }
-                }
+                };
                 if let Some(pcm) = m.pcm.as_mut() {
-                    pcm.packet_samps = samples.max(1);
-                    pcm.last_packet_decoded = decoded_ok;
-                    pcm.queue_pcm(
+                    #[cfg(feature = "voip-neteq")]
+                    let handover = pcm
+                        .adaptive
+                        .as_ref()
+                        .is_some_and(|rx| rx.changes_source(header.ssrc));
+                    if !pcm.queue_pcm(
                         m.foreign_pcm.iter().copied(),
+                        samples.max(1),
                         &mut self.media_stats,
                         #[cfg(feature = "voip-neteq")]
                         (now, header),
-                    );
+                    ) {
+                        return;
+                    }
+                    #[cfg(feature = "voip-neteq")]
+                    if handover {
+                        pcm.decoder.reset();
+                    }
+                    pcm.last_packet_decoded = decoded_ok;
+                }
+                if decoded_ok && !unauthenticated {
+                    self.media_stats.foreign_frames_decoded =
+                        self.media_stats.foreign_frames_decoded.saturating_add(1);
+                    self.health.on_audio_produced();
                 }
                 // This branch returns before the tail that normally applies it, and a verdict
                 // dropped here is the outbound half of the call staying on the wrong codec.
@@ -4397,23 +4402,38 @@ impl CallEngine {
             .set_redundancy(i32::from(header.payload_type == RTP_PAYLOAD_TYPE_MLOW_RED));
         #[cfg(feature = "voip-mlow")]
         let decode_report = {
-            let decoded = pcm.decoder.decode(&encoded);
-            // L16 timestamps the first sample, even when SplitRed carried an envelope.
+            let packet = pcm.decoder.prepare(&encoded);
             #[cfg(feature = "voip-neteq")]
             let header = super::rtp::RtpHeader {
-                timestamp: header.timestamp.wrapping_sub(pcm.decoder.rtp_backshift),
+                timestamp: header.timestamp.wrapping_sub(packet.backshift),
                 ..header
             };
-            // Declared, not decoded; see `MlowDecoder::last_packet_samps`.
-            pcm.packet_samps = pcm.decoder.last_packet_samps();
-            pcm.queue_pcm(
+            #[cfg(feature = "voip-neteq")]
+            if let Some(rx) = pcm.adaptive.as_mut() {
+                if rx.reject_late(now, header, packet.samples, &mut self.media_stats) {
+                    return;
+                }
+                if rx.changes_source(header.ssrc) {
+                    if packet.malformed() {
+                        self.media_stats.neteq_errors =
+                            self.media_stats.neteq_errors.saturating_add(1);
+                        return;
+                    }
+                    pcm.decoder.reset();
+                }
+            }
+            let decoded = pcm.decoder.decode_prepared(packet);
+            if !pcm.queue_pcm(
                 decoded
                     .into_iter()
                     .map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16),
+                pcm.decoder.last_packet_samps(),
                 &mut self.media_stats,
                 #[cfg(feature = "voip-neteq")]
                 (now, header),
-            );
+            ) {
+                return;
+            }
             pcm.decoder.take_frame_report()
         };
         #[cfg(feature = "voip-mlow")]
