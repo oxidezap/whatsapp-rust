@@ -5,6 +5,16 @@
 
 mod implementation;
 
+#[cfg(feature = "bench-harness")]
+impl LidPnCache {
+    #[doc(hidden)]
+    pub async fn bench_device_hash(&self, hash: [u8; 3]) -> Option<std::sync::Arc<str>> {
+        match self.device_hash_target(hash).await? {
+            DeviceHashTarget::Lid(lid) | DeviceHashTarget::PhoneHint(lid) => Some(lid),
+        }
+    }
+}
+
 pub(crate) use implementation::{
     LidPnMutationGuard, PictureHashCandidate, PictureHashMatch, PicturePhoneOwner, yield_once,
 };
@@ -15,6 +25,11 @@ pub(crate) enum ContactMapping {
     Conflict,
     Compatible,
     Owner(LidPnEntry),
+}
+
+pub(crate) enum DeviceHashTarget {
+    Lid(std::sync::Arc<str>),
+    PhoneHint(std::sync::Arc<str>),
 }
 
 pub(crate) fn is_stale_source(source: LearningSource) -> bool {

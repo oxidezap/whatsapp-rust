@@ -72,13 +72,15 @@ pub trait CacheStore: Send + Sync + 'static {
     /// Publish a versioned value. A late completion must never replace a newer
     /// write to the same namespace and key, even if the caller dropped its future.
     ///
-    /// The default requires [`Self::set`] to preserve submission order per key
-    /// across cancellation. Backends that can reorder writes must override this
-    /// method and enforce ordering at commit time. Store the signed version with
-    /// the bytes and their TTL in one atomic operation. Ignore older versions
-    /// without refreshing the TTL. Break ties by submission order, since two
-    /// different updates can have the same version. Deletion and clearing must
-    /// also prevent earlier writes from repopulating the key.
+    /// The default delegates to [`Self::set`] and ignores `version`. Use it only
+    /// when all writers submit nondecreasing versions for each namespace and
+    /// key, and the store preserves that order even after cancellation.
+    ///
+    /// If either condition can fail, override this method. Even an ordered store
+    /// must reject version 2 submitted after version 4. Compare and store the
+    /// signed version, bytes and TTL atomically. Ignore older versions without
+    /// refreshing the TTL. Break ties by submission order. Deleting a key or
+    /// clearing its namespace must also prevent earlier writes from restoring it.
     ///
     /// The client uses this operation for LID and phone retirement markers.
     async fn set_ordered(

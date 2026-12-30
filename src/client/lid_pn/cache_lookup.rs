@@ -174,10 +174,11 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) async fn resolve_device_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
-        if let Some(lid) = self.lid_pn_cache.lid_for_contact_hash(hash).await {
-            return Some(lid);
-        }
-        let phone = self.lid_pn_cache.unresolved_phone_for_hash(hash).await?;
+        use crate::lid_pn_cache::DeviceHashTarget;
+        let phone = match self.lid_pn_cache.device_hash_target(hash).await? {
+            DeviceHashTarget::Lid(lid) => return Some(lid),
+            DeviceHashTarget::PhoneHint(phone) => phone,
+        };
         let shutdown = self.connection_shutdown_signal();
         let generation = self
             .connection_generation

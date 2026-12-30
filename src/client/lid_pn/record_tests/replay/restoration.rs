@@ -60,14 +60,65 @@ async fn historical_startup_indexes_the_surviving_confirmation() {
 }
 
 #[tokio::test]
-async fn historical_device_recovery_indexes_both_hashes_and_consumes_the_hint() {
+async fn recovered_device_hash_hits_need_no_allocations_or_host_reads() {
+    use futures::FutureExt;
+    let (host, client) = reopened_historical_contact().await;
+    let cache = &client.lid_pn_cache;
+    let hashes = [
+        contact_notification_hash(PHONE),
+        contact_notification_hash(FIRST),
+    ];
+    {
+        let guard = cache.lock_mutation().await;
+        cache.remember_unresolved_phone(PHONE.into(), &guard).await;
+    }
+    let mut baseline = None;
+    for _ in 0..3 {
+        assert_eq!(
+            client
+                .resolve_device_contact_hash(hashes[0])
+                .await
+                .as_deref(),
+            Some(FIRST)
+        );
+        let stats = cache.memory_stats().await.contact_hash;
+        assert_eq!(stats.entries, 3);
+        assert_eq!(*baseline.get_or_insert(stats.bytes), stats.bytes);
+        let reads = host.reads.load(Ordering::Relaxed);
+        let (sample, hits) = crate::test_alloc::heap_sample(|| {
+            let mut hits = 0;
+            for hash in hashes.into_iter().cycle().take(1024) {
+                if client
+                    .resolve_device_contact_hash(hash)
+                    .now_or_never()
+                    .flatten()
+                    .as_deref()
+                    == Some(FIRST)
+                {
+                    hits += 1;
+                }
+            }
+            hits
+        });
+        assert_eq!(hits, 1024);
+        assert_eq!(sample.allocations, 0);
+        assert_eq!(host.reads.load(Ordering::Relaxed), reads);
+        cache.evict_contact_hash_for_tests(PHONE).await;
+        cache.evict_contact_hash_for_tests(FIRST).await;
+    }
+    cache.clear().await;
+    assert_eq!(cache.memory_stats().await.contact_hash.entries, 0);
+}
+
+#[tokio::test]
+async fn historical_device_recovery_survives_route_eviction() {
     let (_host, client) = reopened_historical_contact().await;
     let cache = &client.lid_pn_cache;
+    {
+        let guard = cache.lock_mutation().await;
+        cache.remember_unresolved_phone(PHONE.into(), &guard).await;
+    }
     for _ in 0..2 {
-        {
-            let guard = cache.lock_mutation().await;
-            cache.remember_unresolved_phone(PHONE.into(), &guard).await;
-        }
         assert_eq!(
             client
                 .resolve_device_contact_hash(contact_notification_hash(PHONE))
@@ -78,6 +129,111 @@ async fn historical_device_recovery_indexes_both_hashes_and_consumes_the_hint() 
         assert_device_routes(&client).await;
         cache.evict_contact_hash_for_tests(PHONE).await;
         cache.evict_contact_hash_for_tests(FIRST).await;
+    }
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(NEXT, PHONE, 5))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .resolve_device_contact_hash(contact_notification_hash(PHONE))
+            .await
+            .as_deref(),
+        Some(NEXT)
+    );
+    cache.clear().await;
+    assert!(
+        client
+            .resolve_device_contact_hash(contact_notification_hash(PHONE))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn historical_startup_error_preserves_recovered_phone_metadata() {
+    let (host, client) = reopened_historical_contact().await;
+    client.warm_up_lid_pn_cache().await.unwrap();
+    assert_device_routes(&client).await;
+    host.fail_marker_reads.store(true, Ordering::Release);
+    for _ in 0..2 {
+        client.warm_up_lid_pn_cache().await.unwrap();
+        assert_device_routes(&client).await;
+    }
+}
+
+#[tokio::test]
+async fn marker_read_cannot_authorize_an_obsolete_contact_candidate() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let writer = host.open().await;
+    let candidate = client
+        .lid_pn_cache
+        .contact_candidate(FIRST, PHONE)
+        .await
+        .unwrap()
+        .unwrap();
+    host.slow_retirements.store(true, Ordering::Release);
+    let mut decision = std::pin::pin!(candidate.resolve(-1));
+    assert!(futures::poll!(decision.as_mut()).is_pending());
+    writer
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    assert!(matches!(
+        decision.await.unwrap(),
+        crate::lid_pn_cache::ContactMapping::Conflict
+    ));
+}
+
+#[tokio::test]
+async fn retained_live_witness_cannot_publish_a_retired_phone_hash() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let writer = host.open().await;
+    let cache = &client.lid_pn_cache;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(FIRST, PHONE, -1))
+        .await
+        .unwrap();
+    cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            PHONE,
+            1,
+            LearningSource::Usync,
+        ))
+        .await;
+    cache.evict_contact_hash_for_tests(PHONE).await;
+    {
+        let guard = cache.lock_mutation().await;
+        cache.remember_unresolved_phone(PHONE.into(), &guard).await;
+    }
+    host.fail_read(Some(PHONE));
+    writer
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(None);
+    cache.evict_reverse_for_tests(FIRST).await;
+    let hash = contact_notification_hash(PHONE);
+    for _ in 0..2 {
+        assert!(client.resolve_device_contact_hash(hash).await.is_none());
+        assert!(cache.lid_for_contact_hash(hash).await.is_none());
     }
 }
 

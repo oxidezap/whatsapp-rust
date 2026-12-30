@@ -103,6 +103,29 @@ fn fixture(n: usize) -> &'static Fixture {
     &built[idx]
 }
 
+#[divan::bench(args = ENTRY_COUNTS)]
+fn device_hash_hit(bencher: divan::Bencher, n: usize) {
+    let cache = LidPnCache::new();
+    let contacts: Vec<_> = (0..n).map(entry).collect();
+    let hashes: Vec<_> = contacts
+        .iter()
+        .map(|pair| wacore::crypto::contact_notification_hash(&pair.phone_number))
+        .collect();
+    block_on(cache.warm_up(contacts));
+    assert!(
+        hashes
+            .iter()
+            .all(|hash| block_on(cache.bench_device_hash(*hash)).is_some())
+    );
+    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
+        let mut found = 0usize;
+        for i in 0..BATCH {
+            found += block_on(cache.bench_device_hash(black_box(hashes[i % n]))).is_some() as usize;
+        }
+        black_box(found)
+    });
+}
+
 /// PN → LID: the direction a PN-addressed send resolves per device.
 #[divan::bench(args = ENTRY_COUNTS)]
 fn lid_lookup_by_phone_hit(bencher: divan::Bencher, n: usize) {

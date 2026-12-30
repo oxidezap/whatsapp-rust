@@ -76,7 +76,9 @@ async fn persist_contact_observations(
             continue;
         }
         let cache = &client.lid_pn_cache;
-        let Some(candidate) = cache.contact_candidate(&lid, &phone).await? else {
+        // Either index can prove a conflict. A cache error matters only if
+        // storage leaves the observation eligible for publication.
+        let Some(candidate) = cache.contact_candidate(&lid, &phone).await.transpose() else {
             reconcile.push(phone);
             continue;
         };
@@ -92,9 +94,14 @@ async fn persist_contact_observations(
             reconcile.push(phone);
             continue;
         }
+        let candidate = candidate?;
         let Some(stored) = by_lid.filter(crate::lid_pn_cache::is_historical_mapping) else {
             // Replay can still owe migration after a partial batch write.
-            seeds.push((lid, phone));
+            if candidate.still_current().await? {
+                seeds.push((lid, phone));
+            } else {
+                reconcile.push(phone);
+            }
             continue;
         };
         match candidate.resolve(stored.updated_at).await? {
@@ -127,6 +134,9 @@ async fn persist_contact_observations(
     client.spawn_lid_usync_reconcile(reconcile);
     Ok(())
 }
+
+#[cfg(test)]
+mod concurrent;
 
 #[cfg(test)]
 mod tests {

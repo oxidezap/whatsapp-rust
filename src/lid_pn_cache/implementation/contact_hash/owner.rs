@@ -20,6 +20,25 @@ pub(crate) struct ContactCandidate<'a> {
 }
 
 impl ContactCandidate<'_> {
+    pub(crate) async fn still_current(&self) -> StoreResult<bool> {
+        // The guard orders this client only. Recheck shared ownership after
+        // the durable snapshot and any retirement reads, before publication.
+        if !self.cache.has_custom_store() {
+            return Ok(true);
+        }
+        let Some(current) = self.cache.contact_candidate(self.lid, self.phone).await? else {
+            return Ok(false);
+        };
+        let owner = |entry: &LidPnEntry| (entry.created_at, entry.learning_source);
+        fn retired(entry: &CachedMapping) -> (&str, i64) {
+            (&entry.lid, entry.created_at)
+        }
+        Ok(
+            self.owner.as_ref().map(owner) == current.owner.as_ref().map(owner)
+                && self.retired.as_deref().map(retired) == current.retired.as_deref().map(retired),
+        )
+    }
+
     pub(crate) async fn resolve(self, rank: i64) -> StoreResult<ContactMapping> {
         // History needs a vacant number. A newer confirmation need only
         // outrank the exclusions for its own pair, including partial writes.
@@ -41,6 +60,7 @@ impl ContactCandidate<'_> {
                 .map_err(alias_cache_read_error)?
                 .as_deref()
                 .is_some_and(excludes)
+            || !self.still_current().await?
         {
             return Ok(ContactMapping::Conflict);
         }
@@ -289,7 +309,7 @@ impl LidPnCache {
                     .as_ref()
                     .is_some_and(|entry| entry.lid == *lid && !entry.is_retired_phone_observation())
         });
-        Ok(match forward {
+        let selected = match forward {
             Some((lid, live))
                 if live.at >= bound
                     && published
@@ -299,7 +319,18 @@ impl LidPnCache {
                 Some((lid, live))
             }
             _ => published,
-        })
+        };
+        // A witness can outlive both a failed forward replacement and the
+        // reverse row. Its rank must still beat the pair's retirement.
+        if let Some((lid, observation)) = &selected
+            && self
+                .retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
+                .await?
+                .is_some_and(|retired| retired.created_at >= observation.at)
+        {
+            return Ok(None);
+        }
+        Ok(selected)
     }
 
     pub(crate) async fn confirmed_phone_entry(

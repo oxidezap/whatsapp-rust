@@ -44,6 +44,7 @@ async fn bounded() -> Arc<Client> {
 #[derive(Default)]
 struct HostMappings {
     store: FailingCacheStore,
+    reads: std::sync::atomic::AtomicUsize,
     unreadable: std::sync::Mutex<Option<&'static str>>,
     stall_retirements: std::sync::atomic::AtomicBool,
     slow_retirements: std::sync::atomic::AtomicBool,
@@ -68,6 +69,7 @@ impl HostMappings {
 #[async_trait::async_trait]
 impl CacheStore for HostMappings {
     async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         if *self.unreadable.lock().unwrap() == Some(key)
             || (key.starts_with("retired:") && self.fail_marker_reads.load(Ordering::Acquire))
         {
