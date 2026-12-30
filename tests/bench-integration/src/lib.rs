@@ -12,7 +12,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
 use whatsapp_rust::{
-    Client, Jid, TokioRuntime,
+    BotRunOutcome, Client, Jid, RunCompletionReason, TokioRuntime,
     bot::{Bot, BotHandle, EventDelivery},
     download::MediaHost,
     handshake::NoiseCertPolicy,
@@ -207,17 +207,59 @@ impl Fleet {
 
     pub async fn close(self) -> Result<()> {
         self.inbox.close();
-        stream::iter(self.clients.into_iter().zip(self.bots))
-            .map(|(client, bot)| async move {
-                let _ = client.shutdown().await;
-                timeout(Duration::from_secs(15), bot)
-                    .await
-                    .context("bot shutdown")?;
+        let results = stream::iter(self.clients.into_iter().zip(self.bots).enumerate())
+            .map(|(index, (client, bot))| async move {
+                let report = client.shutdown().await;
+                let run = timeout(Duration::from_secs(15), bot).await;
+                ensure!(
+                    report.is_clean()
+                        && matches!(
+                            run,
+                            Ok(BotRunOutcome::Completed(
+                                RunCompletionReason::ShutdownRequested
+                            ))
+                        ),
+                    "incomplete shutdown for account {index}, {report:?}, {run:?}"
+                );
                 Ok::<_, anyhow::Error>(())
             })
             .buffer_unordered(16)
-            .try_collect::<Vec<_>>()
+            .collect::<Vec<_>>()
+            .await;
+        results.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn close_rejects_aborted_supervision() -> Result<()> {
+        let bot = Bot::builder()
+            .with_backend_arc(Store::Memory.backend(0)?)
+            .with_transport_factory(
+                TokioWebSocketTransportFactory::new().with_url("ws://127.0.0.1:1/ws/chat"),
+            )
+            .with_http_client(UreqHttpClient::new())
+            .with_runtime(TokioRuntime)
+            .with_version((2, 3000, 0))
+            .build()
             .await?;
+        let client = bot.client();
+        client.pause().await;
+        let handle = bot.spawn();
+        handle.abort();
+        let fleet = Fleet {
+            clients: vec![client],
+            bots: vec![handle],
+            addresses: Vec::new(),
+            login_times: Vec::new(),
+            inbox: async_channel::bounded(1).1,
+            _store: Store::Memory,
+        };
+        let error = fleet.close().await.expect_err("aborted bot");
+        assert!(error.to_string().contains("AbortRequested"));
         Ok(())
     }
 }

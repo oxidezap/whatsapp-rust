@@ -4,8 +4,10 @@ use tokio::time::{Instant, sleep_until};
 
 #[cfg(target_os = "linux")]
 pub fn process_cpu() -> Option<Duration> {
-    use rustix::time::{ClockId, clock_gettime};
-    clock_gettime(ClockId::ProcessCPUTime).try_into().ok()
+    nix::time::ClockId::CLOCK_PROCESS_CPUTIME_ID
+        .now()
+        .ok()
+        .map(Into::into)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -30,78 +32,116 @@ pub fn private_kib() -> Option<u64> {
 pub struct Usage {
     pub peak_kib: Option<u64>,
     pub cpu: Option<Duration>,
-}
-
-// Subtract the sampler thread's CPU at both boundaries. Reading smaps on a
-// runtime worker can stall the very callbacks whose latency we are measuring.
-#[cfg(target_os = "linux")]
-fn client_cpu() -> Option<Duration> {
-    use rustix::time::{ClockId, clock_gettime};
-    let thread: Duration = clock_gettime(ClockId::ThreadCPUTime).try_into().ok()?;
-    process_cpu()?.checked_sub(thread)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn client_cpu() -> Option<Duration> {
-    None
-}
-
-pub(crate) struct Sampler {
-    start_cpu: std::sync::mpsc::Sender<()>,
-    worker: tokio::task::JoinHandle<Usage>,
-}
-
-impl Sampler {
-    pub fn start() -> Self {
-        use std::sync::mpsc::{RecvTimeoutError, channel};
-        let (start_cpu, rx) = channel();
-        let worker = tokio::task::spawn_blocking(move || {
-            let mut peak_kib = None;
-            let mut before = None;
-            loop {
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(()) => before = client_cpu(),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-                peak_kib = peak_kib.max(private_kib());
-            }
-            let cpu = client_cpu()
-                .zip(before)
-                .map(|(end, start)| end.saturating_sub(start));
-            Usage { peak_kib, cpu }
-        });
-        Self { start_cpu, worker }
-    }
-
-    pub fn begin_cpu(&self) -> anyhow::Result<()> {
-        self.start_cpu.send(())?;
-        Ok(())
-    }
-
-    pub async fn finish(self) -> anyhow::Result<Usage> {
-        drop(self.start_cpu);
-        Ok(self.worker.await?)
-    }
+    window: Option<std::ops::Range<Instant>>,
 }
 
 impl Usage {
+    pub fn contains(&self, at: Instant) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| window.contains(&at))
+    }
+}
+
+pub(crate) struct Stamp {
+    at: Instant,
+    cpu: Option<Duration>,
+}
+
+pub(crate) struct Sampler {
+    start: std::sync::mpsc::Sender<()>,
+    worker: tokio::task::JoinHandle<Option<u64>>,
+    #[cfg(target_os = "linux")]
+    clock: nix::time::ClockId,
+}
+
+impl Sampler {
+    pub async fn prepare() -> anyhow::Result<Self> {
+        Self::with_reader(private_kib).await
+    }
+
+    async fn with_reader(
+        mut read: impl FnMut() -> Option<u64> + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (start, rx) = channel();
+        let (ready, worker_clock) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            // Linux make_thread_cpuclock(tid, CPUCLOCK_SCHED). The caller
+            // reads this clock while the worker is alive, even during smaps I/O.
+            #[cfg(target_os = "linux")]
+            let clock =
+                nix::time::ClockId::from_raw((!nix::unistd::gettid().as_raw() << 3) | 4 | 2);
+            #[cfg(not(target_os = "linux"))]
+            let clock = ();
+            ready.send(clock).ok()?;
+            rx.recv().ok()?;
+            let mut peak = read();
+            loop {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Err(RecvTimeoutError::Disconnected) => return peak.max(read()),
+                    Err(RecvTimeoutError::Timeout) | Ok(()) => peak = peak.max(read()),
+                }
+            }
+        });
+        #[cfg(target_os = "linux")]
+        let clock = worker_clock.await?;
+        #[cfg(not(target_os = "linux"))]
+        worker_clock.await?;
+        Ok(Self {
+            start,
+            worker,
+            #[cfg(target_os = "linux")]
+            clock,
+        })
+    }
+
+    pub fn start_memory(&self) -> anyhow::Result<()> {
+        self.start.send(())?;
+        Ok(())
+    }
+
+    pub fn stamp(&self) -> Stamp {
+        let at = Instant::now();
+        #[cfg(target_os = "linux")]
+        let cpu = process_cpu()
+            .zip(self.clock.now().ok())
+            .and_then(|(total, sampler)| total.checked_sub(sampler.into()));
+        #[cfg(not(target_os = "linux"))]
+        let cpu = None;
+        Stamp { at, cpu }
+    }
+
+    pub async fn finish(self, before: Stamp) -> anyhow::Result<Usage> {
+        let end = self.stamp();
+        drop(self.start);
+        Ok(Usage {
+            cpu: end
+                .cpu
+                .zip(before.cpu)
+                .map(|(end, start)| end.saturating_sub(start)),
+            window: Some(before.at..end.at),
+            peak_kib: self.worker.await?,
+        })
+    }
+
     pub async fn observe(
+        self,
         start: Instant,
         window: Duration,
         drain: Option<tokio::sync::oneshot::Receiver<()>>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Usage> {
         if window.is_zero() {
-            return Ok(Self::default());
+            return Ok(Usage::default());
         }
         sleep_until(start).await;
-        let sampler = Sampler::start();
-        sampler.begin_cpu()?;
+        let before = self.stamp();
+        self.start_memory()?;
         sleep_until(start + window).await;
         if let Some(done) = drain {
             done.await?;
         }
-        sampler.finish().await
+        self.finish(before).await
     }
 }
 
@@ -111,27 +151,64 @@ mod tests {
 
     #[tokio::test]
     async fn sampler_stops_on_cancellation_and_can_restart() -> anyhow::Result<()> {
-        let Sampler { start_cpu, worker } = Sampler::start();
-        drop(start_cpu);
-        assert!(worker.await?.cpu.is_none());
-
+        let Sampler { start, worker, .. } = Sampler::prepare().await?;
+        drop(start);
+        assert!(worker.await?.is_none());
         for _ in 0..2 {
-            let sampler = Sampler::start();
-            sampler.begin_cpu()?;
-            let usage = sampler.finish().await?;
+            let mut samples = [Some(1), Some(7)].into_iter();
+            let sampler = Sampler::with_reader(move || samples.next().flatten()).await?;
+            let before = sampler.stamp();
+            let at = before.at;
+            sampler.start_memory()?;
+            let usage = sampler.finish(before).await?;
+            assert_eq!(usage.peak_kib, Some(7));
             assert_eq!(usage.cpu.is_some(), cfg!(target_os = "linux"));
+            assert!(usage.contains(at));
+            assert!(!usage.contains(usage.window.as_ref().expect("window").end));
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn cold_window_requires_a_successful_drain() {
+    async fn a_blocked_memory_read_cannot_extend_the_cpu_window() -> anyhow::Result<()> {
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut first = Some(started);
+        let sampler = Sampler::with_reader(move || {
+            if let Some(started) = first.take() {
+                started.send(()).expect("reader started");
+                wait.recv_timeout(Duration::from_secs(5))
+                    .expect("release reader");
+                return Some(1);
+            }
+            Some(9)
+        })
+        .await?;
+        sampler.start_memory()?;
+        reading.await?;
+        let before = sampler.stamp();
+        let finish = sampler.finish(before);
+        tokio::pin!(finish);
+        assert!(futures::poll!(&mut finish).is_pending());
+        let after = Instant::now();
+        release.send(())?;
+        let usage = finish.await?;
+        assert!(!usage.contains(after));
+        assert_eq!(usage.peak_kib, Some(9));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cold_window_requires_a_successful_drain() -> anyhow::Result<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         drop(tx);
         assert!(
-            Usage::observe(Instant::now(), Duration::from_millis(1), Some(rx))
+            Sampler::prepare()
+                .await?
+                .observe(Instant::now(), Duration::from_millis(1), Some(rx))
                 .await
                 .is_err()
         );
+        Ok(())
     }
 }

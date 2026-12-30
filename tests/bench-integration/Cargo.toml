@@ -44,7 +44,7 @@ harness = false
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", features = ["time"] }
+nix = { version = "0.31.3", default-features = false, features = ["process", "time"] }
 
 [dev-dependencies]
 divan.workspace = true

@@ -131,12 +131,10 @@ impl Recording {
                 first.get_or_insert(at);
                 continue;
             };
-            let Some(frame) = (id..tx.len())
+            let frame = (id..tx.len())
                 .step_by(100)
                 .find(|&k| at >= tx[k] && at - tx[k] < Duration::from_secs(2))
-            else {
-                continue;
-            };
+                .with_context(|| format!("confirmed audio marker {id} outside its send window"))?;
             if let Some((n, start)) = last {
                 // Overlapping windows may see the marker again within one frame.
                 if frame == n && (i - start) * HOP < SAMPLES {
@@ -248,8 +246,9 @@ impl Fleet {
             .await
             .context("voice warmup")??;
         tokio::time::sleep(Duration::from_secs(3)).await;
+        let sampler = crate::usage::Sampler::prepare().await?;
+        sampler.start_memory()?;
         let dial = Instant::now();
-        let sampler = crate::usage::Sampler::start();
         let ends = timeout(Duration::from_secs(45), self.dial())
             .await
             .context("call setup")??;
@@ -262,10 +261,11 @@ impl Fleet {
         );
         let feed = async {
             let mut tx = Vec::with_capacity(input.len());
+            let mut before = None;
             for (n, frames) in input.iter().enumerate() {
                 sleep_until(start + PERIOD * n as u32).await;
                 if n == WARM {
-                    sampler.begin_cpu()?;
+                    before = Some(sampler.stamp());
                 }
                 if n >= WARM {
                     tx.push(Instant::now());
@@ -277,38 +277,46 @@ impl Fleet {
                 }
             }
             sleep_until(start + PERIOD * input.len() as u32).await;
-            Ok::<_, anyhow::Error>((tx, sampler.finish().await?))
+            Ok::<_, anyhow::Error>((
+                tx,
+                sampler
+                    .finish(before.context("missing audio window")?)
+                    .await?,
+            ))
         };
         let ((tx, usage), recordings) = tokio::try_join!(feed, async { Ok(capture.await) })?;
         for pair in ends.as_chunks::<2>().0 {
             pair[0].handle.terminate().await;
             pair[1].handle.hangup_local().await;
         }
-        let peak_kib = usage.peak_kib;
-        let cpu_ms_per_call_second = usage
-            .cpu
-            .map(|cpu| cpu.as_secs_f64() * 1000. / (seconds * ends.len() / 2) as f64);
-        let mut firsts = Vec::new();
-        let mut delays = Vec::new();
-        for (i, r) in recordings.iter().enumerate() {
-            let (first, samples) = r
-                .delays(1 - i % 2, &tx)
-                .with_context(|| format!("peer {}", i ^ 1))?;
-            firsts.push(first.duration_since(dial));
-            delays.extend(samples);
-        }
-        firsts.sort_unstable();
-        delays.sort_unstable();
-        Ok(AudioReport {
-            setup,
-            peak_kib,
-            first_audio: (firsts[firsts.len() / 2 - 1] + firsts[firsts.len() / 2]) / 2,
-            cpu_ms_per_call_second,
-            verified: delays.len(),
-            offered: tx.len() * ends.len(),
-            p50: delays[delays.len() / 2],
-            p99: delays[99 * delays.len() / 100],
+        tokio::task::spawn_blocking(move || {
+            let peak_kib = usage.peak_kib;
+            let cpu_ms_per_call_second = usage
+                .cpu
+                .map(|cpu| cpu.as_secs_f64() * 1000. / (seconds * recordings.len() / 2) as f64);
+            let mut firsts = Vec::new();
+            let mut delays = Vec::new();
+            for (i, r) in recordings.iter().enumerate() {
+                let (first, samples) = r
+                    .delays(1 - i % 2, &tx)
+                    .with_context(|| format!("peer {}", i ^ 1))?;
+                firsts.push(first.duration_since(dial));
+                delays.extend(samples);
+            }
+            firsts.sort_unstable();
+            delays.sort_unstable();
+            Ok(AudioReport {
+                setup,
+                peak_kib,
+                first_audio: (firsts[firsts.len() / 2 - 1] + firsts[firsts.len() / 2]) / 2,
+                cpu_ms_per_call_second,
+                verified: delays.len(),
+                offered: tx.len() * recordings.len(),
+                p50: delays[delays.len() / 2],
+                p99: delays[99 * delays.len() / 100],
+            })
         })
+        .await?
     }
 }
 
@@ -343,6 +351,30 @@ mod tests {
         }
         ids.swap(3, 4);
         assert!(check(&ids).is_err());
+    }
+
+    #[test]
+    fn stale_frame_after_a_complete_run_fails() -> Result<()> {
+        let start = Instant::now();
+        let tx: Vec<_> = (0..100)
+            .map(|i| start + PERIOD * (WARM as u32 + i))
+            .collect();
+        let mut r = Recording::default();
+        for n in 0..=WARM + 100 {
+            let index = if n == WARM + 100 { WARM } else { n };
+            for block in frame(0, index).as_chunks::<320>().0 {
+                r.pcm.extend(block);
+                r.ends.push((
+                    r.pcm.len(),
+                    start + Duration::from_millis(20 * (r.ends.len() + 1) as u64),
+                ));
+            }
+            if n == WARM + 99 {
+                assert_eq!(r.delays(0, &tx)?.1.len(), 100);
+            }
+        }
+        assert!(r.delays(0, &tx).is_err());
+        Ok(())
     }
 
     #[test]

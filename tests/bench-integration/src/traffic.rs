@@ -304,6 +304,8 @@ impl Traffic<'_> {
                 }
             }
         }
+        let sampler = crate::usage::Sampler::prepare().await?;
+        let mut arrivals = Vec::with_capacity(expected.len());
         let start = Instant::now();
         let cold = phase.name == "first-256";
         let (drained, done) = tokio::sync::oneshot::channel();
@@ -343,10 +345,7 @@ impl Traffic<'_> {
                     );
                     let client = &self.fleet.clients[receiver];
                     // CPU is charged to arrivals in the window, latency to sends due in it.
-                    if at >= start + phase.warm && (cold || at < start + phase.warm + phase.window)
-                    {
-                        report.arrivals += 1;
-                    }
+                    arrivals.push(at);
                     let latency = at.saturating_duration_since(start + e.at);
                     if let Kind::Media(file) = e.kind {
                         if e.at >= phase.warm {
@@ -410,8 +409,7 @@ impl Traffic<'_> {
             let _ = drained.send(());
             Ok::<(), anyhow::Error>(())
         };
-        let observe =
-            crate::usage::Usage::observe(start + phase.warm, phase.window, cold.then_some(done));
+        let observe = sampler.observe(start + phase.warm, phase.window, cold.then_some(done));
         let (_, usage) = tokio::try_join!(replay, observe)?;
         // Leave the late-delivery grace period outside the measured window.
         validate_tail(
@@ -419,6 +417,10 @@ impl Traffic<'_> {
             Instant::now() + Duration::from_millis(1200),
         )
         .await?;
+        report.arrivals = arrivals
+            .into_iter()
+            .filter(|at| usage.contains(*at))
+            .count();
         report.usage = usage;
         let mut lateness = lateness.into_inner();
         lateness.sort_unstable();
