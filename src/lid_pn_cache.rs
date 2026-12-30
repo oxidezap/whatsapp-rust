@@ -10,7 +10,7 @@ impl LidPnCache {
     #[doc(hidden)]
     pub async fn bench_device_hash(&self, hash: [u8; 3]) -> Option<std::sync::Arc<str>> {
         match self.device_hash_target(hash).await? {
-            DeviceHashTarget::Lid(lid) | DeviceHashTarget::PhoneHint(lid) => Some(lid),
+            DeviceHashTarget::Lid(lid, _) | DeviceHashTarget::PhoneHint(lid) => Some(lid),
         }
     }
 }
@@ -28,7 +28,7 @@ pub(crate) enum ContactMapping {
 }
 
 pub(crate) enum DeviceHashTarget {
-    Lid(std::sync::Arc<str>),
+    Lid(std::sync::Arc<str>, Option<std::sync::Arc<str>>),
     PhoneHint(std::sync::Arc<str>),
 }
 
