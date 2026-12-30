@@ -140,11 +140,47 @@ impl Client {
             enc_index,
             Some(std::borrow::Cow::Borrowed(enc_type)),
             reason,
+            None,
         );
     }
 
-    /// Report without failing the shared receipt scope: classification has no
-    /// scope yet, and terminal expired slots must not block durable siblings.
+    pub(super) fn report_payload_decrypt_failure(
+        &self,
+        info: &Arc<MessageInfo>,
+        payload: &EncPayload,
+        reason: EncDecryptFailureReason,
+    ) {
+        if self.inbound_journal_enabled() {
+            self.inbound_commit_batch.live_retention.fail_receipt(info);
+        }
+        self.emit_payload_decrypt_failure(info, payload, reason);
+    }
+
+    /// Expired status slots still emit diagnostics but leave sibling receipts intact.
+    pub(super) fn emit_payload_decrypt_failure(
+        &self,
+        info: &Arc<MessageInfo>,
+        payload: &EncPayload,
+        reason: EncDecryptFailureReason,
+    ) {
+        if !self.enc_decrypt_failed_forwarding_enabled() {
+            return;
+        }
+        let sender_key = if payload.enc_type == EncType::SenderKey {
+            crate::types::events::SenderKeyPosition::from_skmsg(payload.ciphertext.clone())
+        } else {
+            None
+        };
+        self.dispatch_enc_decrypt_failure(
+            info,
+            payload.enc_index,
+            Some(std::borrow::Cow::Borrowed(payload.enc_type.as_wire_str())),
+            reason,
+            sender_key,
+        );
+    }
+
+    /// Classification has no shared receipt scope yet.
     /// The wire type may be unknown or absent. Copy only past the forwarding
     /// gate, so an unheld lease still costs one atomic load.
     pub(crate) fn report_raw_enc_decrypt_failure(
@@ -162,6 +198,7 @@ impl Client {
             enc_index,
             enc_type.map(|enc_type| std::borrow::Cow::Owned(enc_type.to_owned())),
             reason,
+            None,
         );
     }
 
@@ -171,6 +208,7 @@ impl Client {
         enc_index: usize,
         enc_type: Option<std::borrow::Cow<'static, str>>,
         reason: EncDecryptFailureReason,
+        sender_key: Option<crate::types::events::SenderKeyPosition>,
     ) {
         self.core.event_bus.dispatch(Event::EncDecryptFailed(
             crate::types::events::EncDecryptFailed::builder()
@@ -178,6 +216,7 @@ impl Client {
                 .enc_index(enc_index)
                 .maybe_enc_type(enc_type)
                 .reason(reason)
+                .maybe_sender_key(sender_key)
                 .build(),
         ));
     }

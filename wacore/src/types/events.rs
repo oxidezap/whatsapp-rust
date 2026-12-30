@@ -3608,6 +3608,36 @@ pub struct EncDecryptFailed {
     pub enc_type: Option<Cow<'static, str>>,
     /// Where the client stopped.
     pub reason: EncDecryptFailureReason,
+    /// Unverified chain and counter from a parseable `skmsg` header.
+    /// Other payloads and malformed headers have no position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_key: Option<SenderKeyPosition>,
+}
+
+/// The sender key and message counter claimed by an `skmsg`.
+///
+/// A missing sender key prevents signature verification. Use these values
+/// for diagnostics only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct SenderKeyPosition {
+    /// The id the sender drew when it created the chain.
+    pub key_id: u32,
+    /// The message counter within that chain, from zero.
+    pub iteration: u32,
+}
+
+impl SenderKeyPosition {
+    /// Read the header of a serialized `SenderKeyMessage`.
+    pub fn from_skmsg(ciphertext: Bytes) -> Option<Self> {
+        let message = crate::libsignal::protocol::SenderKeyMessage::try_from(ciphertext).ok()?;
+        Some(
+            Self::builder()
+                .key_id(message.key_id())
+                .iteration(message.iteration())
+                .build(),
+        )
+    }
 }
 
 /// Payload of [`Event::SentFrame`]: one marshaled stanza, exactly as it was
