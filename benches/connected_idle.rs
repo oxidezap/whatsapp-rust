@@ -139,6 +139,53 @@ fn paused_runtime() -> tokio::runtime::Runtime {
         .expect("fixture runtime")
 }
 
+/// Sixteen fresh logins through first QR delivery, before scanning.
+#[divan::bench(sample_count = 5, sample_size = 1)]
+fn first_qr_16(bencher: divan::Bencher) {
+    use whatsapp_rust::bench_support::connected_idle::Pairing;
+    struct Batch<'a> {
+        rt: &'a tokio::runtime::Runtime,
+        inputs: Vec<Pairing>,
+        sessions: Vec<Session>,
+    }
+    impl Drop for Batch<'_> {
+        fn drop(&mut self) {
+            for session in self.sessions.drain(..) {
+                self.rt
+                    .block_on(session.shutdown())
+                    .expect("pairing shutdown");
+            }
+        }
+    }
+    let rt = paused_runtime();
+    bencher
+        .with_inputs(|| {
+            let mut inputs = Vec::with_capacity(16);
+            for i in 0..16 {
+                inputs.push(rt.block_on(Pairing::prepare(i)).expect("fresh identity"));
+            }
+            Batch {
+                rt: &rt,
+                inputs,
+                sessions: Vec::with_capacity(16),
+            }
+        })
+        .bench_local_refs(|batch| {
+            batch.rt.block_on(async {
+                let mut tasks = tokio::task::JoinSet::new();
+                for input in batch.inputs.drain(..) {
+                    tasks.spawn(input.first_qr());
+                }
+                while let Some(result) = tasks.join_next().await {
+                    batch
+                        .sessions
+                        .push(result.expect("pairing task").expect("first QR"));
+                }
+                assert_eq!(batch.sessions.len(), 16);
+            });
+        });
+}
+
 #[divan::bench(sample_count = 12, sample_size = 1)]
 fn cold_startup_to_ready(bencher: divan::Bencher) {
     let rt = paused_runtime();

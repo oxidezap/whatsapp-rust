@@ -10,7 +10,7 @@
     "plugins/wam/src/runtime.rs": 2225,
     "src/appstate_sync.rs": 3716,
     "src/bench_support.rs": 1967,
-    "src/bench_support/connected_idle.rs": 1562,
+    "src/bench_support/connected_idle.rs": 1560,
     "src/bot.rs": 3466,
     "src/client.rs": 3261,
     "src/client/accessors.rs": 1658,

@@ -1,8 +1,5 @@
 //! Lifecycle proof only: virtual Tokio time is not a native memory measurement.
 
-#[path = "../src/bench_support/connected_idle/util.rs"]
-mod fixture_util;
-
 type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
 macro_rules! ensure {
