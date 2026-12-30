@@ -62,9 +62,32 @@ struct Cursor {
     // A skipped slot contributes to codec cadence but cannot make an
     // earlier, still-recoverable speech packet too late to decode.
     media_timestamp: u32,
-    slot_timestamp: u32,
+    cadence: Cadence,
     latest_arrival: Millis,
     skipped: VecDeque<Option<u32>>,
+}
+
+// A padding run can repeat the timestamp of the following speech. Keep
+// the two latest distinct timestamps so the shared one never hides a step.
+struct Cadence {
+    previous: u32,
+    latest: u32,
+}
+
+impl Cadence {
+    fn new(timestamp: u32) -> Self {
+        Self {
+            previous: timestamp,
+            latest: timestamp,
+        }
+    }
+
+    fn observe(&mut self, timestamp: u32) {
+        if timestamp.wrapping_sub(self.latest) as i32 > 0 {
+            self.previous = self.latest;
+            self.latest = timestamp;
+        }
+    }
 }
 
 impl Cursor {
@@ -73,7 +96,7 @@ impl Cursor {
             ssrc: header.ssrc,
             sequence: header.sequence_number,
             media_timestamp: header.timestamp,
-            slot_timestamp: header.timestamp,
+            cadence: Cadence::new(header.timestamp),
             latest_arrival: arrived,
             skipped: VecDeque::new(),
         }
@@ -81,14 +104,14 @@ impl Cursor {
 
     fn advance(&mut self, sequence: u16) {
         let distance = usize::from(sequence.wrapping_sub(self.sequence));
-        if !self.skipped.is_empty()
-            && let Some(timestamp) = self
+        if !self.skipped.is_empty() {
+            for timestamp in self
                 .skipped
                 .drain(..distance.min(self.skipped.len()))
                 .flatten()
-                .next_back()
-        {
-            self.slot_timestamp = timestamp;
+            {
+                self.cadence.observe(timestamp);
+            }
         }
         self.sequence = sequence;
     }
@@ -104,7 +127,7 @@ impl Cursor {
         }
         if offset == 0 && self.skipped.is_empty() {
             self.sequence = header.sequence_number;
-            self.slot_timestamp = header.timestamp;
+            self.cadence.observe(header.timestamp);
             return;
         }
         if self.skipped.len() <= offset {
@@ -117,7 +140,7 @@ impl Cursor {
     fn skip_contiguous(&mut self) {
         while let Some(Some(timestamp)) = self.skipped.front().copied() {
             self.sequence = self.sequence.wrapping_add(1);
-            self.slot_timestamp = timestamp;
+            self.cadence.observe(timestamp);
             self.skipped.pop_front();
         }
     }
@@ -152,11 +175,12 @@ impl Order {
         });
     }
 
-    pub fn accepts_repair(&self, header: RtpHeader) -> bool {
+    pub fn accepts_repair(&self, header: RtpHeader, payload: &[u8]) -> bool {
         self.last.as_ref().is_none_or(|last| {
             last.ssrc != header.ssrc
-                || ((header.timestamp.wrapping_sub(last.media_timestamp) as i32) > 0
-                    && (header.sequence_number.wrapping_sub(last.sequence) as i16) > 0)
+                || ((header.sequence_number.wrapping_sub(last.sequence) as i16) > 0
+                    && (payload.is_empty()
+                        || (header.timestamp.wrapping_sub(last.media_timestamp) as i32) > 0))
         })
     }
 
@@ -321,7 +345,7 @@ impl Order {
         now: Millis,
         release: &mut Release,
         codec: AudioCodec,
-        queued: usize,
+        needs_audio: bool,
         stats: &mut super::CallMediaStats,
     ) -> Option<Packet> {
         // Deliver accepted speech before advancing the window past it.
@@ -360,7 +384,7 @@ impl Order {
         let covers = |end: Option<u16>| end.is_some_and(|n| n.wrapping_sub(seq) as i16 >= 0);
         if seq == next
             || covers(release.due)
-            || (queued < PLAYOUT_DRAIN && covers(release.before_underrun))
+            || (needs_audio && covers(release.before_underrun))
             || (codec == AudioCodec::Opus && covers(release.speech))
         {
             return self.held.pop_front();
@@ -378,10 +402,13 @@ impl Order {
             return None;
         };
         last.advance(header.sequence_number);
-        // Padding can occupy its own interval or share the next packet's
-        // timestamp. Only a slot strictly between speech timestamps divides it.
         let media_span = header.timestamp.wrapping_sub(last.media_timestamp);
-        let slot_span = header.timestamp.wrapping_sub(last.slot_timestamp);
+        let previous = if last.cadence.latest == header.timestamp {
+            last.cadence.previous
+        } else {
+            last.cadence.latest
+        };
+        let slot_span = header.timestamp.wrapping_sub(previous);
         let span = if slot_span > 0 && slot_span < media_span {
             slot_span
         } else {
@@ -389,8 +416,10 @@ impl Order {
         };
         if matches!(packet.payload, Payload::Speech(_)) {
             last.media_timestamp = header.timestamp;
+            last.cadence = Cadence::new(header.timestamp);
+        } else {
+            last.cadence.observe(header.timestamp);
         }
-        last.slot_timestamp = header.timestamp;
         last.latest_arrival = last.latest_arrival.max(arrived);
         last.skip_contiguous();
         (media_span as i32 > 0 && span <= 16_000).then_some(span)

@@ -279,6 +279,18 @@ fn a_burst_of_failed_opus_frames_cannot_force_out_earlier_speech() {
         eng.jitter_len() + stats.playout_trimmed_samples as usize,
         11 * 960
     );
+    let pcm = eng.media.as_ref().unwrap().pcm.as_ref().unwrap();
+    assert!(pcm.jitter.iter().take(1920).all(|&s| s == 1234));
+    assert!(pcm.jitter.iter().rev().take(960).all(|&s| s == 1234));
+    for tick in 1..=6 {
+        eng.handle_input(tick * PLAYOUT_MS, Input::Timeout);
+        assert!(
+            drain(&mut eng)
+                .0
+                .iter()
+                .any(|o| matches!(o, Output::Playout(block) if block.iter().all(|&s| s == 1234)))
+        );
+    }
 }
 
 #[test]
@@ -386,13 +398,8 @@ fn delayed_opus_losses_preserve_every_interval_in_the_replay_window() {
             (usize::from(count) + 2) * 960
         );
         let pcm = eng.media.as_ref().unwrap().pcm.as_ref().unwrap();
-        assert!(
-            pcm.jitter
-                .iter()
-                .rev()
-                .take(usize::from(count) * 960)
-                .all(|&v| v == 0)
-        );
+        assert!(pcm.jitter.iter().take(1920).all(|&s| s == 1234));
+        assert!(pcm.jitter.iter().skip(1920).all(|&s| s == 0));
         receive(
             &mut eng,
             3,
@@ -452,4 +459,210 @@ fn cadence_uses_padding_crossed_when_a_gap_expires() {
         assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
         assert_eq!(eng.media_stats().codec_switches, 1);
     }
+}
+
+fn carried_padding(sequence: u16, padding: &[u8]) -> Vec<u8> {
+    let mut packet = plain_peer_audio(RTP_PAYLOAD_TYPE_MLOW_SEPARATE, sequence, padding);
+    packet[0] |= 0x20;
+    packet
+}
+
+#[test]
+fn carried_padding_closes_only_its_slot_and_shares_replay_with_standalone_audio() {
+    let frames = mlow_tone_frames(3);
+    for kind in [RTP_PAYLOAD_TYPE_H264, 98] {
+        let mut eng = allocated_video_engine(CallDirection::Incoming);
+        for (i, late) in [false, true].into_iter().enumerate() {
+            let seq = 10 + 3 * i as u16;
+            let now = 2 + 5 * i as Millis;
+            let speech = |n: u16| peer_audio_at_roc(seq + n, 0, &frames[usize::from(n)]);
+            let padding = carried_padding(seq + 1, &[0, 0, 3]);
+            let carrier = |outer| {
+                peer_packet_carrying_audio(
+                    kind,
+                    peer_video_ssrc(),
+                    outer,
+                    &[0x65, 1, 2, 3],
+                    &padding,
+                )
+            };
+            eng.handle_input(now, Input::RelayPacket(&speech(0)));
+            if late {
+                eng.handle_input(now + 1, Input::RelayPacket(&speech(2)));
+            }
+            eng.handle_input(now + 2, Input::RelayPacket(&carrier(seq)));
+            if !late {
+                eng.handle_input(now + 3, Input::RelayPacket(&speech(2)));
+            }
+            assert_eq!(eng.media_stats().audio_frames_decoded, 6 * (i as u32 + 1));
+            eng.handle_input(now + 4, Input::RelayPacket(&carrier(seq + 1)));
+            eng.handle_input(now + 4, Input::RelayPacket(&speech(1)));
+            let stats = eng.media_stats();
+            assert_eq!(stats.piggybacked_audio_received, i as u32 + 1);
+            assert_eq!(stats.rtp_received, 3 * (i as u32 + 1));
+            assert_eq!(stats.audio_frames_decoded, 6 * (i as u32 + 1));
+            assert_eq!(stats.audio_frames_concealed, 0);
+            assert_eq!(stats.audio_reorder_dropped, 0);
+        }
+    }
+}
+
+#[test]
+fn recovered_padding_can_share_a_speech_timestamp() {
+    let frames = mlow_tone_frames(2);
+    let mut eng = allocated_engine();
+    eng.on_piggybacked_audio(0, &plain_peer_audio(120, 10, &frames[0]));
+    eng.on_piggybacked_audio(1, &plain_peer_audio(120, 12, &frames[1]));
+    assert_eq!(eng.media_stats().audio_frames_decoded, 3);
+    let mut padding = carried_padding(11, &[1]);
+    padding[4..8].copy_from_slice(&(10 * SAMPLES).to_be_bytes());
+    eng.on_recovered_audio(2, &padding);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+    assert_eq!(eng.media_stats().piggybacked_audio_received, 3);
+    assert_eq!(eng.jitter_len(), 1920);
+}
+
+#[test]
+fn invalid_carried_padding_never_claims_a_speech_slot() {
+    let frames = mlow_tone_frames(2);
+    let mut eng = allocated_engine();
+    eng.on_piggybacked_audio(0, &plain_peer_audio(120, 10, &frames[0]));
+    for malformed in [
+        plain_peer_audio(120, 11, &[]),
+        carried_padding(11, &[]),
+        carried_padding(11, &[0]),
+        carried_padding(11, &[0, 3]),
+    ] {
+        eng.on_piggybacked_audio(1, &malformed);
+    }
+    assert_eq!(eng.media_stats().rtp_received, 1);
+    eng.on_piggybacked_audio(2, &plain_peer_audio(120, 11, &frames[1]));
+    assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+    assert_eq!(eng.media_stats().piggybacked_audio_received, 2);
+}
+
+#[test]
+fn repeated_padding_carriers_do_not_report_silent_speech() {
+    let mut eng = allocated_video_engine(CallDirection::Incoming);
+    let padding = carried_padding(11, &[1]);
+    for seq in 1..=35u16 {
+        let packet = peer_packet_carrying_audio(
+            RTP_PAYLOAD_TYPE_H264,
+            peer_video_ssrc(),
+            seq,
+            &[0x65, 1, 2, 3],
+            &padding,
+        );
+        eng.handle_input(u64::from(seq) * 60, Input::RelayPacket(&packet));
+    }
+    assert_eq!(eng.health.poll(2100, &eng.media_stats), None);
+    assert_eq!(eng.media_stats().audio_produced(), 0);
+    assert_eq!(eng.media_stats().piggybacked_audio_received, 1);
+}
+
+#[test]
+fn recovered_padding_cannot_discount_unrelated_media_arrivals() {
+    let mut eng = allocated_video_engine(CallDirection::Incoming);
+    eng.health.media_started(1);
+    for seq in 1..=12 {
+        eng.health.on_rtp(2000);
+        eng.on_recovered_audio(2000, &carried_padding(seq, &[1]));
+    }
+    assert_eq!(eng.media_stats().piggybacked_audio_received, 12);
+    assert!(matches!(
+        eng.health.poll(2100, &eng.media_stats),
+        Some(AudioHealthAlarm::Silent { .. })
+    ));
+}
+
+#[test]
+fn a_shared_padding_timestamp_keeps_the_previous_distinct_step() {
+    for gap in [false, true] {
+        let mut eng = opus_engine();
+        let mut seq = u16::MAX - 2;
+        let mut ts = u32::MAX - 100;
+        receive_at(&mut eng, 0, seq, ts, OPUS);
+        for cycle in 0..3 {
+            assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
+            let now = cycle * 60;
+            ts = ts.wrapping_add(SAMPLES);
+            seq = seq.wrapping_add(1);
+            receive_at(&mut eng, now, seq, ts, &[]);
+            if gap {
+                seq = seq.wrapping_add(1);
+            }
+            ts = ts.wrapping_add(SAMPLES);
+            for bytes in [&[][..], &[], OPUS] {
+                seq = seq.wrapping_add(1);
+                receive_at(&mut eng, now, seq, ts, bytes);
+            }
+            eng.handle_input(now + 40, Input::Timeout);
+        }
+        assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    }
+}
+
+#[test]
+fn a_held_packet_can_finish_priming_before_the_second_tick() {
+    let frames = mlow_tone_frames(3);
+    let mut eng = allocated_engine();
+    receive(&mut eng, 0, 1, 10, &frames[0]);
+    receive(&mut eng, 19, 1, 12, &frames[2]);
+    eng.handle_input(20, Input::Timeout);
+    assert_eq!(eng.jitter_len(), 960);
+    eng.handle_input(40, Input::Timeout);
+    assert_eq!(eng.jitter_len(), 1920 - PLAYOUT_DRAIN);
+    assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+}
+
+#[test]
+fn interleaved_opus_losses_yield_to_speech_across_partial_drains() {
+    let (mut eng, mut peer) = protected_opus_call();
+    for seq in 1..=8 {
+        let packet = if seq % 2 == 1 {
+            peer.encrypt(OPUS)
+        } else {
+            failed_opus(&mut peer)
+        };
+        receive(&mut eng, 1, 1, seq, &packet);
+    }
+    eng.handle_input(20, Input::Timeout);
+    assert!(
+        drain(&mut eng)
+            .0
+            .iter()
+            .any(|o| matches!(o, Output::Playout(block) if block.iter().all(|&s| s == 1234)))
+    );
+    receive(&mut eng, 21, 1, 9, &peer.encrypt(OPUS));
+    let pcm = eng.media.as_ref().unwrap().pcm.as_ref().unwrap();
+    assert_eq!(
+        pcm.jitter.iter().filter(|&&s| s == 1234).count(),
+        5 * 960 - PLAYOUT_DRAIN
+    );
+    assert!(eng.jitter_len() <= PLAYOUT_CAP);
+}
+
+#[test]
+fn correcting_the_codec_keeps_speech_queued_before_concealment() {
+    let mut eng = opus_engine();
+    let tone = mlow_tone_frames(1);
+    receive(&mut eng, 0, 1, 10, &tone[0]);
+    let speech = eng
+        .media
+        .as_ref()
+        .unwrap()
+        .pcm
+        .as_ref()
+        .unwrap()
+        .jitter
+        .clone();
+    assert_eq!(speech.len(), 960);
+    for seq in 11..=13 {
+        receive(&mut eng, 1, 1, seq, OPUS);
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(
+        eng.media.as_ref().unwrap().pcm.as_ref().unwrap().jitter,
+        speech
+    );
 }
