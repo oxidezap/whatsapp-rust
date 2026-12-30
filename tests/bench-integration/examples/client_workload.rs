@@ -3,6 +3,8 @@
 //! cargo run --release -p bench-integration --example client_workload -- 250 memory
 //! cargo run --release -p bench-integration --features calls --example client_workload -- calls 5 6
 
+#![allow(clippy::print_stdout)]
+
 use anyhow::{Result, bail, ensure};
 use bench_integration::{Fleet, Store, plan::Plan, traffic::Traffic};
 use tokio::time::{Duration, Instant};
@@ -30,8 +32,10 @@ async fn main() -> Result<()> {
     {
         let n = n.parse::<usize>()?;
         ensure!(matches!(n, 1 | 5 | 10));
+        let seconds = seconds.parse::<usize>()?;
+        ensure!(matches!(seconds, 6 | 30), "expected 6 or 30 seconds");
         let fleet = Fleet::connect(n * 2, Store::Memory).await?;
-        let result = fleet.voice(seconds.parse()?).await;
+        let result = fleet.voice(seconds).await;
         fleet.close().await?;
         let r = result?;
         println!(
@@ -72,7 +76,7 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_secs(8)).await;
         println!(
             "idle private KiB {:?}",
-            bench_integration::usage::private_kib()
+            tokio::task::spawn_blocking(bench_integration::usage::private_kib).await?
         );
         let t = Traffic::prepare(&fleet, &plan).await?;
         for phase in &plan.phases {

@@ -2,7 +2,7 @@
 //! Sender rows end at an encrypted sink. The live runner checks every recipient.
 //! Media is profiled separately so a large document cannot hide text costs.
 use bench_integration::plan::{Action, Chat, File, Kind, Plan};
-use bench_integration::traffic::{quote, text};
+use bench_integration::traffic::{quote, send_edit, text};
 use divan::{Bencher, black_box};
 use whatsapp_rust::{
     bench_support::{DmAddressing, DmSendHarness, GroupSendHarness},
@@ -107,7 +107,9 @@ fn mixed_chat_batch(b: Bencher, n: usize) {
                 }
                 Chat::Direct(_) => match e.kind {
                     Kind::Text => dm.send_payload(wa::Message::text(text(black_box(*e)))),
-                    Kind::Edit { .. } => dm.warm_edit(),
+                    Kind::Edit { target } => dm
+                        .with_peer(async |client, to| send_edit(client, to, *e, target).await)
+                        .expect("scheduled edit"),
                     Kind::Quote { target, .. } => dm.send_payload(quote(
                         *e,
                         target,

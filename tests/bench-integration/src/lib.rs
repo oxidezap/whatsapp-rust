@@ -13,7 +13,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
 use whatsapp_rust::{
     Client, Jid, TokioRuntime,
-    bot::{Bot, BotHandle},
+    bot::{Bot, BotHandle, EventDelivery},
     download::MediaHost,
     handshake::NoiseCertPolicy,
     http::UreqHttpClient,
@@ -120,6 +120,7 @@ impl Fleet {
                     }
                     let bot = builder
                         .with_client_options(options)
+                        .with_event_delivery(EventDelivery::Ordered { capacity: 256 })
                         .on_event_for(
                             &[
                                 EventKind::PairingQrCode,

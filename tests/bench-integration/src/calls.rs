@@ -11,6 +11,7 @@ use whatsapp_rust::{
 const WARM: usize = 36;
 const PERIOD: Duration = Duration::from_millis(60);
 const SAMPLES: usize = 960;
+const HOP: usize = 80;
 
 struct End {
     handle: CallHandle,
@@ -115,34 +116,36 @@ impl Recording {
         let mut last = None;
         // Three overlapping 40 ms windows must agree. The markers repeat
         // every six seconds, so a two-second deadline identifies one send.
-        for (i, pcm) in self.pcm.windows(640).step_by(80).enumerate() {
+        for (i, pcm) in self.pcm.windows(640).step_by(HOP).enumerate() {
             let marker = identify(pcm, side);
             streak = if previous == marker { streak + 1 } else { 1 };
             previous = marker;
-            if streak != 3 {
+            if streak < 3 {
                 continue;
             }
             let Some(marker) = marker else {
                 continue;
             };
-            let at = self.ends[self.ends.partition_point(|(n, _)| *n < (i - 2) * 80 + 640)].1;
+            let at = self.ends[self.ends.partition_point(|(n, _)| *n < (i - 2) * HOP + 640)].1;
             let Marker::Frame(id) = marker else {
                 first.get_or_insert(at);
                 continue;
             };
-            if let Some(frame) = (id..tx.len())
+            let Some(frame) = (id..tx.len())
                 .step_by(100)
                 .find(|&k| at >= tx[k] && at - tx[k] < Duration::from_secs(2))
-            {
-                if let Some((n, start)) = last {
-                    if frame == n && i - start <= 16 {
-                        continue;
-                    }
-                    ensure!(frame > n, "repeated or reordered audio frame {frame}");
+            else {
+                continue;
+            };
+            if let Some((n, start)) = last {
+                // Overlapping windows may see the marker again within one frame.
+                if frame == n && (i - start) * HOP < SAMPLES {
+                    continue;
                 }
-                out.push(at - tx[frame]);
-                last = Some((frame, i));
+                ensure!(frame > n, "repeated or reordered audio frame {frame}");
             }
+            out.push(at - tx[frame]);
+            last = Some((frame, i));
         }
         ensure!(
             out.len() * 100 >= tx.len() * 95,
@@ -218,6 +221,21 @@ impl Fleet {
             ends.push(result??);
         }
         ends.sort_unstable_by_key(|(i, _)| *i);
+        futures::future::try_join_all(ends.iter().map(|(_, end)| async {
+            let mut events = end.handle.take_events().context("missing call events")?;
+            while !end.handle.media_connected() {
+                tokio::select! {
+                    event = events.recv() => { event.context("call events closed before media")?; }
+                    _ = end.handle.wait_ended() => anyhow::bail!("call ended before media"),
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await?;
+        ensure!(
+            ends.iter().all(|(_, end)| end.handle.media_connected()),
+            "media disconnected during setup"
+        );
         Ok(ends.into_iter().map(|(_, e)| e).collect())
     }
 
@@ -231,12 +249,7 @@ impl Fleet {
             .context("voice warmup")??;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let dial = Instant::now();
-        let (finished, done) = tokio::sync::oneshot::channel();
-        let usage = tokio::spawn(crate::usage::Usage::observe(
-            dial,
-            Duration::ZERO,
-            Some(done),
-        ));
+        let sampler = crate::usage::Sampler::start();
         let ends = timeout(Duration::from_secs(45), self.dial())
             .await
             .context("call setup")??;
@@ -249,11 +262,10 @@ impl Fleet {
         );
         let feed = async {
             let mut tx = Vec::with_capacity(input.len());
-            let mut before = None;
             for (n, frames) in input.iter().enumerate() {
                 sleep_until(start + PERIOD * n as u32).await;
                 if n == WARM {
-                    before = crate::usage::process_cpu();
+                    sampler.begin_cpu()?;
                 }
                 if n >= WARM {
                     tx.push(Instant::now());
@@ -265,19 +277,17 @@ impl Fleet {
                 }
             }
             sleep_until(start + PERIOD * input.len() as u32).await;
-            let _ = finished.send(());
-            let cpu_ms_per_call_second = crate::usage::process_cpu().zip(before).map(|(a, b)| {
-                a.saturating_sub(b).as_secs_f64() * 1000. / (seconds * ends.len() / 2) as f64
-            });
-            Ok::<_, anyhow::Error>((tx, cpu_ms_per_call_second))
+            Ok::<_, anyhow::Error>((tx, sampler.finish().await?))
         };
-        let ((tx, cpu_ms_per_call_second), recordings) =
-            tokio::try_join!(feed, async { Ok(capture.await) })?;
+        let ((tx, usage), recordings) = tokio::try_join!(feed, async { Ok(capture.await) })?;
         for pair in ends.as_chunks::<2>().0 {
             pair[0].handle.terminate().await;
             pair[1].handle.hangup_local().await;
         }
-        let peak_kib = usage.await?.peak_kib;
+        let peak_kib = usage.peak_kib;
+        let cpu_ms_per_call_second = usage
+            .cpu
+            .map(|cpu| cpu.as_secs_f64() * 1000. / (seconds * ends.len() / 2) as f64);
         let mut firsts = Vec::new();
         let mut delays = Vec::new();
         for (i, r) in recordings.iter().enumerate() {
@@ -306,7 +316,7 @@ impl Fleet {
 mod tests {
     use super::*;
     #[test]
-    fn recording_rejects_reordering_and_loss_beyond_five_percent() {
+    fn recording_rejects_repeats_reordering_and_excess_loss() {
         let start = Instant::now();
         let tx: Vec<_> = (0..20).map(|i| start + PERIOD * i).collect();
         let check = |ids: &[usize]| {
@@ -325,6 +335,12 @@ mod tests {
         let mut ids: Vec<_> = (0..20).collect();
         assert_eq!(check(&ids[..19]).expect("95%").1.len(), 19);
         assert!(check(&ids[..18]).is_err());
+        assert_eq!(check(&ids).expect("complete").1.len(), 20);
+        for index in [0, 3, 19] {
+            let mut repeated = ids.clone();
+            repeated.insert(index, ids[index]);
+            assert!(check(&repeated).is_err(), "repeated frame {index}");
+        }
         ids.swap(3, 4);
         assert!(check(&ids).is_err());
     }

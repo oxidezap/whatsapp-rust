@@ -618,6 +618,10 @@ pub struct DmSendHarness {
 }
 
 impl DmSendHarness {
+    pub fn with_peer<T>(&self, f: impl AsyncFnOnce(&Client, &Jid) -> T) -> T {
+        self.runtime.block_on(f(&self.client, &self.to))
+    }
+
     pub fn send_payload(&self, message: wa::Message) {
         self.runtime
             .block_on(self.client.send_message(self.to.clone(), message))

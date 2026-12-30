@@ -55,6 +55,18 @@ pub fn quote(event: Action, target: usize, author: &Jid) -> wa::Message {
     wa::Message::text_with_context(text(event), context)
 }
 
+pub async fn send_edit(client: &Client, to: &Jid, e: Action, target: usize) -> Result<()> {
+    client
+        .edit_message_raw(
+            to.clone(),
+            stanza(target),
+            wa::Message::text(text(e)),
+            EditOptions::default().with_stanza_id(StanzaId::try_from(stanza(e.id))?),
+        )
+        .await?;
+    Ok(())
+}
+
 fn slot(kind: File, index: usize) -> usize {
     match kind {
         File::Image => index,
@@ -139,20 +151,24 @@ impl<'a> Traffic<'a> {
                 .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
         );
         let extra = extra.accounts.into_iter().map(Jid::lid).collect();
-        let mut rng = StdRng::seed_from_u64(20261223);
-        let mut pool = Vec::new();
-        for file in [File::Image, File::Video, File::Document] {
-            for _ in 0..match file {
-                File::Image => 4,
-                File::Video => 2,
-                File::Document => 1,
-            } {
-                let mut data = vec![0; file.len_bytes()];
-                rng.fill(data.as_mut_slice());
-                let hash = Sha256::digest(&data).into();
-                pool.push((data, hash));
+        let pool = tokio::task::spawn_blocking(|| {
+            let mut rng = StdRng::seed_from_u64(20261223);
+            let mut pool = Vec::new();
+            for file in [File::Image, File::Video, File::Document] {
+                for _ in 0..match file {
+                    File::Image => 4,
+                    File::Video => 2,
+                    File::Document => 1,
+                } {
+                    let mut data = vec![0; file.len_bytes()];
+                    rng.fill(data.as_mut_slice());
+                    let hash = Sha256::digest(&data).into();
+                    pool.push((data, hash));
+                }
             }
-        }
+            pool
+        })
+        .await?;
         Ok(Self {
             fleet,
             plan,
@@ -172,7 +188,6 @@ impl<'a> Traffic<'a> {
     async fn send(&self, e: Action) -> Result<()> {
         let client = &self.fleet.clients[e.from];
         let to = self.destination(e.chat);
-        let id = stanza(e.id);
         let msg = match e.kind {
             Kind::Text => wa::Message::text(text(e)),
             Kind::Typing => return Ok(client.chatstate().send_composing(to).await?),
@@ -196,17 +211,7 @@ impl<'a> Traffic<'a> {
                 );
                 return Ok(());
             }
-            Kind::Edit { target } => {
-                client
-                    .edit_message_raw(
-                        to.clone(),
-                        stanza(target),
-                        wa::Message::text(text(e)),
-                        EditOptions::default().with_stanza_id(StanzaId::try_from(id)?),
-                    )
-                    .await?;
-                return Ok(());
-            }
+            Kind::Edit { target } => return send_edit(client, to, e, target).await,
             Kind::Reaction { target, author } => {
                 let mut key = wa::MessageKey::default();
                 key.remote_jid = Some(to.to_string());
@@ -261,10 +266,9 @@ impl<'a> Traffic<'a> {
             }
         };
         client
-            .send(
-                SendRequest::new(to, msg)
-                    .with_options(SendOptions::default().with_message_id(MessageId::try_from(id)?)),
-            )
+            .send(SendRequest::new(to, msg).with_options(
+                SendOptions::default().with_message_id(MessageId::try_from(stanza(e.id))?),
+            ))
             .await?;
         Ok(())
     }
@@ -363,12 +367,14 @@ impl Traffic<'_> {
                         let hash = self.pool[slot(file, e.size)].1;
                         downloads.spawn(async move {
                             let data = download(&client, file, &message).await?;
-                            ensure!(
+                            let received = Instant::now();
+                            let valid = tokio::task::spawn_blocking(move || {
                                 data.len() == file.len_bytes()
-                                    && Sha256::digest(data).as_slice() == hash,
-                                "wrong media for {id}"
-                            );
-                            Ok::<_, anyhow::Error>((e.at, Instant::now()))
+                                    && Sha256::digest(data).as_slice() == hash
+                            })
+                            .await?;
+                            ensure!(valid, "wrong media for {id}");
+                            Ok::<_, anyhow::Error>((e.at, received))
                         });
                     } else {
                         check_payload(m, e)?;
@@ -414,16 +420,8 @@ impl Traffic<'_> {
             let _ = drained.send(());
             Ok::<(), anyhow::Error>(())
         };
-        let observe = async {
-            Ok::<_, anyhow::Error>(
-                crate::usage::Usage::observe(
-                    start + phase.warm,
-                    phase.window,
-                    cold.then_some(done),
-                )
-                .await,
-            )
-        };
+        let observe =
+            crate::usage::Usage::observe(start + phase.warm, phase.window, cold.then_some(done));
         let (_, usage) = tokio::try_join!(replay, observe)?;
         report.usage = usage;
         let mut lateness = lateness.into_inner();

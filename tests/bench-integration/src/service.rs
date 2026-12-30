@@ -101,6 +101,7 @@ impl Bulk {
             .max_idle_connections(3)
             .max_idle_connections_per_host(2)
             .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(60)))
             .tls_config(tls)
             .build();
         UreqHttpClient::with_agent(Agent::with_parts(
