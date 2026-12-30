@@ -1,4 +1,5 @@
 use super::*;
+use crate::lid_pn_cache::DeviceHashTarget;
 
 impl LidPnCache {
     #[cfg(test)]
@@ -18,13 +19,21 @@ impl LidPnCache {
         // Recovery can be cancelled at any await. A host store can complete
         // a submitted write after cancellation, so only publish its local route.
         if self.has_custom_store() {
-            let row = Arc::new(CachedMapping::new(entry.clone(), 0, None, None));
-            self.remember_device_route(row.lid_hash_key(), DeviceRoute::Phone(row.clone()))
-                .await;
-            self.remember_hydrated_phone(&row).await;
+            self.index_device_pair(entry, guard).await;
         } else {
             self.restore_guarded(entry, guard).await;
         }
+    }
+
+    pub(crate) async fn index_device_pair(
+        &self,
+        entry: &LidPnEntry,
+        _guard: &LidPnMutationGuard<'_>,
+    ) {
+        let row = Arc::new(CachedMapping::new(entry.clone(), 0, None, None));
+        self.remember_device_route(row.lid_hash_key(), DeviceRoute::Phone(row.clone()))
+            .await;
+        self.remember_hydrated_phone(&row).await;
     }
 
     /// Only invalidate in-flight device reads. A hash hit cannot authorize routing.
@@ -84,38 +93,32 @@ impl LidPnCache {
         lid: &Arc<str>,
         _guard: &LidPnMutationGuard<'_>,
     ) {
-        self.remember_device_hash(contact_hash_key(lid), lid).await;
-    }
-
-    pub(crate) async fn unresolved_phone_for_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
-        self.unresolved_device_phones()?
-            .get(&pack_contact_hash(hash))
-            .await
-    }
-
-    pub(crate) async fn forget_unresolved_phone(
-        &self,
-        phone: &str,
-        lid: &str,
-        _guard: &LidPnMutationGuard<'_>,
-    ) {
-        let key = contact_hash_key(phone);
+        let key = contact_hash_key(lid);
         if self
             .contact_hash_to_lid
             .get(&key)
             .await
-            .is_some_and(|entry| {
-                entry
-                    .device()
-                    .is_some_and(|route| route.names_phone(phone) && route.lid().as_ref() == lid)
-            })
-            && let Some(phones) = self.unresolved_device_phones()
-            && phones
-                .get(&key)
-                .await
-                .is_some_and(|value| value.as_ref() == phone)
+            .is_none_or(|entry| entry.device().is_none())
         {
-            phones.invalidate(&key).await;
+            self.remember_device_hash(key, lid).await;
+        }
+    }
+
+    pub(crate) async fn device_hash_target(&self, hash: [u8; 3]) -> Option<DeviceHashTarget> {
+        if let Some(lid) = self.lid_for_contact_hash(hash).await {
+            return Some(DeviceHashTarget::Lid(lid));
+        }
+        self.unresolved_device_phones()?
+            .get(&pack_contact_hash(hash))
+            .await
+            .map(DeviceHashTarget::PhoneHint)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn unresolved_phone_for_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
+        match self.device_hash_target(hash).await? {
+            DeviceHashTarget::Lid(_) => None,
+            DeviceHashTarget::PhoneHint(phone) => Some(phone),
         }
     }
 }

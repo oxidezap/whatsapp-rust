@@ -69,6 +69,32 @@ pub trait CacheStore: Send + Sync + 'static {
         ttl: Option<Duration>,
     ) -> CacheResult<()>;
 
+    /// Publish a versioned value. A late completion must never replace a newer
+    /// write to the same namespace and key, even if the caller dropped its future.
+    ///
+    /// The default delegates to [`Self::set`] and ignores `version`. Use it only
+    /// when all writers submit nondecreasing versions for each namespace and
+    /// key, and the store preserves that order even after cancellation.
+    ///
+    /// If either condition can fail, override this method. Even an ordered store
+    /// must reject version 2 submitted after version 4. Compare and store the
+    /// signed version, bytes and TTL atomically. Ignore older versions without
+    /// refreshing the TTL. Break ties by submission order. Deleting a key or
+    /// clearing its namespace must also prevent earlier writes from restoring it.
+    ///
+    /// The client uses this operation for LID and phone retirement markers.
+    async fn set_ordered(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        version: i64,
+        ttl: Option<Duration>,
+    ) -> CacheResult<()> {
+        let _ = version;
+        self.set(namespace, key, value, ttl).await
+    }
+
     /// Delete a single key from the given namespace.
     async fn delete(&self, namespace: &str, key: &str) -> CacheResult<()>;
 

@@ -272,8 +272,7 @@ pub(crate) enum PictureHashMatch {
 pub(crate) enum PicturePhoneOwner {
     Durable,
     Cached {
-        lid: Arc<str>,
-        observed_at: i64,
+        entry: LidPnEntry,
         reverse_cached: bool,
     },
     Contradicted(Arc<str>),
@@ -566,6 +565,7 @@ impl LidPnCache {
             Some((&entry.phone_number, entry.live_phone_observation())),
         )
         .await;
+        self.release_phone_hint(entry).await;
     }
 
     #[cfg(test)]
@@ -690,9 +690,11 @@ impl LidPnCache {
 
     pub(crate) async fn lid_for_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
         self.contact_hash_to_lid
-            .get(&pack_contact_hash(hash))
+            .get_projected(&pack_contact_hash(hash), |entry| {
+                entry.device().map(|route| Arc::clone(route.lid()))
+            })
             .await
-            .and_then(|entry| entry.device().map(|route| Arc::clone(route.lid())))
+            .flatten()
     }
 
     #[cfg(test)]

@@ -5,12 +5,13 @@ use super::{
 use crate::client::NotificationScope;
 use crate::lid_pn_cache::{ContactMapping, LidPnMutationGuard, PicturePhoneOwner, WarmPending};
 use std::{collections::HashSet, sync::Arc, time::Duration};
-use wacore::store::error::{Result as StoreResult, StoreError};
+use wacore::store::error::Result as StoreResult;
 
 pub(crate) enum DurablePhoneMatch {
     Stored(LidPnMappingEntry),
-    Live(Arc<str>),
+    Live(LidPnEntry),
     RejectedHistorical,
+    Rejected,
     Missing,
     Unsettled,
 }
@@ -35,18 +36,14 @@ impl Client {
     ) -> StoreResult<DurablePhoneMatch> {
         let backend = self.persistence_manager.backend();
         let cache = &self.lid_pn_cache;
-        let owner = cache
-            .picture_phone_owner(phone, mapping.as_ref())
-            .await
-            .map_err(|_| {
-                StoreError::Io(std::io::Error::other("contact alias cache read failed"))
-            })?;
+        let owner = cache.picture_phone_owner(phone, mapping.as_ref()).await?;
         let (cached, prefer_durable) = match owner {
             PicturePhoneOwner::Cached {
-                lid,
-                observed_at,
+                entry,
                 reverse_cached,
             } => {
+                let lid = &entry.lid;
+                let observed_at = entry.created_at;
                 let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
                 match reverse.as_ref() {
                     Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
@@ -68,9 +65,9 @@ impl Client {
                                 .as_ref()
                                 .is_some_and(|stored| stored.updated_at == observed_at) =>
                     {
-                        (Some(lid), true)
+                        (Some(entry), true)
                     }
-                    _ => (Some(lid), false),
+                    _ => (Some(entry), false),
                 }
             }
             PicturePhoneOwner::Contradicted(lid) => {
@@ -83,11 +80,14 @@ impl Client {
                 }
                 (None, true)
             }
+            PicturePhoneOwner::Durable if mapping.is_none() => {
+                return Ok(DurablePhoneMatch::Missing);
+            }
             PicturePhoneOwner::Durable => (None, true),
         };
         if prefer_durable && let Some(mapping) = mapping {
             match cache.phone_restoration(&mapping).await? {
-                ContactMapping::Owner(entry) => return Ok(DurablePhoneMatch::Live(entry.lid)),
+                ContactMapping::Owner(entry) => return Ok(DurablePhoneMatch::Live(entry)),
                 ContactMapping::Compatible => return Ok(DurablePhoneMatch::Stored(mapping)),
                 ContactMapping::Conflict => {}
             }
@@ -95,7 +95,7 @@ impl Client {
                 return Ok(DurablePhoneMatch::RejectedHistorical);
             }
         }
-        Ok(cached.map_or(DurablePhoneMatch::Missing, DurablePhoneMatch::Live))
+        Ok(cached.map_or(DurablePhoneMatch::Rejected, DurablePhoneMatch::Live))
     }
 
     pub(super) async fn restore_warm_snapshot(
@@ -173,10 +173,11 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) async fn resolve_device_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
-        if let Some(lid) = self.lid_pn_cache.lid_for_contact_hash(hash).await {
-            return Some(lid);
-        }
-        let phone = self.lid_pn_cache.unresolved_phone_for_hash(hash).await?;
+        use crate::lid_pn_cache::DeviceHashTarget;
+        let phone = match self.lid_pn_cache.device_hash_target(hash).await? {
+            DeviceHashTarget::Lid(lid) => return Some(lid),
+            DeviceHashTarget::PhoneHint(phone) => phone,
+        };
         let shutdown = self.connection_shutdown_signal();
         let generation = self
             .connection_generation
@@ -293,10 +294,29 @@ impl Client {
         let admission = async {
             loop {
                 let snapshot = cache.await_picture_mapping_snapshot().await;
-                let owner = self
+                let mut owner = self
                     .read_durable_phone_hash_owner(phone)
                     .await
                     .map_err(|_| ())?;
+                // A shared device route can fill an empty index only. Check
+                // its durable reverse before taking the local mutation guard.
+                let fallback = if matches!(owner, DurablePhoneMatch::Missing)
+                    && cache.has_custom_store()
+                    && let Some(lid) = cache
+                        .get_forward_candidate_checked(phone)
+                        .await
+                        .map_err(|_| ())?
+                {
+                    let reverse = self
+                        .persistence_manager
+                        .backend_ref()
+                        .get_lid_mapping(&lid)
+                        .await
+                        .map_err(|_| ())?;
+                    Some((lid, reverse))
+                } else {
+                    None
+                };
                 let guard = cache.lock_mutation().await;
                 if snapshot
                     == (
@@ -304,6 +324,30 @@ impl Client {
                         cache.durable_mapping_generation(),
                     )
                 {
+                    // Another client can remap the shared keys without advancing
+                    // our generation. Keep this last read inside the admission deadline.
+                    if let DurablePhoneMatch::Live(entry) = &owner
+                        && cache.has_custom_store()
+                        && !cache
+                            .live_device_owner_matches(entry)
+                            .await
+                            .map_err(|_| ())?
+                    {
+                        return Err(());
+                    }
+                    if let Some((lid, reverse)) = fallback
+                        && let Some(entry) = Box::pin(cache.shared_device_route(phone)).await
+                        && entry.lid.as_ref() == lid.as_str()
+                        && reverse.is_none_or(|row| {
+                            row.phone_number == phone
+                                || (row.updated_at < entry.created_at
+                                    && crate::lid_pn_cache::is_live_phone_authority(
+                                        entry.learning_source,
+                                    ))
+                        })
+                    {
+                        owner = DurablePhoneMatch::Live(entry);
+                    }
                     return Ok::<_, ()>((guard, owner));
                 }
                 drop(guard);
@@ -326,13 +370,15 @@ impl Client {
                 row.created_at = row.updated_at;
                 let entry = mapping_to_entry(row);
                 cache.restore_device_route(&entry, &guard).await;
-                cache
-                    .forget_unresolved_phone(phone, &entry.lid, &guard)
-                    .await;
                 entry.lid
             }
-            DurablePhoneMatch::Live(lid) => lid,
-            DurablePhoneMatch::Missing | DurablePhoneMatch::RejectedHistorical => return Ok(None),
+            DurablePhoneMatch::Live(entry) => {
+                cache.index_device_pair(&entry, &guard).await;
+                entry.lid
+            }
+            DurablePhoneMatch::Missing
+            | DurablePhoneMatch::Rejected
+            | DurablePhoneMatch::RejectedHistorical => return Ok(None),
             DurablePhoneMatch::Unsettled => return Err(()),
         };
         if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
@@ -501,8 +547,8 @@ impl Client {
                 .await?
             {
                 DurablePhoneMatch::Stored(_) => {}
-                DurablePhoneMatch::Live(lid) if !is_lid => {
-                    return self.confirmed_phone_entry(&lid, phone).await;
+                DurablePhoneMatch::Live(entry) if !is_lid => {
+                    return self.confirmed_phone_entry(&entry.lid, phone).await;
                 }
                 _ if is_lid => owner = Some(false),
                 _ => return Ok(None),

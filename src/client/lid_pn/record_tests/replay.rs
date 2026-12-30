@@ -44,10 +44,13 @@ async fn bounded() -> Arc<Client> {
 #[derive(Default)]
 struct HostMappings {
     store: FailingCacheStore,
+    reads: std::sync::atomic::AtomicUsize,
     unreadable: std::sync::Mutex<Option<&'static str>>,
     stall_retirements: std::sync::atomic::AtomicBool,
     slow_retirements: std::sync::atomic::AtomicBool,
+    stall_marker_reads: std::sync::atomic::AtomicBool,
     fail_marker_reads: std::sync::atomic::AtomicBool,
+    delayed_read: std::sync::Mutex<Option<(&'static str, ownership::ReadDelay)>>,
 }
 
 impl HostMappings {
@@ -67,6 +70,17 @@ impl HostMappings {
 #[async_trait::async_trait]
 impl CacheStore for HostMappings {
     async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let delayed = *self.delayed_read.lock().unwrap();
+        if let Some((target, action)) = delayed
+            && key == target
+        {
+            match action {
+                ownership::ReadDelay::Yield => tokio::task::yield_now().await,
+                ownership::ReadDelay::Stall => std::future::pending::<()>().await,
+                ownership::ReadDelay::Slow => tokio::time::sleep(Duration::from_secs(3)).await,
+            }
+        }
         if *self.unreadable.lock().unwrap() == Some(key)
             || (key.starts_with("retired:") && self.fail_marker_reads.load(Ordering::Acquire))
         {
@@ -74,6 +88,9 @@ impl CacheStore for HostMappings {
         }
         if key.starts_with("retired:") && self.slow_retirements.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
+        }
+        if key.starts_with("retired:") && self.stall_marker_reads.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
         }
         self.store.get(namespace, key).await
     }
@@ -103,6 +120,8 @@ impl CacheStore for HostMappings {
     }
 }
 
+mod ordering;
+mod ownership;
 mod restoration;
 mod retirement;
 
@@ -583,7 +602,7 @@ async fn missing_reverse_evidence_uses_the_stored_reverse_row() {
         cache.evict_contact_hash_for_tests(PHONE).await;
         let owner = match client.read_durable_phone_hash_owner(PHONE).await.unwrap() {
             DurablePhoneMatch::Stored(row) => row.lid,
-            DurablePhoneMatch::Live(lid) => lid.to_string(),
+            DurablePhoneMatch::Live(entry) => entry.lid.to_string(),
             _ => panic!("the stored reverse row settles ownership"),
         };
         assert_eq!(owner, expected);

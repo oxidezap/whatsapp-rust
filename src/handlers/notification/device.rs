@@ -1,5 +1,5 @@
 use crate::client::{Client, NotificationScope};
-use crate::lid_pn_cache::LearningSource;
+use crate::lid_pn_cache::{DeviceHashTarget, LearningSource};
 use crate::types::events::{Event, EventKind};
 use log::{debug, info, warn};
 use std::sync::Arc;
@@ -622,20 +622,20 @@ async fn sync_hashed_contact(
         );
         return;
     };
-    let Some(lid) = client.lid_pn_cache.lid_for_contact_hash(hash).await else {
-        if let Some(phone) = client.lid_pn_cache.unresolved_phone_for_hash(hash).await {
-            client.schedule_device_phone_hash_recovery(scope, phone, is_offline, binding);
-            return;
+    match client.lid_pn_cache.device_hash_target(hash).await {
+        Some(DeviceHashTarget::Lid(lid)) => {
+            client
+                .queue_hashed_device_update(Jid::lid(lid.as_ref()), scope, binding, is_offline)
+                .await
         }
-        debug!(
+        Some(DeviceHashTarget::PhoneHint(phone)) => {
+            client.schedule_device_phone_hash_recovery(scope, phone, is_offline, binding);
+        }
+        None => debug!(
             "Device update for an unknown contact hash {:?}",
             wire_hash.map(ObservedId::new)
-        );
-        return;
-    };
-    client
-        .queue_hashed_device_update(Jid::lid(lid.as_ref()), scope, binding, is_offline)
-        .await;
+        ),
+    }
 }
 
 #[cfg(test)]

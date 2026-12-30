@@ -1225,8 +1225,10 @@ where
     }
 }
 
-/// Shared assembly for both builders: the evict-guard rule and the order
-/// tracking live once, so the two `build` paths cannot drift apart.
+fn can_evict(capacity: Option<u64>, ttl: Option<Duration>, tti: Option<Duration>) -> bool {
+    capacity.is_some_and(|cap| cap != u64::MAX) || ttl.is_some() || tti.is_some()
+}
+
 fn assemble<K, V, S>(
     max_capacity: Option<u64>,
     ttl: Option<Duration>,
@@ -1247,19 +1249,8 @@ where
         "a cache with an evict_guard holds live coordination objects and must not expire by time"
     );
 
-    // Order is what eviction pops and what the expiry sweep walks, so a
-    // cache with either a capacity bound or a time bound keeps it. A cache
-    // with neither (the default LID/PN maps) is never swept and skips the
-    // BTreeMap node per entry.
-    let track_order =
-        max_capacity.is_some_and(|cap| cap != u64::MAX) || ttl.is_some() || tti.is_some();
-    // Container-level choice: only a guard-free cache with no capacity bound
-    // (None or u64::MAX), no TTL/TTI, and no order to track drops its
-    // per-entry metadata. Every other configuration keeps the managed table.
-    let unbounded = (max_capacity.is_none() || max_capacity == Some(u64::MAX))
-        && ttl.is_none()
-        && tti.is_none();
-    let inner = if unbounded && evict_guard.is_none() {
+    let track_order = can_evict(max_capacity, ttl, tti);
+    let inner = if !track_order && evict_guard.is_none() {
         Storage::Plain(PlainInner::new(hash_builder))
     } else {
         Storage::Managed(CacheInner::new(track_order, hash_builder))
@@ -1315,9 +1306,11 @@ impl<V> Clone for CachePolicy<V> {
     }
 }
 
-// -- PortableCache impl --
-
 impl<K, V, S> PortableCache<K, V, S> {
+    pub(crate) fn can_evict(&self) -> bool {
+        can_evict(self.capacity_limit(), self.ttl, self.tti)
+    }
+
     #[inline]
     fn capacity_limit(&self) -> Option<u64> {
         #[cfg(feature = "instance-clock")]
@@ -1470,12 +1463,25 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.get_inner(key, None)
+        self.get_inner(key, None, V::clone)
     }
 
-    // Only single-flight callers carry a hash across awaits. Ordinary reads
-    // return this future directly so they never copy an extra future or result.
-    async fn get_inner<Q>(&self, key: &Q, probe: Option<&mut Option<u64>>) -> Option<V>
+    /// Copy only the needed field under the read lock. The projection must
+    /// be synchronous and must not reenter the cache.
+    pub(crate) fn get_projected<R>(
+        &self,
+        key: &K,
+        project: impl FnOnce(&V) -> R,
+    ) -> impl Future<Output = Option<R>> {
+        self.get_inner(key, None, project)
+    }
+
+    async fn get_inner<Q, R>(
+        &self,
+        key: &Q,
+        probe: Option<&mut Option<u64>>,
+        project: impl FnOnce(&V) -> R,
+    ) -> Option<R>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -1491,7 +1497,7 @@ where
                 None => self.inner.read().await,
             };
             let inner = match &*guard {
-                Storage::Plain(inner) => return inner.get(key).cloned(),
+                Storage::Plain(inner) => return inner.get(key).map(project),
                 Storage::Managed(inner) => inner,
             };
             let hash = match probe {
@@ -1520,7 +1526,7 @@ where
                 }
                 (
                     hash,
-                    Some(entry.value.clone()),
+                    Some(project(&entry.value)),
                     self.needs_tti_renewal(entry, now)
                         .then_some((now, Update::Renew)),
                 )
@@ -1791,18 +1797,13 @@ where
         log::warn!("PortableCache::invalidate_all: could not acquire write lock after retries");
     }
 
-    /// The configured capacity, or `None` when unbounded. `Some(0)` is the
-    /// off switch: `insert` short-circuits, so the cache never holds anything
-    /// and a caller can skip work that only makes sense when it does.
+    /// `None` means unbounded and `Some(0)` disables insertion.
     #[cfg(feature = "bench-harness")]
     pub fn configured_capacity(&self) -> Option<u64> {
         self.capacity_limit()
     }
 
-    /// Best-effort entry count: a `try_read` that answers `0` while a writer
-    /// holds the lock. Fine on a hot path that only needs a hint; a report
-    /// wants [`entry_count_async`](Self::entry_count_async), which cannot
-    /// under-read a cache that is being written to.
+    /// Returns zero during a write. Use [`Self::entry_count_async`] for reports.
     #[cfg_attr(not(any(test, feature = "bench-harness")), allow(dead_code))]
     pub fn entry_count(&self) -> u64 {
         self.inner.try_read().map(|g| g.len() as u64).unwrap_or(0)
@@ -1934,22 +1935,15 @@ where
             .is_some_and(|guard| matches!(&*guard, Storage::Plain(_)))
     }
 
-    /// Get or insert (single-flight). Takes key by value.
-    ///
-    /// The initializer is boxed only on cache miss — a hit returns without
-    /// allocating. The boxing keeps the slow path monomorphic per `<K, V>`
-    /// instead of per call-site future type. A racer that loses the
-    /// double-check inside `get_with_slow` pays one
-    /// spare box; deferring the box past the double-check would drag the
-    /// future type parameter back into the slow path, re-stamping it per
-    /// call site.
+    /// Single-flight lookup. Boxing the initializer on a miss lets all
+    /// callers share the slow path for each key and value type.
     #[inline]
     pub async fn get_with<F>(&self, key: K, init: F) -> V
     where
         F: Future<Output = V> + MaybeSend,
     {
         let mut hash = None;
-        if let Some(v) = self.get_inner(&key, Some(&mut hash)).await {
+        if let Some(v) = self.get_inner(&key, Some(&mut hash), V::clone).await {
             return v;
         }
         self.get_with_slow(key, Box::pin(init), hash).await
@@ -1965,7 +1959,7 @@ where
         F: Future<Output = V> + MaybeSend,
     {
         let mut hash = None;
-        if let Some(v) = self.get_inner(key, Some(&mut hash)).await {
+        if let Some(v) = self.get_inner(key, Some(&mut hash), V::clone).await {
             return v;
         }
         self.get_with_slow(key.to_owned(), Box::pin(init), hash)
@@ -2001,7 +1995,7 @@ where
                 .await;
             // Double-check after acquiring the per-key lock, by the probe
             // hash the fast path already computed for this key.
-            if let Some(v) = self.get_inner(&key, Some(&mut probe_hash)).await {
+            if let Some(v) = self.get_inner(&key, Some(&mut probe_hash), V::clone).await {
                 v
             } else {
                 let value = init.await;

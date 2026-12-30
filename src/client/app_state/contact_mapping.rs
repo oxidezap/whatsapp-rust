@@ -76,6 +76,12 @@ async fn persist_contact_observations(
             continue;
         }
         let cache = &client.lid_pn_cache;
+        // Either index can prove a conflict. A cache error matters only if
+        // storage leaves the observation eligible for publication.
+        let Some(candidate) = cache.contact_candidate(&lid, &phone).await.transpose() else {
+            reconcile.push(phone);
+            continue;
+        };
         let wacore::store::traits::LidPnMappingSnapshot { by_lid, by_phone } =
             backend.get_lid_pn_mapping_snapshot(&phone, &lid).await?;
         if by_lid
@@ -88,26 +94,28 @@ async fn persist_contact_observations(
             reconcile.push(phone);
             continue;
         }
-        let historical = by_lid.filter(crate::lid_pn_cache::is_historical_mapping);
-        let mapping = cache
-            .contact_mapping(&lid, &phone, historical.as_ref().map(|row| row.updated_at))
-            .await
-            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
-        match (mapping, historical) {
-            (ContactMapping::Conflict, _) => reconcile.push(phone),
-            (ContactMapping::Compatible, Some(stored)) => {
+        let candidate = candidate?;
+        let Some(stored) = by_lid.filter(crate::lid_pn_cache::is_historical_mapping) else {
+            // Replay can still owe migration after a partial batch write.
+            if candidate.still_current().await? {
+                seeds.push((lid, phone));
+            } else {
+                reconcile.push(phone);
+            }
+            continue;
+        };
+        match candidate.resolve(stored.updated_at).await? {
+            ContactMapping::Conflict => reconcile.push(phone),
+            ContactMapping::Compatible => {
                 if by_phone.is_some_and(|row| row.updated_at == stored.updated_at) {
                     client.restore_historical_route(stored, &guard).await;
                 }
             }
-            (ContactMapping::Owner(entry), Some(_)) => {
+            ContactMapping::Owner(entry) => {
                 if cache.has_pending_discovery_migration(&phone, &lid).await {
                     confirmations.push(entry);
                 }
             }
-            // An earlier batch can have saved this exact pair before its
-            // final write failed. Re-enter learning to finish owed migration.
-            (_, None) => seeds.push((lid, phone)),
         }
     }
     if !seeds.is_empty() || !confirmations.is_empty() {
@@ -128,11 +136,49 @@ async fn persist_contact_observations(
 }
 
 #[cfg(test)]
+mod concurrent;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::{create_test_client, wait_for_lid_pn_startup};
     use wacore::appstate_sync::AppStateMutationPersistence;
     use wacore::store::traits::LidPnMappingEntry;
+
+    #[tokio::test]
+    async fn cached_contact_conflicts_bypass_unavailable_storage() {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        probe.fail_before_method = Some(("get_lid_mapping", fail.clone()));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        wait_for_lid_pn_startup(&client).await;
+        let lid = "100000000000101";
+        let phone = "12025550101";
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lid,
+                phone,
+                1,
+                LearningSource::Usync,
+            ))
+            .await;
+        fail.store(true, std::sync::atomic::Ordering::Release);
+        for (observed, number) in [(lid, "12025550102"), ("100000000000102", phone)] {
+            persist_contact_observations(&client, vec![(observed.into(), number.into())])
+                .await
+                .unwrap();
+        }
+        assert!(
+            persist_contact_observations(&client, vec![(lid.into(), phone.into())])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            client.lid_pn_cache.get_current_lid(phone).await.as_deref(),
+            Some(lid)
+        );
+    }
 
     #[tokio::test]
     async fn contact_replay_retries_a_live_confirmation_over_historical_storage() {

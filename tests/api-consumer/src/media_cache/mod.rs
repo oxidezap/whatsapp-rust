@@ -243,6 +243,16 @@ mod tests {
         // This mock never suspends; no executor feature is needed in the host.
         async {
             store.set("group", "fixture", b"mock", None).await.unwrap();
+            store
+                .set_ordered(
+                    "lid_pn_by_pn",
+                    "fixture",
+                    b"mock",
+                    2,
+                    Some(Duration::from_secs(30)),
+                )
+                .await
+                .unwrap();
             assert!(store.get("group", "fixture").await.unwrap().is_none());
             store.delete("group", "fixture").await.unwrap();
             store.clear("group").await.unwrap();

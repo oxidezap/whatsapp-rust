@@ -52,7 +52,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 /// one, a large community member set.
 const ENTRY_COUNTS: [usize; 3] = [64, 512, 4096];
 
-/// Lookups per measured iteration.
+/// Minimum lookups per measured iteration.
 const BATCH: usize = 1024;
 
 /// Fictional but well-shaped identifiers: 15-digit LIDs, E.164-like PNs.
@@ -101,6 +101,35 @@ fn fixture(n: usize) -> &'static Fixture {
         .position(|&m| m == n)
         .expect("known width");
     &built[idx]
+}
+
+#[divan::bench(args = ENTRY_COUNTS)]
+fn device_hash_hit(bencher: divan::Bencher, n: usize) {
+    let cache = LidPnCache::new();
+    let contacts: Vec<_> = (0..n).map(entry).collect();
+    let hashes: Vec<_> = contacts
+        .iter()
+        .map(|pair| wacore::crypto::contact_notification_hash(&pair.phone_number))
+        .collect();
+    block_on(cache.warm_up(contacts));
+    assert!(
+        hashes
+            .iter()
+            .all(|hash| block_on(cache.bench_device_hash(*hash)).is_some())
+    );
+    // Simulation measures a single batch, so every batch must cover the full table.
+    let passes = BATCH.div_ceil(hashes.len());
+    bencher
+        .counter(ItemsCount::new(passes * hashes.len()))
+        .bench(|| {
+            let mut found = 0usize;
+            for _ in 0..passes {
+                for &hash in &hashes {
+                    found += block_on(cache.bench_device_hash(black_box(hash))).is_some() as usize;
+                }
+            }
+            black_box(found)
+        });
 }
 
 /// PN → LID: the direction a PN-addressed send resolves per device.

@@ -1,9 +1,7 @@
-//! Typed cache wrapper that dispatches to either the in-process
-//! cache or a custom [`CacheStore`] backend (e.g., Redis).
-//!
-//! The internal typed wrapper presents the same interface regardless of the backing store.
-//! Keys are serialised via [`Display`]; values are serialised with `serde_json`
-//! only on the custom-store path — the in-process path has zero extra overhead.
+//! Typed cache for local storage and custom [`CacheStore`] backends.
+//! Only host stores need [`Display`] keys and JSON values.
+
+pub(crate) mod ordered;
 
 use std::borrow::Borrow;
 use std::fmt::Display;
