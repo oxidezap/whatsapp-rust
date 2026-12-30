@@ -6,9 +6,15 @@ use crate::voip::rtp::RtpHeader;
 use crate::voip::{audio::opus_toc_from_mlow, opus_packet::shape_with_toc};
 use std::collections::VecDeque;
 
+// Two speaker ticks give a late repair time to arrive while keeping
+// the wait shorter than a normal 60 ms MLow packet.
 const HOLD_MS: Millis = 2 * PLAYOUT_MS;
+// Four 10 ms packets span that window. Cap allocation capacity as well
+// as packet count so a burst can pin at most 16 KiB of speech payloads.
 const MAX_HELD_SPEECH: usize = 4;
 const MAX_HELD_BYTES: usize = 4096;
+// After a stall, skip speech older than the normal PCM latency ceiling.
+// At 16 kHz the queue holds 16 samples per millisecond.
 const MAX_AGE_MS: Millis = (super::PLAYOUT_CAP / 16) as Millis;
 // Every queued entry owns a distinct sequence in the replay window.
 pub(super) const RELEASE_BUDGET: usize = WINDOW as usize + 1;
@@ -461,7 +467,11 @@ impl Order {
     }
 }
 
+// Blend over 5 ms to soften the splice while leaving 15 ms of the
+// returning block untouched. The same window scores candidate periods.
 const OVERLAP: usize = 80;
+// Cover up to two missing 60 ms packets before a repeated pitch can
+// turn a longer pause into a sustained buzz.
 const FADE_SAMPLES: usize = 6 * PLAYOUT_DRAIN;
 
 #[derive(Default)]
@@ -485,6 +495,8 @@ impl Continuation {
         if energy == 0 || last.iter().all(|&x| x == last[0]) {
             return None;
         }
+        // At 16 kHz, lags of 40 to 240 samples cover about 67 to 400 Hz
+        // within one block of history.
         let (error, lag) = (40..=end)
             .map(|lag| {
                 let error = last
@@ -495,6 +507,7 @@ impl Continuation {
                 (error, lag)
             })
             .min()?;
+        // Require the repeat to halve the squared error of silence.
         (error < energy / 2).then_some(lag)
     }
 
