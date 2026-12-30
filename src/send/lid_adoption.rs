@@ -2,13 +2,176 @@
 
 use super::*;
 
+/// Route evidence carried into DM preparation when the cache alone cannot
+/// supply an ordinary current pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ColdLidOutcome {
+    Resolved(wacore_binary::CompactString),
+    /// The old number still routes to this LID on a migrated sender.
+    RetiredAlias(wacore_binary::CompactString),
+    /// The server answered and returned no LID for the queried number.
+    AnsweredNoLid,
+    /// An empty server reply for a retired alias permits only native PN sessions.
+    NativePhone(wacore_binary::CompactString),
+    /// The query itself failed, so nothing is known.
+    Failed,
+}
+
 enum NativePhonePrecedence {
     Stable,
     Current(wacore_binary::CompactString),
     Adopt(String),
 }
 
+mod publication;
+pub(crate) use publication::{DmRepairFence, NativePhonePublication};
+
+impl DmSentFanout {
+    pub(super) fn original_peer(&self) -> Option<DmOriginalPeer> {
+        let addressing = self.devices.signal_addressing()?;
+        let signals = addressing
+            .encryption()
+            .get(..self.devices.recipient_devices().len())?;
+        let (first, rest) = signals.split_first()?;
+        rest.iter()
+            .all(|signal| same_dm_peer(signal, first))
+            .then(|| DmOriginalPeer {
+                address: first.to_non_ad(),
+                primary: self.primary.as_ref().and_then(|identity| {
+                    Some((identity.key.as_ref().try_into().ok()?, identity.epoch))
+                }),
+            })
+    }
+}
+
 impl Client {
+    pub(super) async fn resend_scheduled_dm(
+        &self,
+        chat: &Jid,
+        message_id: &str,
+        mut targets: DmRepairTargets,
+        scheduled: ScheduledDmRepair,
+        reservation: std::sync::Arc<futures::future::AbortHandle>,
+    ) -> Result<(), SendError> {
+        // The writer can revoke the native peer up to the transport write.
+        // Keep our independently authorized companions out of that frame.
+        let mut own_result = Ok(());
+        if matches!(targets.cold_outcome, Some(ColdLidOutcome::NativePhone(_))) {
+            let device = self.persistence_manager.get_device_snapshot();
+            let own: Vec<_> = targets
+                .uncovered
+                .extract_if(.., |jid| {
+                    crate::retry::is_own_account_jid(jid, device.pn.as_ref(), device.lid.as_ref())
+                })
+                .collect();
+            if !own.is_empty() {
+                let companions = DmRepairTargets {
+                    recipient: targets.recipient.clone(),
+                    uncovered: own,
+                    cold_outcome: None,
+                    original_peer: None,
+                    upgrade: None,
+                };
+                own_result = self
+                    .resend_scheduled_dm_batch(
+                        chat,
+                        message_id,
+                        companions,
+                        &scheduled,
+                        reservation.clone(),
+                    )
+                    .await;
+            }
+        }
+        if !targets.uncovered.is_empty() && !reservation.is_aborted() {
+            self.resend_scheduled_dm_batch(chat, message_id, targets, &scheduled, reservation)
+                .await?;
+        }
+        own_result
+    }
+
+    pub(super) async fn resolve_own_dm_repair_devices(
+        &self,
+        chat: &Jid,
+        own: &Jid,
+        own_lid: Option<&Jid>,
+        addressed: &DmSentFanout,
+        unreached: &[Jid],
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Option<DmRepairTargets> {
+        let (devices, _) = self
+            .race_cold_lid_read(scope, async {
+                self.refresh_user_devices(vec![own.to_non_ad()]).await?;
+                self.get_devices_from_registry_checked(own).await
+            })
+            .await
+            .ok()?
+            .ok()?;
+        let recipient = addressed
+            .devices
+            .recipient_devices()
+            .first()
+            .map_or_else(|| chat.to_non_ad(), Jid::to_non_ad);
+        let mut devices = devices?;
+        if recipient.is_lid() {
+            let own_lid = own_lid?;
+            for device in &mut devices {
+                *device = own_lid.with_device_hosting(device.device, device.is_hosted());
+            }
+        }
+        let fresh = wacore::send::ResolvedDmDevices::new(devices, own, own_lid);
+        let uncovered = devices_missed_by_send(
+            addressed.devices.devices(),
+            unreached,
+            fresh.own_other_devices(),
+            None,
+        );
+        (!uncovered.is_empty()).then_some(DmRepairTargets {
+            recipient,
+            uncovered,
+            cold_outcome: None,
+            original_peer: None,
+            upgrade: None,
+        })
+    }
+
+    pub(super) async fn resolve_dm_repair_lid(
+        &self,
+        chat: &Jid,
+        candidate: Option<&str>,
+        original: Option<&DmOriginalPeer>,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        let outcome = match candidate {
+            Some(lid) => self.resolve_cached_dm_lid(chat, lid, scope).await?,
+            None => None,
+        };
+        // Migration permits a retired alias for a new chat, but cannot change
+        // the Signal peer of a phone-addressed retransmission.
+        if !original.is_some_and(|peer| same_dm_peer(&peer.address, chat)) {
+            return Ok(outcome);
+        }
+        match (&outcome, candidate) {
+            (Some(ColdLidOutcome::RetiredAlias(lid)), _) => {
+                self.query_dm_phone(chat, scope, Some(lid)).await
+            }
+            (_, None) => {
+                let retired = self
+                    .race_cold_lid_read(
+                        scope,
+                        self.lid_pn_cache.retired_phone_owner_checked(&chat.user),
+                    )
+                    .await?;
+                match retired {
+                    Ok(Some(lid)) => self.query_dm_phone(chat, scope, Some(&lid)).await,
+                    Ok(None) => Ok(None),
+                    Err(_) => Ok(Some(ColdLidOutcome::Failed)),
+                }
+            }
+            _ => Ok(outcome),
+        }
+    }
+
     /// PN-to-LID resolution for one DM send. Outlined from
     /// `send_dm_branch` so the cold path's locals do not live across
     /// the whole send state machine.
@@ -52,14 +215,8 @@ impl Client {
                         .race_cold_lid_read(&scope, self.lid_pn_cache.retired_phone_owner(&to.user))
                         .await?
                     {
-                        // A retired number alone cannot authorize the old LID on
-                        // a migrated connection. Query its current owner first.
-                        Some(lid)
-                            if !self
-                                .race_cold_lid_read(&scope, self.is_lid_migrated())
-                                .await? =>
-                        {
-                            return Box::pin(self.resolve_cached_dm_lid(to, &lid, &scope)).await;
+                        Some(lid) => {
+                            return Box::pin(self.query_dm_phone(to, &scope, Some(&lid))).await;
                         }
                         _ => None,
                     },
@@ -74,9 +231,7 @@ impl Client {
             }
         };
         match cached {
-            None => Box::pin(self.cold_query_lid_for_pn(to, &scope))
-                .await
-                .map(Some),
+            None => Box::pin(self.query_dm_phone(to, &scope, None)).await,
             Some((lid, persisted, migration_pending)) => {
                 if !persisted || migration_pending {
                     let outcome = self
@@ -241,8 +396,22 @@ impl Client {
             }
             PairVerdict::Conflict | PairVerdict::Absent | PairVerdict::Unknown => {}
         }
-        let outcome = Box::pin(self.cold_query_lid_for_pn(to, scope)).await?;
-        if matches!(verdict, PairVerdict::RetiredPhone { .. })
+        self.query_dm_phone(
+            to,
+            scope,
+            matches!(verdict, PairVerdict::RetiredPhone { .. }).then_some(lid),
+        )
+        .await
+    }
+
+    async fn query_dm_phone(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+        retired: Option<&str>,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        let outcome = self.cold_query_lid_for_pn(to, scope).await?;
+        if let Some(lid) = retired
             && outcome == ColdLidOutcome::AnsweredNoLid
         {
             let replacement = self.recheck_native_phone_route(to, lid, scope).await?;
@@ -282,7 +451,14 @@ impl Client {
         &self,
         to: &Jid,
         scope: &ColdLidScopeRef<'_>,
+        outcome: Option<&ColdLidOutcome>,
     ) -> Result<Jid, SendError> {
+        // A live empty answer rules out routing through the old chat, even
+        // when a migrated account can still resolve that historical alias.
+        if matches!(outcome, Some(ColdLidOutcome::NativePhone(_))) {
+            self.ensure_cold_lid_scope_ref_current(scope)?;
+            return Ok(to.to_non_ad());
+        }
         self.race_cold_lid_read(scope, self.resolve_dm_wire_jid(to))
             .await
     }
@@ -432,6 +608,7 @@ impl Client {
                 devices: Vec::with_capacity(devices.len()),
                 encryption: Vec::with_capacity(encryption.len()),
                 has_peer: false,
+                native: None,
             };
             for (device, signal) in devices.into_iter().zip(encryption) {
                 let peer = !scope
@@ -450,6 +627,16 @@ impl Client {
                 retained.has_peer |= peer;
                 retained.devices.push(device);
                 retained.encryption.push(signal);
+            }
+            if retained.has_peer
+                && let Some(ColdLidOutcome::NativePhone(retired)) = outcome
+            {
+                retained.native = Some(Box::new(NativePhonePublication::new(
+                    self,
+                    wire,
+                    retired.clone(),
+                    scope,
+                )));
             }
             Ok(retained)
         })

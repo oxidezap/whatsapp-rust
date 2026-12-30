@@ -1,6 +1,30 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+pub(super) fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
+    let prefix = b"pending:";
+    let total = prefix.len() + phone.len();
+    if total > buf.len() {
+        return Cow::Owned(format!("pending:{phone}"));
+    }
+    buf[..prefix.len()].copy_from_slice(prefix);
+    buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
+    Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
+}
+
+pub(super) enum MappingWrite {
+    Live,
+    RestoreOwner,
+    RestoreObservation,
+    RestoreReverse,
+    Replay,
+    WarmUp {
+        preserve_lid: bool,
+        live_pn_created_at: Option<i64>,
+        owner: bool,
+    },
+}
+
 pub(super) struct MappingData {
     pub(super) lid: Arc<str>,
     pub(super) phone_number: Arc<str>,
@@ -31,7 +55,18 @@ impl std::ops::Deref for CachedMapping {
     }
 }
 
+pub(super) fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
+    left.lid == right.lid
+        && left.phone_number == right.phone_number
+        && left.created_at == right.created_at
+        && left.learning_source == right.learning_source
+}
+
 impl CachedMapping {
+    pub(super) fn reverse_owner(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_REVERSE_OWNER != 0
+    }
+
     pub(super) fn last_active(&self) -> Option<i64> {
         match self {
             Self::Current(_) => None,
@@ -55,6 +90,10 @@ struct StoredMapping<S> {
     learning_source: LearningSource,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
+    // A host can retain the old forward row if its read failed during a move.
+    // Keep the authority to retire it separate from process-local live evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reverse_owner: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_active: Option<i64>,
 }
@@ -67,6 +106,7 @@ impl Serialize for CachedMapping {
             created_at: self.created_at,
             learning_source: self.learning_source,
             retired: self.is_retired_phone_observation(),
+            reverse_owner: self.reverse_owner() && !self.is_retired_phone_observation(),
             last_active: self.last_active(),
         }
         .serialize(serializer)
@@ -87,7 +127,10 @@ impl<'de> Deserialize<'de> for CachedMapping {
             phone_number: row.phone_number,
             created_at: row.created_at,
             learning_source: row.learning_source,
-            flags: AtomicU8::new(u8::from(row.retired) * FLAG_RETIRED_PHONE_OBSERVATION),
+            flags: AtomicU8::new(
+                (u8::from(row.retired) * FLAG_RETIRED_PHONE_OBSERVATION)
+                    | (u8::from(row.reverse_owner) * FLAG_REVERSE_OWNER),
+            ),
             #[cfg(target_pointer_width = "64")]
             lid_hash: LidHash::from_bytes([0; 3]),
             #[cfg(target_pointer_width = "64")]

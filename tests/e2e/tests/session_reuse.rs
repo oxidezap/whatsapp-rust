@@ -476,7 +476,24 @@ async fn test_session_persistence() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sessions must survive a reconnect (loaded from SQLite after cache clear).
+#[tokio::test]
+async fn reconnect_waits_for_the_new_primary_history_batch() -> anyhow::Result<()> {
+    let mut client = TestClient::connect("e2e_reconnect_history").await?;
+    let mut previous = client
+        .wait_for_event(10, e2e_tests::is_last_history_chunk)
+        .await?;
+    for _ in 0..2 {
+        let history = client.reconnect_and_wait().await?;
+        assert!(client.client.is_session_ready());
+        assert!(e2e_tests::is_last_history_chunk(&history));
+        assert!(!std::sync::Arc::ptr_eq(&previous, &history));
+        previous = history;
+    }
+    client.disconnect().await;
+    Ok(())
+}
+
+/// Sessions must survive a reconnect (loaded from the backend after cache clear).
 #[tokio::test]
 async fn test_session_survives_reconnect() -> anyhow::Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();

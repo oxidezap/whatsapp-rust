@@ -148,6 +148,15 @@ enum MigrationWork {
     Full,
 }
 
+pub(crate) enum GuardedBatch {
+    DeviceSync,
+    Contacts {
+        confirmations: Vec<LidPnEntry>,
+    },
+    #[cfg(test)]
+    Offline(LearningSource),
+}
+
 /// Outcome of recording a batch: entries to persist (with their migration
 /// work) plus phones that need a live LID re-query.
 #[derive(Default)]
@@ -600,26 +609,17 @@ impl Client {
     /// tasks racing each other. The savings are linear in batch size and
     /// matter most on first `routing_info` of large groups.
     ///
-    /// `is_offline` mirrors the single-entry path: skip the persist task for
-    /// offline replays; mappings are re-learned from the next live event.
-    ///
     /// Takes owned `(lid, phone_number)` pairs. The record path borrows them,
     /// so each is copied once into the `Arc<str>` fields of the `LidPnEntry`
     /// stored in the cache. The entries stay alive across the backend write so
     /// the persisted markers share those `Arc<str>`s; the storage row copies
     /// them a second time into its own `String` fields.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.learn_lid_pn_batch", level = "debug", skip_all, fields(count = mappings.len(), is_offline = is_offline)))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.learn_lid_pn_batch", level = "debug", skip_all, fields(count = mappings.len())))]
     pub(crate) async fn learn_lid_pn_mappings_batch(
         self: &Arc<Self>,
         mappings: Vec<(String, String)>,
         source: LearningSource,
-        is_offline: bool,
     ) {
-        if is_offline {
-            let outcome = self.record_lid_pn_batch_in_memory(mappings, source).await;
-            self.spawn_lid_usync_reconcile(outcome.usync_phones);
-            return;
-        }
         let (recorded, visible) = futures::channel::oneshot::channel();
         drop(self.spawn_owned_lid_pn_learning(
             mappings,
@@ -634,10 +634,17 @@ impl Client {
     pub(crate) async fn learn_lid_pn_mappings_batch_guarded(
         self: &Arc<Self>,
         mappings: Vec<(String, String)>,
-        source: LearningSource,
-        is_offline: bool,
+        batch: GuardedBatch,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<(), MappingLearningError> {
+        let (source, is_offline, confirmations) = match batch {
+            GuardedBatch::DeviceSync => (LearningSource::Usync, false, Vec::new()),
+            GuardedBatch::Contacts { confirmations } => {
+                (LearningSource::Other, false, confirmations)
+            }
+            #[cfg(test)]
+            GuardedBatch::Offline(source) => (source, true, Vec::new()),
+        };
         let publication =
             (!is_offline).then(|| self.lid_pn_cache.begin_durable_mapping_write(guard));
         let outcome = self
@@ -650,10 +657,18 @@ impl Client {
             )
             .await?;
         let BatchRecordOutcome {
-            entries,
-            migration_work,
+            mut entries,
+            mut migration_work,
             usync_phones,
         } = outcome;
+
+        // A partial cache write can leave the older rank in either direction.
+        // Persist the confirmed entry selected under this guard, not a fresh lookup.
+        for entry in confirmations {
+            self.lid_pn_cache.add_guarded(&entry, guard).await;
+            migration_work.push(MigrationWork::Full);
+            entries.push(entry);
+        }
 
         // Conflicting observational pairs re-resolve live, independent of the
         // flush gate (WA Web fires syncContactListJob regardless of
@@ -739,35 +754,6 @@ impl Client {
             }
             Err(err) => debug!("LID reconcile usync query failed: {err}"),
         }
-    }
-
-    /// Batch cache warm-up shared by the fire-and-forget learn path and the
-    /// migration-sync handler (which awaits persistence instead). Each pair
-    /// runs through [`Self::record_lid_pn_in_memory`] under the source's write
-    /// policy. Dedups by phone_number (last lid wins) — otherwise the same
-    /// phone appearing twice in one batch requests migration for the first
-    /// (lid_A) but not the second (lid_B), so signal migration
-    /// runs for lid_A while the persisted mapping ends up pointing at lid_B.
-    /// (WA Web instead records the superseded entry with created_at=0; dropping
-    /// it is equivalent for the resolved PN→LID mapping.)
-    async fn record_lid_pn_batch_in_memory(
-        &self,
-        mappings: Vec<(String, String)>,
-        source: LearningSource,
-    ) -> BatchRecordOutcome {
-        let guard = self.lid_pn_cache.lock_mutation().await;
-        self.record_lid_pn_batch_in_memory_guarded(
-            mappings,
-            source,
-            LearnKind::Fresh,
-            RecordReadFailure::SkipPair,
-            &guard,
-        )
-        .await
-        .unwrap_or_else(|error| {
-            log::warn!("Could not record offline LID-PN mappings: {error}");
-            BatchRecordOutcome::default()
-        })
     }
 
     /// Clear migration-pending marks for flagged entries whose
@@ -1041,18 +1027,13 @@ impl Client {
             // learn, not through a send's resume.
             // A failed durable read confirms nothing: skip the
             // resume instead of treating the error as absence.
-            let Ok(lid_row) = self
+            let Ok(wacore::store::traits::LidPnMappingSnapshot {
+                by_lid: lid_row,
+                by_phone: pn_row,
+            }) = self
                 .persistence_manager
                 .backend()
-                .get_lid_mapping(lid)
-                .await
-            else {
-                return Ok(PersistedMappingBatch::default());
-            };
-            let Ok(pn_row) = self
-                .persistence_manager
-                .backend()
-                .get_pn_mapping(phone)
+                .get_lid_pn_mapping_snapshot(phone, lid)
                 .await
             else {
                 return Ok(PersistedMappingBatch::default());
@@ -1770,7 +1751,7 @@ impl Client {
         check_durable_pn_for_warm_pair: bool,
         _guard: Option<&crate::lid_pn_cache::LidPnMutationGuard<'_>>,
     ) -> wacore::store::error::Result<bool> {
-        if self.lid_pn_cache.is_retired_phone_pair(pn, lid).await {
+        if self.lid_pn_cache.is_retired_phone_pair(pn, lid).await? {
             return Ok(false);
         }
         let forward = self.lid_pn_cache.get_current_lid(pn).await;
@@ -4130,7 +4111,6 @@ mod tests {
             .learn_lid_pn_mappings_batch(
                 vec![(lid_hist.to_string(), phone.to_string())],
                 LearningSource::Other,
-                false,
             )
             .await;
 
@@ -4808,7 +4788,7 @@ mod tests {
             .map(|(lid, pn)| ((*lid).to_string(), (*pn).to_string()))
             .collect();
         client
-            .learn_lid_pn_mappings_batch(batch, LearningSource::Other, false)
+            .learn_lid_pn_mappings_batch(batch, LearningSource::Other)
             .await;
 
         for (lid, pn) in &pairs {
@@ -4823,7 +4803,7 @@ mod tests {
     async fn test_learn_lid_pn_mappings_batch_empty_is_noop() {
         let client: Arc<Client> = create_test_client().await;
         client
-            .learn_lid_pn_mappings_batch(Vec::new(), LearningSource::Other, false)
+            .learn_lid_pn_mappings_batch(Vec::new(), LearningSource::Other)
             .await;
         assert_eq!(client.lid_pn_cache.lid_count().await, 0);
     }
@@ -4893,7 +4873,6 @@ mod tests {
             .learn_lid_pn_mappings_batch(
                 vec![(lid.to_string(), pn.to_string())],
                 LearningSource::Other,
-                false,
             )
             .await;
 
@@ -4946,13 +4925,16 @@ mod tests {
         let lid = "200000000009999";
         let pn = "5511900009999";
 
+        let guard = client.lid_pn_cache.lock_mutation().await;
         client
-            .learn_lid_pn_mappings_batch(
+            .learn_lid_pn_mappings_batch_guarded(
                 vec![(lid.to_string(), pn.to_string())],
-                LearningSource::Other,
-                true,
+                GuardedBatch::Offline(LearningSource::Other),
+                &guard,
             )
-            .await;
+            .await
+            .unwrap();
+        drop(guard);
 
         let resolved = client.resolve_encryption_jid(&Jid::pn(pn)).await;
         assert_eq!(resolved.user, lid);
@@ -4983,13 +4965,12 @@ mod tests {
         let lid_fresh = "200000000007999";
 
         client
-            .learn_lid_pn_mappings_batch(
+            .record_lid_pn_batch_in_memory(
                 vec![
                     (lid_stale.to_string(), pn.to_string()),
                     (lid_fresh.to_string(), pn.to_string()),
                 ],
                 LearningSource::Other,
-                true, // offline → no spawned persist, no migration races
             )
             .await;
 

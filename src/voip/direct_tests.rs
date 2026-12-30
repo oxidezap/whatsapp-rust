@@ -378,6 +378,11 @@ impl GroupCallHost for Host {
         Ok(voice_chat::test_members(self, group))
     }
     async fn prepare_device_sessions(&self, _devices: &[Jid]) -> Result<(), CallError> {
+        if self.fail_keys.load(Ordering::Relaxed) {
+            return Err(CallError::Setup(
+                "synthetic session preparation failure".into(),
+            ));
+        }
         let hook = self.during_session_prepare.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
@@ -2080,18 +2085,7 @@ async fn an_admitted_call_link_join_cancelled_before_registration_leaves_the_cal
         .await
     });
     answer_next_call_request(&host, "link_join", |id| {
-        NodeBuilder::new("ack")
-            .attr("class", "call")
-            .attr("type", "link_join")
-            .attr("id", id)
-            .children([NodeBuilder::new("group_info")
-                .attr("call-id", "TEST-CALL-ID")
-                .attr("call-creator", peer())
-                .attr("transaction-id", "5")
-                .attr("media", "audio")
-                .attr("connected-limit", "8")
-                .build()])
-            .build()
+        voice_chat::link_cleanup::join_ack(id, "TEST-CALL-ID")
     })
     .await;
     // The current-thread test runtime runs the join only when this task yields; a few turns
@@ -2150,18 +2144,7 @@ async fn a_late_admission_after_the_join_deadline_is_left() {
     ));
     host.gate_sends.store(false, Ordering::Relaxed);
     answer_next_call_request(&host, "link_join", |id| {
-        NodeBuilder::new("ack")
-            .attr("class", "call")
-            .attr("type", "link_join")
-            .attr("id", id)
-            .children([NodeBuilder::new("group_info")
-                .attr("call-id", "TEST-CALL-ID")
-                .attr("call-creator", peer())
-                .attr("transaction-id", "5")
-                .attr("media", "audio")
-                .attr("connected-limit", "8")
-                .build()])
-            .build()
+        voice_chat::link_cleanup::join_ack(id, "TEST-CALL-ID")
     })
     .await;
     wait_for("the late admission to be left", || {
@@ -2201,18 +2184,7 @@ async fn an_admission_after_the_join_was_cancelled_is_left() {
     assert!(joining.await.is_err_and(|error| error.is_cancelled()));
     host.gate_sends.store(false, Ordering::Relaxed);
     answer_next_call_request(&host, "link_join", |id| {
-        NodeBuilder::new("ack")
-            .attr("class", "call")
-            .attr("type", "link_join")
-            .attr("id", id)
-            .children([NodeBuilder::new("group_info")
-                .attr("call-id", "TEST-CALL-ID")
-                .attr("call-creator", peer())
-                .attr("transaction-id", "5")
-                .attr("media", "audio")
-                .attr("connected-limit", "8")
-                .build()])
-            .build()
+        voice_chat::link_cleanup::join_ack(id, "TEST-CALL-ID")
     })
     .await;
     wait_for("the cancelled join's admission to be left", || {

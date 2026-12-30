@@ -26,7 +26,10 @@ impl Client {
             .await
             .ok()?;
         if let Some(entry) = stored {
-            return (!self.lid_pn_cache.phone_alias_retired(&entry).await.ok()?)
+            // Keep the durable conflict check out of the warm DM send future.
+            return Box::pin(self.lid_pn_cache.can_restore_phone_owner(&entry))
+                .await
+                .ok()?
                 .then(|| entry.lid.into());
         }
 
@@ -125,10 +128,11 @@ impl Client {
             // pair, in either tier, before it can supersede. This
             // also covers the old LID having been reassigned: a
             // strictly newer durable replacement still wins.
-            let (replacement_reverse, replacement_row) = futures::join!(
+            let (replacement_reverse, replacement_row) = futures::future::join(
                 self.lid_pn_cache.get_phone_number_checked(&row.lid),
                 backend.get_lid_mapping(&row.lid),
-            );
+            )
+            .await;
             let (Ok(replacement_reverse), Ok(replacement_row)) =
                 (replacement_reverse, replacement_row)
             else {

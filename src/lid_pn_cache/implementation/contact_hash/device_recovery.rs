@@ -1,6 +1,48 @@
 use super::*;
 
 impl LidPnCache {
+    #[cfg(test)]
+    pub(crate) async fn hold_phone_read_for_test(&self) -> impl Drop + '_ {
+        self.pn_to_entry
+            .as_local()
+            .unwrap()
+            .hold_read_for_test()
+            .await
+    }
+
+    pub(crate) async fn restore_device_route(
+        &self,
+        entry: &LidPnEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        // Recovery can be cancelled at any await. A host store can complete
+        // a submitted write after cancellation, so only publish its local route.
+        if self.has_custom_store() {
+            let row = Arc::new(CachedMapping::new(entry.clone(), 0, None, None));
+            self.remember_device_route(row.lid_hash_key(), DeviceRoute::Phone(row.clone()))
+                .await;
+            self.remember_hydrated_phone(&row).await;
+        } else {
+            self.restore_guarded(entry, guard).await;
+        }
+    }
+
+    /// Only invalidate in-flight device reads. A hash hit cannot authorize routing.
+    pub(crate) async fn recovered_device_phone(&self, lid: &str) -> Option<Arc<str>> {
+        if !self.has_custom_store() {
+            return None;
+        }
+        let entry = self.contact_hash_to_lid.get(&contact_hash_key(lid)).await?;
+        match entry.device()? {
+            DeviceRoute::Phone(row)
+                if row.lid.as_ref() == lid && !row.is_retired_phone_observation() =>
+            {
+                Some(row.phone_number.clone())
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) async fn remember_unresolved_phone(
         &self,
         phone: Arc<str>,

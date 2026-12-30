@@ -1,3 +1,4 @@
+use e2e_tests::is_last_history_chunk;
 use e2e_tests::{
     TestClient, has_child, restricted_push_name, scenario_push_name, send_and_expect_text, text_msg,
 };
@@ -7,7 +8,6 @@ use wacore::store::traits::TcTokenEntry;
 use wacore::types::events::Event;
 use wacore_binary::OwnedNodeRef;
 use wacore_binary::node::Node;
-use whatsapp_rust::waproto::whatsapp::history_sync::HistorySyncType;
 use whatsapp_rust::{MessageId, NodeFilter, SendOptions, SendRequest};
 
 fn has_descendant(node: &Node, tag: &str) -> bool {
@@ -818,10 +818,6 @@ async fn test_nct_salt_survives_reconnect_and_still_allows_first_contact() -> an
     let mut client_b = TestClient::connect_as("e2e_cstok_recon_b", &sender_name).await?;
 
     let before_reconnect = client_b.wait_for_nct_salt(10).await?;
-    let is_last_history_chunk = |event: &Event| {
-        matches!(event, Event::HistorySync(sync)
-            if sync.sync_type() == HistorySyncType::NON_BLOCKING_DATA as i32)
-    };
     client_b
         .wait_for_event(15, is_last_history_chunk)
         .await

@@ -36,6 +36,121 @@ pub(super) fn register_relayless_group_offer(client: &Client) -> IncomingCall {
 }
 
 #[tokio::test]
+async fn ending_an_unpresented_offer_wakes_the_waiting_leave() {
+    use futures::FutureExt;
+    use wacore::voip_control::registry::GroupLeaveAdmission;
+    let client = make_client().await;
+    let registry = client.call_registry();
+    for reject in [true, false] {
+        let (incoming, session) = relayless_group_offer();
+        let id = incoming.action.call_id();
+        let offer = registry
+            .admit_ringing_group_offer(session)
+            .unwrap()
+            .unwrap();
+        let GroupLeaveAdmission::Wait(changed) = registry.claim_group_leave(id, None) else {
+            panic!("the delivery must settle first");
+        };
+        if reject {
+            assert!(registry.reject_ringing_if_current(id, offer.generation));
+        } else {
+            assert!(
+                registry
+                    .remove_for_group_leave(id, offer.generation)
+                    .is_some()
+            );
+        }
+        assert!(changed.now_or_never().is_some());
+        let leave = registry.reserve_group_leave(id).unwrap();
+        assert!(registry.settle_terminal_ringing_offer(id, leave));
+    }
+}
+
+#[tokio::test]
+async fn committing_an_unpresented_offer_wakes_and_supersedes_the_leave() {
+    use futures::FutureExt;
+    use wacore::voip_control::registry::GroupLeaveAdmission;
+    let client = make_client().await;
+    let registry = client.call_registry();
+    for accept in [true, false] {
+        let (incoming, session) = relayless_group_offer();
+        let id = incoming.action.call_id();
+        let offer = registry
+            .admit_ringing_group_offer(session.clone())
+            .unwrap()
+            .unwrap();
+        let GroupLeaveAdmission::Wait(changed) = registry.claim_group_leave(id, None) else {
+            panic!("the delivery must settle first");
+        };
+        if accept {
+            assert!(registry.accept_ringing_if_current(id, offer.generation));
+        } else {
+            assert_eq!(
+                registry.insert_ringing_group_if_inactive(session).unwrap(),
+                Some(offer.generation)
+            );
+        }
+        assert!(changed.now_or_never().is_some());
+        assert!(matches!(
+            registry.claim_group_leave(id, None),
+            GroupLeaveAdmission::Superseded
+        ));
+        assert!(
+            registry
+                .remove_for_group_leave(id, offer.generation)
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_group_cleanup_preserves_a_replacement_marker_and_remote_missed_calls() {
+    let client = make_client().await;
+    let registry = client.call_registry();
+    let first = register_relayless_group_offer(&client);
+    let id = first.action.call_id();
+    let generation = first.ringing_generation().unwrap();
+    let replacement = registry.admit_incoming_offer(id).unwrap();
+    assert!(registry.remove_for_group_leave(id, generation).is_some());
+    assert!(registry.is_current_ringing_offer(id, replacement));
+    assert!(registry.take_current_ringing_offer(id, replacement));
+    let second = register_relayless_group_offer(&client);
+    assert!(registry.remove_if_current(id, second.ringing_generation().unwrap()));
+    assert!(registry.take_ringing(id));
+}
+
+#[tokio::test]
+async fn a_failed_ringing_rekey_leaves_once_and_releases_its_offer_token() {
+    let (client, sends) = make_sending_client().await;
+    let host = client.direct_host().unwrap();
+    for cycle in 1..=2 {
+        let incoming = register_relayless_group_offer(&client);
+        let id = incoming.action.call_id();
+        let registry = client.call_registry();
+        let weak = Arc::downgrade(&registry);
+        let observed = id.to_owned();
+        let (ended, end_state) = futures::channel::oneshot::channel();
+        registry.set_ended_notify(id, incoming.ringing_generation().unwrap(), move || {
+            ended
+                .send(weak.upgrade().unwrap().ringing_token(&observed))
+                .unwrap();
+        });
+        drop(GroupRekeyTeardown::new(
+            Arc::downgrade(&host),
+            incoming.group.as_deref().unwrap(),
+            incoming.ringing_generation(),
+            true,
+        ));
+        assert_eq!(end_state.await.unwrap(), None);
+        assert!(!client.call_registry().is_ringing(id));
+        crate::test_utils::poll_until("ringing rekey leave", || {
+            sends.load(Ordering::SeqCst) == cycle && !client.call_registry().group_leave_pending(id)
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn local_only_cancellation_while_waiting_for_the_lane_never_sends() {
     let (client, sends) = make_sending_client().await;
     let mut registration = RegisteredCall::new(&client, mk_session()).await;
@@ -247,7 +362,7 @@ async fn full_leave_budget_retains_the_abandoned_generation_until_a_slot_is_free
     assert!(futures::poll!(cleanup.as_mut()).is_pending());
     let lane = client.answer_transition_lock(&registration.call_id);
     tokio::task::yield_now().await;
-    assert!(lane.try_lock_arc().is_none());
+    assert!(lane.try_lock_arc().is_some());
     assert!(registry.is_current(&registration.call_id, registration.generation));
     assert!(registry.settle_terminal_ringing_offer("BUSY-0", tokens[0]));
     tokio::time::timeout(Duration::from_secs(2), cleanup)
@@ -349,7 +464,7 @@ async fn check_blocked_lobby(replacement: Replacement) {
         Abandoned::Lobby(&entry)
     ));
     assert!(futures::poll!(leave.as_mut()).is_pending());
-    assert!(client.answer_transition_lock(id).try_lock_arc().is_none());
+    assert!(client.answer_transition_lock(id).try_lock_arc().is_some());
     let expected = match replacement {
         Replacement::Registered => register_relayless_group_offer(&client).ringing_generation(),
         Replacement::Ended => {

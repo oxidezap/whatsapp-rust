@@ -20,28 +20,33 @@ use wacore::runtime::BoxFuture;
 use wacore::sync_marker::MaybeSend;
 use wacore::time::Instant;
 
-/// How far an entry's recorded access time may lag the real access before
-/// [`PortableCache::get`] renews it under the write lock, as a divisor of the
-/// TTI.
-///
-/// Renewal only exists to keep an in-use entry from idling out, so it does not
-/// have to be exact. Skipping it leaves the stamp at most `tti / this` behind,
-/// which can only expire an entry that much *early*, never keep an expired one
-/// alive. In exchange a hot key leaves the read path only at a window boundary
-/// rather than on every lookup, so a read-saturated cache no longer serialises
-/// behind a writer.
+/// [`PortableCache::get`] takes the write lock to renew a hot key at most
+/// once per `tti / TTI_RENEWAL_DIVISOR` window. A skipped renewal can expire
+/// an entry up to one window early but cannot keep an expired entry alive.
 const TTI_RENEWAL_DIVISOR: u32 = 16;
 
 /// Coordination entries may all be pinned. Bound each insertion's scan work
 /// rather than repeatedly walking the growing map without finding a victim.
 const GUARDED_EVICTION_PROBES: usize = 64;
+
+// Share duration arithmetic across all key and value types.
+#[inline(never)]
+fn elapsed(now: Instant, stamp: Instant, limit: Duration) -> bool {
+    now.saturating_duration_since(stamp) >= limit
+}
+
+#[inline(never)]
+fn renewal_due(now: Instant, stamp: Instant, tti: Duration) -> bool {
+    now.saturating_duration_since(stamp) >= tti / TTI_RENEWAL_DIVISOR
+}
+
 fn expiry_cutoff(now: Instant, duration: Option<Duration>) -> Option<Instant> {
     let duration = duration?;
     if duration.is_zero() {
         // Zero also expires stamps ahead of the clock because elapsed time saturates.
         return Some(Instant::ZERO + Duration::MAX);
     }
-    (now.saturating_duration_since(Instant::ZERO) >= duration).then(|| now - duration)
+    elapsed(now, Instant::ZERO, duration).then(|| now - duration)
 }
 
 /// One table slot: the key, its hash, and the entry fields inline.
@@ -464,9 +469,7 @@ impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
         // shared reference, and probed again with find_mut for the value.
         match table.find_entry(hash, |slot| &slot.key == key) {
             Ok(entry) => {
-                if ttl.is_some_and(|ttl| {
-                    now.saturating_duration_since(entry.get().inserted_at) >= ttl
-                }) {
+                if ttl.is_some_and(|ttl| elapsed(now, entry.get().inserted_at, ttl)) {
                     remove_occupied(entry, order);
                     None
                 } else {
@@ -519,7 +522,7 @@ impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
         let mut found = self.inner.iter().filter_map(|(key, entry)| {
             if self
                 .ttl
-                .is_some_and(|ttl| self.now.saturating_duration_since(entry.inserted_at) >= ttl)
+                .is_some_and(|ttl| elapsed(self.now, entry.inserted_at, ttl))
                 || !matches(key, &entry.value)
             {
                 None
@@ -1447,26 +1450,19 @@ where
     }
 
     fn is_expired(&self, entry: &Slot<K, V>, now: Instant) -> bool {
-        if let Some(ttl) = self.ttl
-            && now.saturating_duration_since(entry.inserted_at) >= ttl
-        {
-            return true;
-        }
-        if let Some(tti) = self.tti
-            && now.saturating_duration_since(entry.last_accessed_at) >= tti
-        {
-            return true;
-        }
-        false
+        self.ttl
+            .is_some_and(|ttl| elapsed(now, entry.inserted_at, ttl))
+            || self
+                .tti
+                .is_some_and(|tti| elapsed(now, entry.last_accessed_at, tti))
     }
 
     /// Whether `entry`'s access stamp has aged past [`TTI_RENEWAL_DIVISOR`]'s
     /// tolerance and is worth pushing forward under the write lock. A cache
     /// without TTI never renews.
     fn needs_tti_renewal(&self, entry: &Slot<K, V>, now: Instant) -> bool {
-        self.tti.is_some_and(|tti| {
-            now.saturating_duration_since(entry.last_accessed_at) >= tti / TTI_RENEWAL_DIVISOR
-        })
+        self.tti
+            .is_some_and(|tti| renewal_due(now, entry.last_accessed_at, tti))
     }
 
     pub fn get<Q>(&self, key: &Q) -> impl Future<Output = Option<V>>

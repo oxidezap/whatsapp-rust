@@ -1510,11 +1510,9 @@ pub trait ProtocolStore: Send + Sync {
         lid: &str,
     ) -> Result<LidPnMappingSnapshot> {
         let (by_phone, by_lid) =
-            futures::join!(self.get_pn_mapping(phone), self.get_lid_mapping(lid));
-        Ok(LidPnMappingSnapshot {
-            by_phone: by_phone?,
-            by_lid: by_lid?,
-        })
+            futures::future::try_join(self.get_pn_mapping(phone), self.get_lid_mapping(lid))
+                .await?;
+        Ok(LidPnMappingSnapshot { by_phone, by_lid })
     }
 
     /// Store or update a LID-PN mapping.

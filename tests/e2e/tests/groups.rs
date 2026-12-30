@@ -3,7 +3,6 @@ use log::info;
 use wacore::client::context::SendContextResolver;
 use wacore::types::events::Event;
 use whatsapp_rust::Jid;
-use whatsapp_rust::NodeFilter;
 use whatsapp_rust::features::{
     GroupCreateOptions, GroupParticipantOptions, MembershipApprovalMode,
 };
@@ -64,6 +63,7 @@ async fn test_group_create_send_message_and_add_member() -> anyhow::Result<()> {
     // w:gp2 add notification invalidates B's sender key cache
     client_b.wait_for_group_notification(10).await?;
     info!("B received w:gp2 notification for add");
+    client_a.wait_for_group_add(&group_jid, &client_c).await?;
 
     let text_2 = "Welcome C to the group!";
     let msg_id_2 = client_a
@@ -311,7 +311,7 @@ async fn test_group_cache_invalidation_on_add() -> anyhow::Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let mut client_a = TestClient::connect("e2e_grp_cache_a").await?;
-    let client_b = TestClient::connect("e2e_grp_cache_b").await?;
+    let mut client_b = TestClient::connect("e2e_grp_cache_b").await?;
     let mut client_c = TestClient::connect("e2e_grp_cache_c").await?;
 
     let jid_b = client_b.jid().await;
@@ -339,11 +339,6 @@ async fn test_group_cache_invalidation_on_add() -> anyhow::Result<()> {
 
     client_a.wait_for_group_text(&group_jid, text_1, 30).await?;
 
-    // Register a node waiter on B BEFORE the add, so no w:gp2 notification is missed.
-    let notification_waiter = client_b
-        .client
-        .wait_for_node(NodeFilter::tag("notification").attr("type", "w:gp2"));
-
     // A adds C — B should get a w:gp2 notification that invalidates its sender key cache
     let add_result = client_a
         .client
@@ -353,12 +348,7 @@ async fn test_group_cache_invalidation_on_add() -> anyhow::Result<()> {
     assert_eq!(add_result[0].status.as_deref(), Some("200"));
     info!("A added C to group");
 
-    // Wait for B to receive the w:gp2 add notification (invalidates B's sender key cache)
-    let _notification =
-        tokio::time::timeout(tokio::time::Duration::from_secs(10), notification_waiter)
-            .await
-            .map_err(|_| anyhow::anyhow!("Timed out waiting for w:gp2 notification on B"))?
-            .map_err(|_| anyhow::anyhow!("Notification waiter channel closed"))?;
+    client_b.wait_for_group_add(&group_jid, &client_c).await?;
     info!("B received w:gp2 notification for add");
 
     // B sends another message — C should receive it (proves cache was invalidated)
@@ -708,6 +698,8 @@ async fn test_per_device_sender_key_tracking() -> anyhow::Result<()> {
     // Drain group notification for B and C
     client_b.wait_for_group_notification(10).await?;
     client_c.wait_for_group_notification(10).await?;
+
+    client_a.wait_for_group_add(&group_jid, &client_c).await?;
 
     // A sends message after member change — SKDM must include C's devices now
     let text_4 = "Hello C, welcome!";

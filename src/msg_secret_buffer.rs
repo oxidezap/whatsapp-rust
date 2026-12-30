@@ -690,26 +690,16 @@ mod tests {
         );
     }
 
-    /// A buffered lookup allocates only the returned `Vec<u8>`; hashing and
-    /// comparing the three borrowed key components must remain allocation-free.
     #[tokio::test]
     async fn lookup_borrows_composite_key_without_allocating() {
         let buf = buffer().await;
         buf.queue_one(entry("g@g.us", "a@s.whatsapp.net", "M1", 0x11))
             .await;
 
-        // A miss would also be allocation-free, which would read as a pass for
-        // the wrong reason.
-        assert!(
-            buf.lookup("g@g.us", "a@s.whatsapp.net", "M1").is_some(),
-            "the queued secret must be buffered before measuring"
-        );
-
-        // The typed secret is inline; an owned lookup key would add one
-        // allocation per component every time.
-        let min_delta =
-            crate::test_alloc::min_allocs(1, || buf.lookup("g@g.us", "a@s.whatsapp.net", "M1"));
-        assert_eq!(min_delta, 0, "lookup must not allocate");
+        let (sample, hit) =
+            crate::test_alloc::heap_sample(|| buf.lookup("g@g.us", "a@s.whatsapp.net", "M1"));
+        assert!(hit.is_some(), "a cache miss would also allocate nothing");
+        assert_eq!(sample.allocations, 0, "lookup must not allocate");
 
         buf.wait_flushed().await;
     }

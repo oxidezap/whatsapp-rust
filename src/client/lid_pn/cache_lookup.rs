@@ -3,13 +3,14 @@ use super::{
     Client, Jid, LidPnEntry, LidPnMappingEntry, MigrationWork, RecordOutcome, mapping_to_entry,
 };
 use crate::client::NotificationScope;
-use crate::lid_pn_cache::{LidPnMutationGuard, PicturePhoneOwner, WarmPending};
+use crate::lid_pn_cache::{ContactMapping, LidPnMutationGuard, PicturePhoneOwner, WarmPending};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use wacore::store::error::{Result as StoreResult, StoreError};
 
 pub(crate) enum DurablePhoneMatch {
     Stored(LidPnMappingEntry),
     Live(Arc<str>),
+    RejectedHistorical,
     Missing,
     Unsettled,
 }
@@ -42,12 +43,23 @@ impl Client {
             })?;
         let (cached, prefer_durable) = match owner {
             PicturePhoneOwner::Cached {
-                lid, observed_at, ..
+                lid,
+                observed_at,
+                reverse_cached,
             } => {
                 let reverse = backend.get_lid_mapping(lid.as_ref()).await?;
                 match reverse.as_ref() {
                     Some(row) if row.phone_number != phone && row.updated_at > observed_at => {
                         (None, true)
+                    }
+                    _ if !reverse_cached
+                        && !reverse.as_ref().is_some_and(|row| {
+                            row.lid == lid.as_ref()
+                                && row.phone_number == phone
+                                && row.updated_at <= observed_at
+                        }) =>
+                    {
+                        return Ok(DurablePhoneMatch::Unsettled);
                     }
                     Some(row)
                         if row.phone_number == phone
@@ -71,14 +83,17 @@ impl Client {
                 }
                 (None, true)
             }
-            PicturePhoneOwner::Unsettled => return Ok(DurablePhoneMatch::Unsettled),
             PicturePhoneOwner::Durable => (None, true),
         };
-        if prefer_durable
-            && let Some(mapping) = mapping
-            && !cache.phone_alias_retired(&mapping).await?
-        {
-            return Ok(DurablePhoneMatch::Stored(mapping));
+        if prefer_durable && let Some(mapping) = mapping {
+            match cache.phone_restoration(&mapping).await? {
+                ContactMapping::Owner(entry) => return Ok(DurablePhoneMatch::Live(entry.lid)),
+                ContactMapping::Compatible => return Ok(DurablePhoneMatch::Stored(mapping)),
+                ContactMapping::Conflict => {}
+            }
+            if cached.is_none() && crate::lid_pn_cache::is_historical_mapping(&mapping) {
+                return Ok(DurablePhoneMatch::RejectedHistorical);
+            }
         }
         Ok(cached.map_or(DurablePhoneMatch::Missing, DurablePhoneMatch::Live))
     }
@@ -228,10 +243,21 @@ impl Client {
         }
         scope
             .run(self, async {
-                let alias = if jid.is_lid() {
-                    self.device_list_identity_alias(&jid).await
+                let (alias, recovered) = if jid.is_lid() {
+                    let alias = self.device_list_identity_alias(&jid).await;
+                    let recovered = self
+                        .lid_pn_cache
+                        .recovered_device_phone(&jid.user)
+                        .await
+                        .filter(|phone| {
+                            alias
+                                .as_ref()
+                                .is_none_or(|jid| jid.user.as_str() != phone.as_ref())
+                        })
+                        .map(|phone| Jid::pn(phone.as_ref()));
+                    (alias, recovered)
                 } else {
-                    None
+                    (None, None)
                 };
                 let guard = self.device_topology.lock_registry().await;
                 if !scope.is_current(self) || self.device_sync_account_and_revision() != binding {
@@ -239,7 +265,9 @@ impl Client {
                 }
                 // Stamp the notification before enqueueing so a group lookup
                 // that started earlier cannot publish a miss over it.
-                let subjects = std::iter::once(&jid).chain(alias.as_ref());
+                let subjects = std::iter::once(&jid)
+                    .chain(alias.as_ref())
+                    .chain(recovered.as_ref());
                 for contact in subjects.clone() {
                     self.forget_group_identity_miss(contact);
                 }
@@ -260,27 +288,36 @@ impl Client {
         binding: &(Option<Jid>, u64),
     ) -> Result<Option<Arc<str>>, ()> {
         let cache = &self.lid_pn_cache;
-        let admit = scope.run(
-            self,
-            wacore::runtime::timeout(&*self.runtime, Duration::from_secs(5), async {
-                loop {
-                    let snapshot = cache.await_picture_mapping_snapshot().await;
-                    let owner = self.read_durable_phone_hash_owner(phone).await?;
-                    let guard = cache.lock_mutation().await;
-                    if snapshot
-                        == (
-                            cache.mutation_generation(),
-                            cache.durable_mapping_generation(),
-                        )
-                    {
-                        return Ok::<_, StoreError>((guard, owner));
-                    }
-                    drop(guard);
-                    crate::lid_pn_cache::yield_once().await;
+        // A timeout or disconnect can abandon a read. Once admitted, the
+        // recovery worker must finish both local mapping writes under the guard.
+        let admission = async {
+            loop {
+                let snapshot = cache.await_picture_mapping_snapshot().await;
+                let owner = self
+                    .read_durable_phone_hash_owner(phone)
+                    .await
+                    .map_err(|_| ())?;
+                let guard = cache.lock_mutation().await;
+                if snapshot
+                    == (
+                        cache.mutation_generation(),
+                        cache.durable_mapping_generation(),
+                    )
+                {
+                    return Ok::<_, ()>((guard, owner));
                 }
-            }),
-        );
-        let (guard, owner) = admit.await.ok_or(())?.map_err(|_| ())?.map_err(|_| ())?;
+                drop(guard);
+                crate::lid_pn_cache::yield_once().await;
+            }
+        };
+        let (guard, owner) = scope
+            .run(
+                self,
+                wacore::runtime::timeout(&*self.runtime, Duration::from_secs(5), admission),
+            )
+            .await
+            .ok_or(())?
+            .map_err(|_| ())??;
         if !scope.is_current(self) || &self.device_sync_account_and_revision() != binding {
             return Err(());
         }
@@ -288,14 +325,14 @@ impl Client {
             DurablePhoneMatch::Stored(mut row) => {
                 row.created_at = row.updated_at;
                 let entry = mapping_to_entry(row);
-                cache.restore_guarded(&entry, &guard).await;
+                cache.restore_device_route(&entry, &guard).await;
                 cache
                     .forget_unresolved_phone(phone, &entry.lid, &guard)
                     .await;
                 entry.lid
             }
             DurablePhoneMatch::Live(lid) => lid,
-            DurablePhoneMatch::Missing => return Ok(None),
+            DurablePhoneMatch::Missing | DurablePhoneMatch::RejectedHistorical => return Ok(None),
             DurablePhoneMatch::Unsettled => return Err(()),
         };
         if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
@@ -327,22 +364,27 @@ impl Client {
         self.stage_durable_phone_owner(row, guard).await
     }
 
+    #[inline(never)]
     pub(super) async fn stage_durable_phone_owner(
         &self,
         mut row: LidPnMappingEntry,
         guard: &LidPnMutationGuard<'_>,
     ) -> RecordOutcome {
-        match self.lid_pn_cache.phone_alias_retired(&row).await {
-            Ok(true) => return RecordOutcome::Skipped,
+        let retry = match self.lid_pn_cache.phone_restoration(&row).await {
+            Ok(ContactMapping::Conflict) => return RecordOutcome::Skipped,
             Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
-            Ok(false) => {}
-        }
-        let retry = match self
-            .newer_confirmed_phone_entry(&row.lid, &row.phone_number, Some(&row))
-            .await
-        {
-            Ok(entry) => entry,
-            Err(error) => return RecordOutcome::Failed(error),
+            Ok(ContactMapping::Owner(entry)) => Some(entry),
+            Ok(ContactMapping::Compatible) if crate::lid_pn_cache::is_historical_mapping(&row) => {
+                self.restore_historical_route(row, guard).await;
+                return RecordOutcome::Skipped;
+            }
+            Ok(ContactMapping::Compatible) => match self
+                .newer_confirmed_phone_entry(&row.lid, &row.phone_number, Some(&row))
+                .await
+            {
+                Ok(entry) => entry,
+                Err(error) => return RecordOutcome::Failed(error),
+            },
         };
         let (entry, work) = if let Some(live) = retry {
             self.lid_pn_cache.add_guarded(&live, guard).await;
@@ -357,6 +399,21 @@ impl Client {
             .set_migration_pending(&entry.phone_number, &entry.lid, true)
             .await;
         RecordOutcome::Written { entry, work }
+    }
+
+    // A promoted alias can select an existing LID session, as at startup,
+    // but cannot authorize moving a phone's device roster.
+    pub(crate) async fn restore_historical_route(
+        &self,
+        mut row: LidPnMappingEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        row.created_at = row.updated_at;
+        let entry = mapping_to_entry(row);
+        self.lid_pn_cache.restore_guarded(&entry, guard).await;
+        self.lid_pn_cache
+            .mark_persisted(&entry.phone_number, &entry.lid)
+            .await;
     }
 
     pub(super) async fn newer_confirmed_phone_entry(
@@ -451,7 +508,15 @@ impl Client {
                 _ => return Ok(None),
             }
         }
-        if self.lid_pn_cache.phone_alias_retired(&mapping).await? {
+        let rejected = match owner {
+            Some(true) => match self.lid_pn_cache.phone_restoration(&mapping).await? {
+                ContactMapping::Owner(entry) => return Ok(Some(entry)),
+                ContactMapping::Conflict => true,
+                ContactMapping::Compatible => false,
+            },
+            _ => self.lid_pn_cache.phone_alias_retired(&mapping).await?,
+        };
+        if rejected {
             return Ok(if is_lid {
                 self.lid_pn_cache.reciprocal_retained_mapping(user).await
             } else {

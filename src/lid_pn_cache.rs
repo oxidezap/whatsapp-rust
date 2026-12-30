@@ -11,6 +11,12 @@ pub(crate) use implementation::{
 
 pub use wacore::types::{LearningSource, LidPnEntry};
 
+pub(crate) enum ContactMapping {
+    Conflict,
+    Compatible,
+    Owner(LidPnEntry),
+}
+
 pub(crate) fn is_stale_source(source: LearningSource) -> bool {
     matches!(
         source,
@@ -20,6 +26,12 @@ pub(crate) fn is_stale_source(source: LearningSource) -> bool {
 
 pub(crate) fn is_ranked_historical_alias(source: LearningSource, rank: i64) -> bool {
     rank < 0 && is_stale_source(source)
+}
+
+/// A reverse-only alias can win the phone index when the old owner moves.
+/// Index order alone cannot confirm it for picture delivery or device migration.
+pub(crate) fn is_historical_mapping(row: &wacore::store::traits::LidPnMappingEntry) -> bool {
+    is_ranked_historical_alias(LearningSource::parse(&row.learning_source), row.updated_at)
 }
 
 pub(crate) fn is_live_phone_authority(source: LearningSource) -> bool {

@@ -1,5 +1,84 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn retry_alias_rechecks_after_a_transient_marker_error() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use crate::test_utils::{
+        MappingReadFault, create_iq_test_client_with_runtime_and_config, wait_for_lid_pn_startup,
+    };
+    let store = Arc::new(MappingReadFault::default());
+    let config = CacheConfig::default()
+        .with_cache_stores(CacheStores::default().with_lid_pn_cache(store.clone()));
+    let (client, _) = create_iq_test_client_with_runtime_and_config(
+        Arc::new(wacore::store::InMemoryBackend::new()),
+        Arc::new(crate::TokioRuntime),
+        config,
+    )
+    .await;
+    wait_for_lid_pn_startup(&client).await;
+    let alias = RetryAlias {
+        pn: "12025550101".into(),
+        lid: "100000000000101".into(),
+    };
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+            lid: alias.lid.to_string(),
+            phone_number: alias.pn.to_string(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        })
+        .await
+        .unwrap();
+    store.fail_reads("lid_pn_by_pn", Some("retired:12025550101:100000000000101"));
+    let group = Jid::group("120363000000000001");
+    client
+        .get_group_cache()
+        .insert(
+            group.clone(),
+            Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                vec![Jid::pn(alias.pn.as_str())],
+                wacore::types::message::AddressingMode::Pn,
+            )),
+        )
+        .await;
+    let snapshot = client.groups().retry_roster(&group).await.unwrap();
+    let attempt = async || {
+        let guard = client.lock_group_metadata(&group).await;
+        alias::admit(
+            &client,
+            &group,
+            Some(&alias),
+            &snapshot,
+            guard,
+            std::future::ready(Ok(())),
+        )
+        .await
+    };
+    let mut check = std::pin::pin!(attempt());
+    assert!(futures::poll!(check.as_mut()).is_pending());
+    assert!(client.lid_pn_cache.try_lock_mutation().is_some());
+    assert!(client.try_group_distribution_lock(&group).await.is_some());
+    store.resume_reads();
+    assert!(check.await.is_ok());
+    store.fail_reads("lid_pn_by_pn", Some("retired:12025550101:100000000000101"));
+    assert!(matches!(attempt().await, Err(SendError::Store(_))));
+    assert!(client.lid_pn_cache.try_lock_mutation().is_some());
+    let mut changed = std::pin::pin!(attempt());
+    assert!(futures::poll!(changed.as_mut()).is_pending());
+    let guard = client.lock_group_metadata(&group).await;
+    client
+        .get_group_cache()
+        .try_invalidate(&group)
+        .await
+        .unwrap();
+    drop(guard);
+    store.resume_reads();
+    assert!(changed.await.is_err());
+}
+
 #[test]
 fn group_history_retry_audience_requires_opt_in() {
     let opted: Jid = "10001@s.whatsapp.net".parse().unwrap();

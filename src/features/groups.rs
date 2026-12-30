@@ -5978,7 +5978,7 @@ impl<'a> Groups<'a> {
             }
         }
         client_arc
-            .learn_lid_pn_mappings_batch(batch, crate::lid_pn_cache::LearningSource::Other, false)
+            .learn_lid_pn_mappings_batch(batch, crate::lid_pn_cache::LearningSource::Other)
             .await;
     }
 

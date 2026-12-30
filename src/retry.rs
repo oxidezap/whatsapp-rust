@@ -176,6 +176,8 @@ pub(crate) use wacore::types::jid::same_user_device;
 
 #[cfg(test)]
 mod account_tests;
+mod alias;
+pub(crate) use alias::RetryAlias;
 mod sender_key;
 
 #[cfg(test)]
@@ -851,40 +853,6 @@ impl RetryAudience {
             Self::Own => None,
             Self::Member { index, .. } => Some(*index),
         }
-    }
-}
-
-pub(crate) struct RetryAlias {
-    pub(crate) pn: wacore_binary::CompactString,
-    pub(crate) lid: wacore_binary::CompactString,
-}
-
-impl RetryAlias {
-    pub(crate) fn agrees_with(&self, roster: &wacore::client::context::GroupRoutingInfo) -> bool {
-        roster
-            .phone_jid_for_lid_user(&self.lid)
-            .is_none_or(|pn| pn.is_pn() && pn.user == self.pn)
-            && roster
-                .lid_user_for_phone_user(&self.pn)
-                .is_none_or(|lid| lid == self.lid)
-    }
-
-    pub(crate) fn confirmed_by(&self, roster: &wacore::client::context::GroupRoutingInfo) -> bool {
-        self.agrees_with(roster)
-            && (roster.addressing_mode == wacore::types::message::AddressingMode::Pn
-                || roster.phone_jid_for_lid_user(&self.lid).is_some())
-    }
-
-    async fn validate<'a>(
-        &self,
-        client: &'a Client,
-    ) -> Option<crate::lid_pn_cache::LidPnMutationGuard<'a>> {
-        let guard = client.lid_pn_cache.lock_mutation().await;
-        client
-            .mapping_pair_is_current_guarded(&self.pn, &self.lid, true, &guard)
-            .await
-            .ok()?
-            .then_some(guard)
     }
 }
 
@@ -4061,13 +4029,13 @@ impl Client {
     pub(crate) async fn retransmit_dm_repair_prepared(
         &self,
         request: PreparedRetransmission,
-        upgrade: Option<&crate::send::DmRepairUpgrade>,
+        fence: Option<crate::send::DmRepairFence<'_>>,
     ) -> Result<(), SendError> {
         let generation = self
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
         let deferred = self
-            .retransmit_message_prepared_inner(request, generation, upgrade)
+            .retransmit_message_prepared_inner(request, generation, fence)
             .await?;
         debug_assert!(deferred.is_none());
         Ok(())
@@ -4080,7 +4048,7 @@ impl Client {
         &self,
         request: PreparedRetransmission,
         retry_generation: u64,
-        dm_repair_upgrade: Option<&crate::send::DmRepairUpgrade>,
+        dm_repair: Option<crate::send::DmRepairFence<'_>>,
     ) -> Result<Option<Box<PreparedRetransmission>>, SendError> {
         let mut group_info = None;
         let mut admission_snapshot = None;
@@ -4416,7 +4384,7 @@ impl Client {
                 .await;
             (account, session, false)
         };
-        if dm_repair_upgrade.is_some_and(|proof| !proof.identity_is_current(self)) {
+        if dm_repair.is_some_and(|proof| !proof.is_current(self)) {
             return Ok(None);
         }
         let mut store_adapter = self.signal_adapter();
@@ -4501,7 +4469,7 @@ impl Client {
         drop(session_guard);
         drop(account_guard);
         let confirmation = self.confirm_signal_state_pre_wire(None).await?;
-        if dm_repair_upgrade.is_some_and(|proof| !proof.identity_is_current(self)) {
+        if dm_repair.is_some_and(|proof| !proof.is_current(self)) {
             return Ok(None);
         }
         let observer = if let Some(provenance) = history_provenance {
@@ -4538,7 +4506,7 @@ impl Client {
                 ))
             })
         } else {
-            None
+            crate::send::DmRepairFence::observer(self, dm_repair).await?
         };
         drop(group_info);
         if let Some(expected) = admission_snapshot.as_ref() {
@@ -4563,46 +4531,22 @@ impl Client {
                 self.marshal_checked_node(stanza.confirm(confirmation).into_payload())?;
             // Admission commits the frame. A stalled transport must not keep
             // membership changes waiting after the queue has taken ownership.
-            let enqueue = socket.enqueue_send(plaintext.into());
-            futures::pin_mut!(enqueue);
-            let mut validation = None;
-            let receiver = {
-                let mut roster = std::pin::pin!(guard.matches_retry_snapshot(expected));
-                let admission = std::future::poll_fn(|cx| {
-                    use std::future::Future;
-                    use std::task::Poll;
-                    // A pending roster read or enqueue drops this guard. Each
-                    // subsequent poll must validate the mapping again.
-                    let _mutation = if let Some(alias) = &alias_check {
-                        let check =
-                            validation.get_or_insert_with(|| Box::pin(alias.validate(self)));
-                        let Some(lock) = std::task::ready!(check.as_mut().poll(cx)) else {
-                            return Poll::Ready(None);
-                        };
-                        check.as_mut().set(alias.validate(self));
-                        Some(lock)
-                    } else {
-                        None
-                    };
-                    // The group lane orders removals, but TTL or capacity eviction
-                    // can still occur during marshalling or a capacity wait.
-                    if !std::task::ready!(roster.as_mut().poll(cx)) {
-                        return Poll::Ready(None);
-                    }
-                    roster.as_mut().set(guard.matches_retry_snapshot(expected));
-                    enqueue.as_mut().poll(cx).map(Some)
-                });
-                wacore::runtime::timeout(
-                    &*self.runtime,
-                    crate::send::OWNED_MARKING_WAIT,
-                    scope.run(self, admission),
-                )
-                .await
-                .map_err(|_| RetryPrepareError::GroupRetryQueueTimeout)?
-                .flatten()
-                .ok_or(RetryPrepareError::GroupRecipientUnauthorized)??
-            };
-            drop(guard);
+            let admission = alias::admit(
+                self,
+                &chat,
+                alias_check.as_ref(),
+                expected,
+                guard,
+                socket.enqueue_send(plaintext.into()),
+            );
+            let receiver = wacore::runtime::timeout(
+                &*self.runtime,
+                crate::send::OWNED_MARKING_WAIT,
+                scope.run(self, admission),
+            )
+            .await
+            .map_err(|_| RetryPrepareError::GroupRetryQueueTimeout)?
+            .ok_or(RetryPrepareError::GroupRecipientUnauthorized)??;
             drop(admission_snapshot);
             crate::socket::NoiseSocket::await_send(receiver).await?;
             return Ok(None);

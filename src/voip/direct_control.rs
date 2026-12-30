@@ -285,7 +285,7 @@ async fn terminate_abandoned_locked(
     creator: &Jid,
     epoch: u64,
     owner: Abandoned<'_>,
-    lane: async_lock::MutexGuardArc<()>,
+    mut lane: async_lock::MutexGuardArc<()>,
 ) {
     use wacore::voip_control::registry::GroupLeaveAdmission;
     let state = host.call_state();
@@ -316,7 +316,18 @@ async fn terminate_abandoned_locked(
                 None
             }
         };
-        match registry.claim_group_leave(call_id, generation) {
+        // Until the ACK identifies a link join it could own this ID. Never wait
+        // for its publication while holding the very transition it needs.
+        let Some(join) = state.pending_call_link_join_lane.try_lock() else {
+            let transition = Arc::clone(async_lock::MutexGuardArc::source(&lane));
+            drop(lane);
+            drop(state.pending_call_link_join_lane.lock().await);
+            lane = transition.lock_arc().await;
+            continue;
+        };
+        let admission = registry.claim_group_leave(call_id, generation);
+        drop(join);
+        match admission {
             GroupLeaveAdmission::Reserved(token) => break token,
             GroupLeaveAdmission::Superseded => return,
             GroupLeaveAdmission::Wait(space) => {
@@ -341,12 +352,19 @@ async fn terminate_abandoned_locked(
                         }
                         ended
                     }
-                    Abandoned::Unregistered => {
-                        space.await;
-                        continue;
-                    }
+                    Abandoned::Unregistered => registry.listen_registration(),
                 };
-                futures::future::select(space, changed).await;
+                let registration =
+                    matches!(owner, Abandoned::Lobby(_)).then(|| registry.listen_registration());
+                let transition = Arc::clone(async_lock::MutexGuardArc::source(&lane));
+                drop(lane);
+                let waiting = futures::future::select(space, changed);
+                if let Some(registration) = registration {
+                    futures::future::select(waiting, registration).await;
+                } else {
+                    waiting.await;
+                }
+                lane = transition.lock_arc().await;
             }
         }
     };

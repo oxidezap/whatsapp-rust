@@ -1,37 +1,125 @@
+use super::owner::alias_cache_read_error;
+use super::retirement::RetirementQuery;
 use super::*;
+use wacore::store::error::Result as StoreResult;
+
+enum PhoneLookup<'a> {
+    Confirm(&'a str),
+    Check(Option<&'a str>),
+}
 
 impl LidPnCache {
-    pub(crate) async fn retired_phone_owner(&self, phone: &str) -> Option<Arc<str>> {
-        self.retired_phone_evidence(phone).await.map(|(lid, _)| lid)
+    pub(crate) fn phone_is_suppressed(&self, phone: &str) -> bool {
+        self.pn_to_entry.is_key_suppressed(phone)
     }
 
-    pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> bool {
-        self.retired_phone_owner(phone).await.as_deref() == Some(lid)
+    pub(crate) async fn phone_routing_evidence(
+        &self,
+        phone: &str,
+        lid: &str,
+    ) -> StoreResult<(Option<LidPnEntry>, Option<(Arc<str>, i64)>)> {
+        let (active, retired) = self
+            .phone_evidence(phone, PhoneLookup::Confirm(lid))
+            .await?;
+        Ok((active.map(|entry| entry.to_entry()), retired))
     }
 
-    pub(super) async fn retired_phone_evidence(&self, phone: &str) -> Option<(Arc<str>, i64)> {
-        match self.pn_to_entry.get(phone).await {
-            Some(entry) => entry
-                .is_retired_phone_observation()
-                .then(|| (entry.lid.clone(), entry.created_at)),
-            None => self.retired_phone_route(phone).await,
+    #[inline(never)]
+    pub(crate) async fn get_pair_entries_checked(
+        &self,
+        phone: &str,
+        lid: &str,
+    ) -> CacheResult<(Option<LidPnEntry>, Option<Arc<str>>, Option<i64>)> {
+        let (forward, reverse) = futures::future::try_join(
+            self.pn_to_entry.get_checked(phone),
+            self.get_phone_number_checked(lid),
+        )
+        .await?;
+        let forward = match forward {
+            Some(row) => Some(row),
+            None => {
+                self.retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
+                    .await?
+            }
+        };
+        if let Some(entry) = &forward
+            && entry.is_retired_phone_observation()
+        {
+            let mut historical = entry.to_entry();
+            historical.created_at = entry.last_active().unwrap_or(entry.created_at);
+            return Ok((Some(historical), reverse, Some(entry.created_at)));
         }
+        Ok((forward.map(|entry| entry.to_entry()), reverse, None))
     }
 
-    pub(in super::super) async fn retired_phone_route(
-        &self,
-        phone: &str,
-    ) -> Option<(Arc<str>, i64)> {
-        self.retired_route_entry(phone)
-            .await
-            .map(|row| (row.lid.clone(), row.created_at))
+    pub(crate) async fn retired_phone_owner(&self, phone: &str) -> Option<Arc<str>> {
+        self.retired_phone_owner_checked(phone).await.ok().flatten()
     }
 
-    pub(in super::super) async fn retired_route_entry(
+    pub(crate) async fn retired_phone_owner_checked(
         &self,
         phone: &str,
-    ) -> Option<Arc<CachedMapping>> {
-        if !self.has_custom_store() {
+    ) -> StoreResult<Option<Arc<str>>> {
+        Ok(self
+            .retired_phone_evidence(phone, None)
+            .await?
+            .map(|(lid, _)| lid))
+    }
+
+    pub(crate) async fn is_retired_phone_pair(&self, phone: &str, lid: &str) -> StoreResult<bool> {
+        Ok(self
+            .retired_phone_evidence(phone, Some(lid))
+            .await?
+            .is_some_and(|(owner, _)| owner.as_ref() == lid))
+    }
+
+    pub(super) async fn retired_phone_evidence(
+        &self,
+        phone: &str,
+        lid: Option<&str>,
+    ) -> StoreResult<Option<(Arc<str>, i64)>> {
+        Ok(self.phone_evidence(phone, PhoneLookup::Check(lid)).await?.1)
+    }
+
+    async fn phone_evidence(
+        &self,
+        phone: &str,
+        lookup: PhoneLookup<'_>,
+    ) -> StoreResult<(Option<Arc<CachedMapping>>, Option<(Arc<str>, i64)>)> {
+        // A fresh confirmation can replace suppressed bytes. Other callers
+        // must still see a failed read until that write succeeds.
+        let (lid, suppressed) = match lookup {
+            PhoneLookup::Confirm(lid) => (Some(lid), self.phone_is_suppressed(phone)),
+            PhoneLookup::Check(lid) => (lid, false),
+        };
+        let entry = if suppressed {
+            None
+        } else {
+            self.phone_entry_checked(phone)
+                .await
+                .map_err(alias_cache_read_error)?
+        };
+        // Another LID can own this number while the requested pair still
+        // has a higher retirement rank. A fresh claim must outrank both.
+        let retired = match entry.as_deref() {
+            Some(row) if lid.is_none_or(|id| row.lid.as_ref() == id) => retirement(row),
+            _ => self
+                .retained_retirement(phone, RetirementQuery::Ownership(lid))
+                .await
+                .map_err(alias_cache_read_error)?
+                .as_deref()
+                .and_then(retirement),
+        };
+        Ok((
+            entry.filter(|row| !row.is_retired_phone_observation()),
+            retired,
+        ))
+    }
+
+    // An idle or bounded direction can disappear before the device hash.
+    // Only an exact phone match is evidence, never the hash itself.
+    pub(super) async fn device_phone_entry(&self, phone: &str) -> Option<Arc<CachedMapping>> {
+        if self.is_unbounded_local() {
             return None;
         }
         let entry = self
@@ -39,17 +127,45 @@ impl LidPnCache {
             .get(&contact_hash_key(phone))
             .await?;
         match entry.device()? {
-            DeviceRoute::Phone(row)
-                if row.phone_number.as_ref() == phone && row.is_retired_phone_observation() =>
-            {
-                Some(row.clone())
-            }
+            DeviceRoute::Phone(row) if row.phone_number.as_ref() == phone => Some(row.clone()),
             _ => None,
         }
     }
 
     pub(super) async fn retire_forward_confirmation(&self, current: &CachedMapping, phone: &str) {
-        if let Some(previous) = self.pn_to_entry.get(phone).await
+        let previous = match self.pn_to_entry.get_checked(phone).await {
+            Ok(Some(row)) => Some(row),
+            Ok(None) => self.device_phone_entry(phone).await,
+            Err(_) => {
+                // We cannot replace an unreadable row that might belong to another
+                // LID. Keep the exclusion under a separate key with the same TTL.
+                let _change = self.mapping_writes.changing([phone]);
+                let previous = self
+                    .device_phone_entry(phone)
+                    .await
+                    .filter(|row| row.lid == current.lid && row.created_at <= current.created_at);
+                let retired = Arc::new(CachedMapping::new(
+                    LidPnEntry::with_timestamp(
+                        current.lid.clone(),
+                        phone,
+                        current.created_at,
+                        current.learning_source,
+                    ),
+                    super::super::FLAG_RETIRED_PHONE_OBSERVATION,
+                    None,
+                    previous.as_deref(),
+                ));
+                if previous.is_some() {
+                    self.remember_hydrated_phone(&retired).await;
+                }
+                self.save_retirement(retired).await;
+                if let Some(topology) = self.topology.get() {
+                    topology.record([phone]);
+                }
+                return;
+            }
+        };
+        if let Some(previous) = previous
             && previous.lid == current.lid
             && !previous.is_retired_phone_observation()
             && previous.created_at <= current.created_at
@@ -78,6 +194,7 @@ impl LidPnCache {
                 && self.pn_to_entry.try_invalidate(phone).await.is_err()
             {
                 self.pn_to_entry.suppress_key(phone);
+                self.save_retirement(retired.clone()).await;
             }
             self.remember_hydrated_phone(&retired).await;
             if let Some(topology) = self.topology.get() {
@@ -99,7 +216,7 @@ impl LidPnCache {
         .await;
     }
 
-    async fn remember_device_route(&self, key: u32, route: DeviceRoute) {
+    pub(super) async fn remember_device_route(&self, key: u32, route: DeviceRoute) {
         let existing = self.contact_hash_to_lid.get(&key).await;
         if let DeviceRoute::Phone(mapping) = &route
             && mapping.is_retired_phone_observation()
@@ -211,6 +328,7 @@ impl LidPnCache {
         hash: [u8; 3],
         lid: &str,
         phone: Option<&str>,
+        rejected: &[String],
     ) -> bool {
         let Some(ContactHashEntry::Picture(details)) =
             self.contact_hash_to_lid.get(&pack_contact_hash(hash)).await
@@ -221,14 +339,16 @@ impl LidPnCache {
             .first
             .iter()
             .chain(details.others.iter().flat_map(|other| other.iter()))
-            .filter(|binding| {
-                binding
-                    .phone_witness()
-                    .is_none_or(|witness| witness.is_current())
-            })
+            .filter(|binding| binding.survives(rejected))
             .all(|binding| match binding.phone() {
                 Some(alias) => Some(alias) == phone,
                 None => binding.lid.as_ref() == lid,
             })
     }
+}
+
+fn retirement(entry: &CachedMapping) -> Option<(Arc<str>, i64)> {
+    entry
+        .is_retired_phone_observation()
+        .then(|| (entry.lid.clone(), entry.created_at))
 }

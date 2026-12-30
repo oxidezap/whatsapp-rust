@@ -1,6 +1,4 @@
-use super::{
-    CachedMapping, LearningSource, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite,
-};
+use super::{CachedMapping, LidPnCache, LidPnEntry, LidPnMutationGuard, MappingWrite};
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -12,6 +10,7 @@ mod notification_tests;
 mod owner;
 mod phone_witness;
 mod publication;
+mod retirement;
 pub(super) use phone_witness::PhoneWitnesses;
 use phone_witness::{LivePhoneObservation, PhoneWitness};
 
@@ -38,6 +37,15 @@ enum ContactAlias {
 }
 
 impl ContactHashBinding {
+    fn survives(&self, rejected: &[String]) -> bool {
+        self.phone_witness().is_none_or(|witness| {
+            witness.is_current()
+                && rejected
+                    .binary_search_by(|phone| phone.as_str().cmp(&witness.phone))
+                    .is_err()
+        })
+    }
+
     fn phone_witness(&self) -> Option<&Arc<PhoneWitness>> {
         match &self.alias {
             ContactAlias::Lid(_) => None,
@@ -191,14 +199,7 @@ impl ContactHashDetails {
             .first
             .iter()
             .chain(self.others.iter().flat_map(|others| others.iter()))
-            .filter(|binding| {
-                binding.phone_witness().is_none_or(|witness| {
-                    witness.is_current()
-                        && !rejected
-                            .iter()
-                            .any(|phone| phone.as_str() == witness.phone.as_ref())
-                })
-            });
+            .filter(|binding| binding.survives(rejected));
         let Some(first) = live.next() else {
             return Ok(None);
         };
@@ -273,10 +274,9 @@ pub(crate) enum PicturePhoneOwner {
     Cached {
         lid: Arc<str>,
         observed_at: i64,
-        source: LearningSource,
+        reverse_cached: bool,
     },
     Contradicted(Arc<str>),
-    Unsettled,
 }
 
 pub(crate) struct PictureHashCandidate {
@@ -380,7 +380,10 @@ impl LidPnCache {
             .unwrap_or_else(|error| error.into_inner());
         let aux = slot.as_mut()?;
         let startup = aux.startup.take();
-        if aux.picture.is_none() && aux.unresolved_device_phones.is_none() {
+        if aux.picture.is_none()
+            && aux.unresolved_device_phones.is_none()
+            && aux.host_runtime.is_none()
+        {
             *slot = None;
         }
         startup.map(|writes| *writes)
@@ -441,25 +444,6 @@ impl LidPnCache {
                 .witnesses
                 .correction_time_for(&entry.lid, &entry.phone_number)
         })
-    }
-
-    pub(crate) async fn contact_mapping_conflicts(
-        &self,
-        lid: &str,
-        phone: &str,
-    ) -> CacheResult<bool> {
-        let (by_lid, by_phone) = futures::try_join!(
-            self.lid_to_entry.get_checked(lid),
-            self.pn_to_entry.get_checked(phone),
-        )?;
-        Ok(
-            by_lid.is_some_and(|entry| entry.phone_number.as_ref() != phone)
-                || by_phone.is_some_and(|entry| {
-                    entry.lid.as_ref() != lid && !entry.is_retired_phone_observation()
-                })
-                || self.retained_phone_conflicts(lid, phone)
-                || self.retained_phone_owner_conflicts(lid, phone),
-        )
     }
 
     /// Keep a phone observation alive with its hash entry, independently of
@@ -539,7 +523,12 @@ impl LidPnCache {
             .await;
         let picture = self.picture_state_if_initialized();
         let unresolved = self.unresolved_device_phones();
-        if picture.is_some() || unresolved.is_some() {
+        if self
+            .mapping_aux
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+        {
             stats.bytes += size_of::<super::MappingAux>() as u64;
         }
         if let Some(state) = picture {
@@ -591,7 +580,7 @@ impl LidPnCache {
                 phone,
                 at.map(|at| LivePhoneObservation {
                     at,
-                    source: LearningSource::Usync,
+                    source: super::LearningSource::Usync,
                 }),
             )
         });
@@ -729,22 +718,20 @@ impl LidPnCache {
             })
     }
 
-    pub(crate) async fn surviving_picture_candidate(
+    pub(crate) async fn picture_match_excluding(
         &self,
         hash: [u8; 3],
         rejected: &[String],
-    ) -> Option<PictureHashCandidate> {
-        let ContactHashEntry::Picture(details) = self
-            .contact_hash_to_lid
-            .get(&pack_contact_hash(hash))
-            .await?
-        else {
-            return None;
-        };
-        match details.unverified_match(rejected) {
-            PictureHashMatch::Candidate(hint) => Some(hint),
-            _ => None,
+    ) -> PictureHashMatch {
+        if rejected.is_empty() {
+            return self.picture_hash_match(hash).await;
         }
+        let Some(ContactHashEntry::Picture(details)) =
+            self.contact_hash_to_lid.get(&pack_contact_hash(hash)).await
+        else {
+            return PictureHashMatch::Missing;
+        };
+        details.unverified_match(rejected)
     }
 
     pub(crate) async fn mark_picture_hash_checked(

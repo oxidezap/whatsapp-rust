@@ -25,17 +25,6 @@ pub(crate) use contact_hash::{PictureHashCandidate, PictureHashMatch, PicturePho
 const NS_LID: &str = "lid_pn_by_lid";
 const NS_PN: &str = "lid_pn_by_pn";
 
-fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
-    let prefix = b"pending:";
-    let total = prefix.len() + phone.len();
-    if total > buf.len() {
-        return Cow::Owned(format!("pending:{phone}"));
-    }
-    buf[..prefix.len()].copy_from_slice(prefix);
-    buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
-    Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
-}
-
 const STATE_UNPERSISTED: u8 = 0;
 const STATE_PERSISTED: u8 = FLAG_PERSISTED;
 const STATE_REGISTRY_PENDING: u8 = FLAG_PERSISTED | FLAG_REGISTRY_PENDING;
@@ -86,13 +75,14 @@ struct PersistedValue {
 }
 
 mod mapping;
-use mapping::{CachedMapping, MappingData};
+use mapping::{CachedMapping, MappingData, MappingWrite, pending_marker_key, same_entry};
 
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
 const FLAG_REGISTRY_PENDING: u8 = 4;
 const FLAG_LIVE_PHONE_OBSERVATION: u8 = 8;
 const FLAG_RETIRED_PHONE_OBSERVATION: u8 = 16;
+const FLAG_REVERSE_OWNER: u8 = 32;
 
 impl CachedMapping {
     fn is_retired_phone_observation(&self) -> bool {
@@ -332,6 +322,7 @@ struct StartupWrites {
 
 #[derive(Default)]
 struct MappingAux {
+    host_runtime: Option<Arc<dyn wacore::runtime::Runtime>>,
     startup: Option<Box<StartupWrites>>,
     picture: Option<Arc<PictureMappingState>>,
     unresolved_device_phones: Option<Arc<Cache<u32, Arc<str>>>>,
@@ -343,26 +334,6 @@ impl Drop for LidPnWarmUpGuard<'_> {
     fn drop(&mut self) {
         drop(self.0.take_startup_writes());
     }
-}
-
-fn same_entry(left: &CachedMapping, right: &CachedMapping) -> bool {
-    left.lid == right.lid
-        && left.phone_number == right.phone_number
-        && left.created_at == right.created_at
-        && left.learning_source == right.learning_source
-}
-
-enum MappingWrite {
-    Live,
-    RestoreOwner,
-    RestoreObservation,
-    RestoreReverse,
-    Replay,
-    WarmUp {
-        preserve_lid: bool,
-        live_pn_created_at: Option<i64>,
-        owner: bool,
-    },
 }
 
 impl Default for LidPnCache {
@@ -379,7 +350,8 @@ impl LidPnCache {
     }
 
     /// Create a cache with custom configuration; `store` backs both maps
-    /// when present, otherwise they are in-process.
+    /// when present, otherwise they are in-process. For host stores that can yield,
+    /// use [Self::with_config_on] to give retirement operations a deadline.
     pub fn with_config(
         config: &CacheEntryConfig,
         store: Option<Arc<dyn wacore::store::CacheStore>>,
@@ -417,12 +389,14 @@ impl LidPnCache {
         }
     }
 
-    pub(crate) fn with_config_on(
+    /// Use the supplied runtime for expiration and bounded host retirement I/O.
+    pub fn with_config_on(
         config: &CacheEntryConfig,
         store: Option<Arc<dyn wacore::store::CacheStore>>,
         runtime: &Arc<dyn wacore::runtime::Runtime>,
     ) -> Self {
         let mut this = Self::with_config(config, store);
+        this.attach_host_runtime(runtime);
         this.lid_to_entry = this.lid_to_entry.on_runtime(runtime);
         this.pn_to_entry = this.pn_to_entry.on_runtime(runtime);
         this.persisted = this.persisted.map(|cache| cache.on_runtime(runtime));
@@ -636,10 +610,8 @@ impl LidPnCache {
     /// The cache holds `Arc<CachedMapping>`; return the LID user as an (inline for
     /// typical ~15-digit LIDs) `CompactString` instead of deep-cloning a `String`.
     pub async fn get_current_lid(&self, phone: &str) -> Option<CompactString> {
-        self.pn_to_entry
-            .get(phone)
+        self.current_phone_entry(phone)
             .await
-            .filter(|entry| !entry.is_retired_phone_observation())
             .map(|e| CompactString::from(&*e.lid))
     }
 
@@ -663,11 +635,7 @@ impl LidPnCache {
         &self,
         phone: &str,
     ) -> Option<(CompactString, bool, bool)> {
-        let entry = self
-            .pn_to_entry
-            .get(phone)
-            .await
-            .filter(|entry| !entry.is_retired_phone_observation())?;
+        let entry = self.current_phone_entry(phone).await?;
         let (persisted, value_pending) = match &self.persisted {
             Some(cache) => cache.get(phone).await.map_or((false, false), |stored| {
                 let matches = stored.lid.as_ref() == &*entry.lid;
@@ -908,48 +876,9 @@ impl LidPnCache {
 
     /// Get the full entry for a phone number.
     pub async fn get_entry_by_phone(&self, phone: &str) -> Option<LidPnEntry> {
-        self.pn_to_entry
-            .get(phone)
+        self.current_phone_entry(phone)
             .await
-            .filter(|entry| !entry.is_retired_phone_observation())
             .map(|entry| entry.to_entry())
-    }
-
-    pub(crate) async fn phone_routing_evidence(
-        &self,
-        phone: &str,
-    ) -> (Option<LidPnEntry>, Option<(Arc<str>, i64)>) {
-        match self.pn_to_entry.get(phone).await {
-            Some(entry) if entry.is_retired_phone_observation() => {
-                (None, Some((entry.lid.clone(), entry.created_at)))
-            }
-            Some(entry) => (Some(entry.to_entry()), None),
-            None => (None, self.retired_phone_route(phone).await),
-        }
-    }
-
-    #[inline(never)]
-    pub(crate) async fn get_pair_entries_checked(
-        &self,
-        phone: &str,
-        lid: &str,
-    ) -> crate::cache_store::CacheResult<(Option<LidPnEntry>, Option<Arc<str>>, Option<i64>)> {
-        let (forward, reverse) = futures::try_join!(
-            self.pn_to_entry.get_checked(phone),
-            self.get_phone_number_checked(lid),
-        )?;
-        let forward = match forward {
-            Some(row) => Some(row),
-            None => self.retired_route_entry(phone).await,
-        };
-        if let Some(entry) = &forward
-            && entry.is_retired_phone_observation()
-        {
-            let mut historical = entry.to_entry();
-            historical.created_at = entry.last_active().unwrap_or(entry.created_at);
-            return Ok((Some(historical), reverse, Some(entry.created_at)));
-        }
-        Ok((forward.map(|entry| entry.to_entry()), reverse, None))
     }
 
     pub(crate) async fn get_entry(&self, user: &str, is_lid: bool) -> Option<LidPnEntry> {
@@ -1009,6 +938,28 @@ impl LidPnCache {
             return;
         }
         let previous_lid = self.lid_to_entry.get(&*entry.lid).await;
+        if live
+            && self.is_unbounded_local()
+            && self.startup_finished()
+            && let (Some(lid), Some(phone)) = (&previous_lid, &previous_pn)
+            && Arc::ptr_eq(lid, phone)
+            && !phone.is_retired_phone_observation()
+            && phone.created_at == entry.created_at
+            && phone.learning_source == entry.learning_source
+        {
+            // The shared row already owns both non-evicting keys. An exact
+            // confirmation can keep the compact startup index until a picture
+            // needs it, but must reconcile any previously published witnesses.
+            if !directed || phone.picture_correction_time().is_some() {
+                return;
+            }
+            if phone.is_persisted() && self.picture_state_if_initialized().is_none() {
+                phone
+                    .flags
+                    .fetch_or(FLAG_LIVE_PHONE_OBSERVATION, Ordering::AcqRel);
+                return;
+            }
+        }
         // A live PN row wins a tie until a newer snapshot row supersedes it.
         let prefer_live_pn = previous_pn
             .as_ref()
@@ -1114,11 +1065,15 @@ impl LidPnCache {
                     previous.flags.load(Ordering::Acquire)
                 }
             });
-            let flags = if live {
+            let mut flags = if live {
                 carried_flags | FLAG_LIVE_PHONE_OBSERVATION
             } else {
                 carried_flags
             };
+            let may_retire = directed || durable_owner;
+            if may_retire && self.lid_to_entry.is_custom() {
+                flags |= FLAG_REVERSE_OWNER;
+            }
             let shared = match (&previous_lid, &previous_pn) {
                 (Some(lid), Some(phone))
                     if !mapping_changed
@@ -1153,7 +1108,7 @@ impl LidPnCache {
                 });
             }
             if lid_published {
-                if directed || durable_owner {
+                if may_retire {
                     self.retire_contact_phone_hash(&shared, previous_lid.as_deref())
                         .await;
                 }
@@ -1328,19 +1283,12 @@ impl LidPnCache {
         }
     }
 
-    /// Warm up the cache with entries from persistent storage.
-    ///
-    /// This should be called during client initialization to populate
-    /// the cache from the database. Initial bootstrap preserves locally written
-    /// LID directions and prefers live PN entries on equal timestamps. Newer PN
-    /// timestamps still win. Local hashes are rebuilt from the winning entries.
+    /// Bootstrap preserves local LID writes and prefers live phone entries
+    /// on equal timestamps. The winning entries supply the local hashes.
     #[cfg(any(test, feature = "bench-harness"))]
     pub async fn warm_up(&self, entries: impl IntoIterator<Item = LidPnEntry>) {
-        self.warm_up_impl(
-            entries.into_iter().map(|entry| (entry, true)),
-            WarmPending::Empty,
-        )
-        .await;
+        let owners = entries.into_iter().map(|entry| (entry, true));
+        self.warm_up_impl(owners, WarmPending::Empty).await;
     }
 
     pub(crate) async fn warm_up_impl(
@@ -1382,6 +1330,12 @@ impl LidPnCache {
         }
 
         for (entry, owner) in entries {
+            if owner
+                && super::is_ranked_historical_alias(entry.learning_source, entry.created_at)
+                && !self.can_warm_historical_owner(&entry).await
+            {
+                continue;
+            }
             let preserve_lid = live_lids.contains(&entry.lid)
                 || self.retained_phone_conflicts(&entry.lid, &entry.phone_number);
             let write = MappingWrite::WarmUp {

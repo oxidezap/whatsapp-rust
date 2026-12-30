@@ -1,6 +1,8 @@
 use super::*;
 use crate::voip::direct::announcements::Publication;
 
+pub(super) mod link_cleanup;
+
 fn voice_offer(joinable: bool, silent: bool) -> Node {
     voice_offer_for("GROUP-CALL", Some(joinable), silent)
 }
@@ -182,44 +184,6 @@ async fn lobby_deadline_includes_a_stalled_transition() {
     .await;
     assert!(matches!(result, Ok(Err(CallError::ResponseTimeout))));
     assert!(sent_actions(&host).is_empty());
-}
-
-#[tokio::test]
-async fn a_rejected_link_ack_cannot_queue_a_second_leave() {
-    use wacore::types::group_call::CallLinkMedia;
-    let host = Host::new();
-    let registry = host.call_registry();
-    let token = registry.reserve_group_leave("GROUP-CALL").unwrap();
-    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
-    let joining = tokio::spawn(async move {
-        crate::voip::call_link::join_registration(
-            &dyn_host,
-            "TEST-CALL-LINK",
-            CallLinkMedia::Audio,
-            wacore::voip_control::MediaAudioFormat::MLOW_16KHZ_60MS,
-        )
-        .await
-    });
-    answer_next_call_request(&host, "link_join", |id| {
-        NodeBuilder::new("ack")
-            .attr("class", "call")
-            .attr("type", "link_join")
-            .attr("id", id)
-            .children([NodeBuilder::new("group_info")
-                .attr("call-id", "GROUP-CALL")
-                .attr("call-creator", peer())
-                .attr("transaction-id", "5")
-                .attr("media", "audio")
-                .attr("connected-limit", "8")
-                .build()])
-            .build()
-    })
-    .await;
-    assert!(joining.await.unwrap().is_err());
-    tokio::task::yield_now().await;
-    let _lane = host.lock_answer_transition("GROUP-CALL").await;
-    assert_eq!(sent_actions(&host), ["link_join"]);
-    assert!(registry.settle_terminal_ringing_offer("GROUP-CALL", token));
 }
 
 #[tokio::test]

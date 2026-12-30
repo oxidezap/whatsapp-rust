@@ -73,7 +73,7 @@ async fn test_offline_group_notification() -> anyhow::Result<()> {
 async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let client_a = TestClient::connect("e2e_off_mixed_a").await?;
+    let mut client_a = TestClient::connect("e2e_off_mixed_a").await?;
     let mut client_b = TestClient::connect("e2e_off_mixed_b").await?;
     let mut client_c = TestClient::connect("e2e_off_mixed_c").await?;
     let client_d = TestClient::connect("e2e_off_mixed_d").await?;
@@ -123,6 +123,7 @@ async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
     info!("A added D to group");
 
     client_b.wait_for_group_notification(10).await?;
+    client_a.wait_for_group_add(&group_jid, &client_d).await?;
 
     let text_2 = "Second message after D was added";
     client_a
