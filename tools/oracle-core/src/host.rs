@@ -71,9 +71,6 @@ where
         + 'static,
 {
     Func::new(store, ty, move |mut caller, params, results| {
-        // Every host call is both a cancellation point and a yield point. A
-        // guest worker loop reaches one constantly — it polls the clock — which
-        // is what makes them the right place for each.
         let thread = caller.data().thread_id;
         if thread != 0 && caller.data().shared.is_shutting_down() {
             return Err(wasmtime::Error::msg("host is shutting down"));
@@ -97,7 +94,6 @@ where
             }
         }
 
-        caller.data().shared.scheduler.yield_point(thread);
         // Also checks the memory watch; see `sync_memory`.
         sync_memory(&mut caller);
         handler(&mut caller, params, results)
@@ -155,6 +151,10 @@ pub fn install_memory_watch(store: &mut Store<HostState>) {
             }
             if strict {
                 context.data().shared.scheduler.release(thread);
+            } else if matches!(hook, wasmtime::CallHook::CallingHost) {
+                // The clock and other func_wrap imports bypass host_func.
+                // Offer the turn once at the common VM boundary.
+                context.data().shared.scheduler.yield_point(thread);
             }
         }
         Ok(())
