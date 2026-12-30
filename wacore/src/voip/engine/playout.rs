@@ -59,15 +59,14 @@ impl Release {
         let (Some(_), Some(cursor)) = (self.before_underrun, &pcm.order.last) else {
             return;
         };
-        if !pcm.priming
-            || pcm.priming_ticks >= super::MAX_PRIME_TICKS
-            || pcm.jitter.len() >= super::playout_bounds(pcm.packet_samps).0
-        {
+        let mut priming = pcm.priming;
+        let mut ticks = pcm.priming_ticks;
+        let mut samples = pcm.packet_samps;
+        let mut queued = pcm.jitter.len();
+        if queued >= super::playout_required(priming, ticks, samples) {
             return;
         }
         let mut format = media.active_format;
-        let mut span = cursor.timing.preview(media.audio.format);
-        let mut probe = media.codec_probe.clone();
         let candidates = pcm
             .order
             .held
@@ -76,10 +75,14 @@ impl Release {
                 Payload::Speech(bytes) => Some(bytes.as_slice()),
                 Payload::OpusLoss => None,
             });
-        let inspect = switches < super::CODEC_FLAP_LIMIT && probe.can_decide(candidates, format);
-        let mut queued = pcm.jitter.len();
+        let inspect =
+            switches < super::CODEC_FLAP_LIMIT && media.codec_probe.can_decide(candidates, format);
+        if !inspect && (!priming || ticks >= super::MAX_PRIME_TICKS) {
+            return;
+        }
+        let mut span = cursor.timing.preview(media.audio.format);
+        let mut probe = media.codec_probe.clone();
         let mut retained = queued - pcm.concealment.iter().map(|r| r.len()).sum::<usize>();
-        let mut samples = pcm.packet_samps;
         let mut mlow_cadence = pcm.decoder.last_packet_samps();
         let mut next = cursor.timing.sequence.wrapping_add(1);
         for packet in &pcm.order.held {
@@ -91,7 +94,7 @@ impl Release {
                 seq,
                 next,
                 format.codec,
-                queued < super::playout_bounds(samples).0,
+                queued < super::playout_required(priming, ticks, samples),
             ) {
                 break;
             }
@@ -136,7 +139,9 @@ impl Release {
                                 .and_then(|s| s.total_samples(format.rtp_clock_rate))
                                 .unwrap_or(format.samples_per_frame)
                                 as usize;
-                            retained += samples;
+                            // Only the stateful decoder can tell speech from a
+                            // rejection. Its replacement fills this slot but
+                            // cannot be counted on to survive a codec change.
                             samples
                         }
                         AudioCodec::Opus => 0,
@@ -155,6 +160,10 @@ impl Release {
                     {
                         format = target;
                         queued = retained;
+                        if queued == 0 {
+                            priming = true;
+                            ticks = 0;
+                        }
                         continue;
                     }
                     count
@@ -162,7 +171,7 @@ impl Release {
             };
             queued += output;
         }
-        if queued < super::playout_bounds(samples).0 {
+        if queued < super::playout_required(priming, ticks, samples) {
             self.before_underrun = None;
         }
     }
