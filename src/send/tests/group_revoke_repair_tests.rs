@@ -8,59 +8,69 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
     // The stamp on the revoke and the `fromMe` of its key.
     const SENDER: (EditAttribute, bool) = (EditAttribute::SenderRevoke, true);
     const ADMIN: (EditAttribute, bool) = (EditAttribute::AdminRevoke, false);
-    // (from_self, (edit, key_from_me), wrong_chat, participant, should_cancel)
-    for (from_self, (edit, key_from_me), wrong_chat, participant, should_cancel) in [
-        (true, SENDER, false, None, true),
+    #[derive(Debug, PartialEq)]
+    enum Shape {
+        Bare,
+        /// The key names another chat.
+        OtherChat,
+        /// The revoke sits beside a wrapper, which the dispatch gate rejects.
+        Wrapped,
+    }
+    use Shape::*;
+    // (from_self, (edit, key_from_me), shape, participant, should_cancel)
+    for (from_self, (edit, key_from_me), shape, participant, should_cancel) in [
+        (true, SENDER, Bare, None, true),
         // Outside our frame, a key without a participant is our message.
-        (false, ADMIN, false, None, true),
-        (false, SENDER, false, None, false),
+        (false, ADMIN, Bare, None, true),
+        (false, SENDER, Bare, None, false),
         // The admin stamp is what lets another account's key speak for ours.
         (
             false,
             (EditAttribute::SenderRevoke, false),
-            false,
+            Bare,
             None,
             false,
         ),
-        (false, (EditAttribute::Empty, false), false, None, false),
-        (true, SENDER, true, None, false),
+        (false, (EditAttribute::Empty, false), Bare, None, false),
+        (true, SENDER, OtherChat, None, false),
+        (false, ADMIN, Wrapped, None, false),
         // Own messages can be named by either of our identities or a companion.
         (
             false,
             ADMIN,
-            false,
+            Bare,
             Some("5511000000001:3@s.whatsapp.net"),
             true,
         ),
-        (false, ADMIN, false, Some("100000000000001@lid"), true),
+        (false, ADMIN, Bare, Some("100000000000001@lid"), true),
         (
             false,
             ADMIN,
-            false,
+            Bare,
             Some("100000000000001:99@hosted.lid"),
             true,
         ),
-        (true, SENDER, false, Some("100000000000001:3@lid"), true),
+        (true, SENDER, Bare, Some("100000000000001:3@lid"), true),
         // The same digits in the other namespace identify a different account.
-        (false, ADMIN, false, Some("5511000000001@lid"), false),
+        (false, ADMIN, Bare, Some("5511000000001@lid"), false),
         (
             false,
             ADMIN,
-            false,
+            Bare,
             Some("100000000000001@s.whatsapp.net"),
             false,
         ),
-        (true, SENDER, false, Some("5511000000001@lid"), false),
+        (true, SENDER, Bare, Some("5511000000001@lid"), false),
         (
             true,
             SENDER,
-            false,
+            Bare,
             Some("100000000000001@s.whatsapp.net"),
             false,
         ),
-        (false, ADMIN, false, Some("5511000000099@lid"), false),
+        (false, ADMIN, Bare, Some("5511000000099@lid"), false),
         // Malformed is not the same as absent.
-        (false, ADMIN, false, Some("not a jid"), false),
+        (false, ADMIN, Bare, Some("not a jid"), false),
     ] {
         let fixture = GroupSendFixture::new().await;
         let id = "GROUPREPAIRREVOKED";
@@ -108,7 +118,7 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
                 proto_.r#type = Some(wa::message::protocol_message::Type::REVOKE);
                 proto_.key = waproto::protobuf::MessageField::some({
                     let mut proto = wa::MessageKey::default();
-                    proto.remote_jid = Some(if wrong_chat {
+                    proto.remote_jid = Some(if shape == OtherChat {
                         "120363000000000099@g.us".into()
                     } else {
                         fixture.group.to_string()
@@ -120,6 +130,11 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
                 });
                 proto_
             });
+            if shape == Wrapped {
+                let mut wrapper = wa::message::FutureProofMessage::default();
+                wrapper.message = waproto::protobuf::MessageField::some(Default::default());
+                proto_.ephemeral_message = waproto::protobuf::MessageField::some(wrapper);
+            }
             proto_
         };
         let incoming = if from_self {
@@ -186,7 +201,7 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
         assert_eq!(
             copies,
             if should_cancel { 1 } else { 2 },
-            "from_self={from_self}, edit={edit:?}, key_from_me={key_from_me}, wrong_chat={wrong_chat}, participant={participant:?}"
+            "from_self={from_self}, edit={edit:?}, key_from_me={key_from_me}, shape={shape:?}, participant={participant:?}"
         );
     }
 }
