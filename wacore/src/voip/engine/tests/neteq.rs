@@ -700,3 +700,51 @@ fn neteq_retired_stream_cannot_confirm_below_its_highest_sequence() {
         assert_eq!(eng.media_stats().audio_frames_decoded, 9);
     }
 }
+
+#[test]
+fn neteq_failed_takeover_does_not_commit_a_retired_sequence() {
+    let frame = &mlow_tone_frames(1)[0];
+    for samples in [None, Some(0), Some(1921)] {
+        for base in [10u16, u16::MAX - 1] {
+            let mut eng = allocated_engine();
+            if let Some(samples) = samples {
+                eng = eng.with_foreign_audio_codec(Box::new(StubForeignCodec { samples }));
+            }
+            eng.enable_neteq();
+            neteq_packet(&mut eng, 0, 1, base, 0, 120, frame);
+            neteq_packet(&mut eng, 20, 2, 0, 0, 120, frame);
+            neteq_packet(&mut eng, 30, 1, base.wrapping_add(1), 960, 120, frame);
+            for step in [4, 5] {
+                neteq_packet(
+                    &mut eng,
+                    80 + u64::from(step),
+                    1,
+                    base.wrapping_add(step),
+                    u32::from(step) * 960,
+                    120,
+                    &[0xcc, 1, 2],
+                );
+            }
+            assert_eq!(eng.media_stats().neteq_resets, 1);
+            assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+            if samples.is_none() {
+                assert_eq!(eng.media_stats().audio_frames_without_decoder, 2);
+            } else {
+                assert_eq!(eng.media_stats().neteq_errors, 2);
+            }
+            for step in [2, 3] {
+                neteq_packet(
+                    &mut eng,
+                    100 + u64::from(step),
+                    1,
+                    base.wrapping_add(step),
+                    u32::from(step) * 960,
+                    120,
+                    frame,
+                );
+            }
+            assert_eq!(eng.media_stats().neteq_resets, 2);
+            assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+        }
+    }
+}

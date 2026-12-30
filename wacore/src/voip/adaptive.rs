@@ -126,15 +126,15 @@ impl Receiver {
         // A marker can also arrive late. Require two advancing packets
         // without intervening progress from the active source.
         if retired.source.advances(header.sequence_number) {
-            // Keep the sequence watermark even if another stream interrupts
-            // confirmation. Reordered stragglers must never move it backwards.
-            retired.source.sequence = header.sequence_number;
             if self.candidate == Some(header.ssrc)
                 && let Some(active) = self.source
                 && now.saturating_sub(self.last_ms) >= u64::from(active.duration_ms)
             {
+                // Only insert() commits a handover. The decoder may produce
+                // no PCM, so keep the last candidate available for a retry.
                 return false;
             }
+            retired.source.sequence = header.sequence_number;
             self.candidate = Some(header.ssrc);
         }
         self.count_drop(stats);
