@@ -249,17 +249,23 @@ async fn stamp_version(
     persistence_manager: &PersistenceManager,
     version: (u32, u32, u32),
     runtime: Option<&Arc<dyn wacore::runtime::Runtime>>,
+    skip_if_equal: bool,
 ) {
-    // Reconnects re-stamp the same version on every connect; skip the device
-    // write when the persisted version already matches.
-    let snapshot = persistence_manager.get_device_snapshot();
-    if (
-        snapshot.app_version_primary,
-        snapshot.app_version_secondary,
-        snapshot.app_version_tertiary,
-    ) == version
-    {
-        return;
+    // Reconnects with a caller override re-stamp the same version on every
+    // connect; skip the device write when the persisted version already
+    // matches. A successful fetch must never skip: `SetAppVersion` is also
+    // what renews the 24 h fetch timestamp, and skipping it would leave an
+    // unchanged fetched version permanently expired.
+    if skip_if_equal {
+        let snapshot = persistence_manager.get_device_snapshot();
+        if (
+            snapshot.app_version_primary,
+            snapshot.app_version_secondary,
+            snapshot.app_version_tertiary,
+        ) == version
+        {
+            return;
+        }
     }
     let command = DeviceCommand::SetAppVersion(version);
     if let Some(runtime) = runtime {
@@ -279,7 +285,7 @@ async fn resolve_version_with_runtime(
 ) -> Result<Option<AppVersionFallback>, VersionError> {
     if let Some((p, s, t)) = override_version {
         debug!("Using user-provided override version: {}.{}.{}", p, s, t);
-        stamp_version(persistence_manager, (p, s, t), runtime).await;
+        stamp_version(persistence_manager, (p, s, t), runtime, true).await;
         return Ok(None);
     }
 
@@ -338,7 +344,7 @@ async fn resolve_version_with_runtime(
         };
 
         debug!("Fetched latest version: {}.{}.{}", p, s, t);
-        stamp_version(persistence_manager, (p, s, t), runtime).await;
+        stamp_version(persistence_manager, (p, s, t), runtime, false).await;
     } else {
         debug!(
             "Using cached version: {}.{}.{}",
@@ -572,6 +578,35 @@ mod tests {
                 .app_version_last_fetched_ms,
             stamped_ms,
             "restamping the same version must not rewrite the device"
+        );
+    }
+
+    /// The other half of the stamp split: after a successful fetch the
+    /// timestamp must renew even when the version is unchanged, or the
+    /// 24 h cache stays expired and every reconnect fetches again.
+    #[tokio::test]
+    async fn a_fetch_stamp_renews_the_timestamp_even_when_version_is_unchanged() {
+        let persistence_manager = Arc::new(
+            PersistenceManager::new(crate::test_utils::create_test_backend().await)
+                .await
+                .expect("in-memory persistence"),
+        );
+        stamp_version(&persistence_manager, (2, 3000, 7), None, true).await;
+        let stamped_ms = persistence_manager
+            .get_device_snapshot()
+            .app_version_last_fetched_ms;
+        assert!(stamped_ms > 0, "the first stamp must persist");
+
+        while wacore::time::now_millis() <= stamped_ms {
+            tokio::task::yield_now().await;
+        }
+        stamp_version(&persistence_manager, (2, 3000, 7), None, false).await;
+        assert!(
+            persistence_manager
+                .get_device_snapshot()
+                .app_version_last_fetched_ms
+                > stamped_ms,
+            "a fetch stamp must renew the timestamp even for an unchanged version"
         );
     }
 
