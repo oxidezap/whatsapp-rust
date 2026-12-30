@@ -119,3 +119,65 @@ fn successfully_decoded_mlow_does_not_break_the_pending_opus_streak() {
     assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
     assert_eq!(eng.jitter_len(), 960);
 }
+
+fn reprime_with_two_agreements() -> CallEngine {
+    let mut eng = opus_engine();
+    for seq in 1..=3 {
+        receive(&mut eng, 0, peer_audio_ssrc(), seq, AMBIGUOUS);
+    }
+    for tick in 1..=10 {
+        eng.handle_input(tick * PLAYOUT_MS, Input::Timeout);
+    }
+    assert_eq!(eng.jitter_len(), 0);
+    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    eng
+}
+
+const AMBIGUOUS: &[u8] = &[0x9b, 3, 1, 2, 3];
+const CELT: &[u8] = &[0xdb, 3, 1, 2, 3];
+
+fn start_at_second_tick(eng: &mut CallEngine, expected: AudioCodec) {
+    eng.handle_input(220, Input::Timeout);
+    assert_eq!(eng.jitter_len(), 0);
+    eng.handle_input(240, Input::Timeout);
+    assert_eq!(eng.active_audio_codec(), Some(expected));
+    assert_eq!(eng.jitter_len(), 2 * 960 - PLAYOUT_DRAIN);
+    assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+}
+
+#[test]
+fn priming_keeps_held_mlow_speech_when_the_next_packet_corrects_the_codec() {
+    let mut eng = reprime_with_two_agreements();
+    let tone = mlow_tone_frames(1);
+    receive(&mut eng, 219, peer_audio_ssrc(), 5, &tone[0]);
+    receive(&mut eng, 219, peer_audio_ssrc(), 6, AMBIGUOUS);
+    receive(&mut eng, 219, peer_audio_ssrc(), 7, CELT);
+    start_at_second_tick(&mut eng, AudioCodec::Opus);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 3);
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 1);
+}
+
+#[test]
+fn native_celt_with_a_disagreeing_interval_resets_the_streak_before_priming() {
+    let mut eng = reprime_with_two_agreements();
+    receive(&mut eng, 219, peer_audio_ssrc(), 5, CELT);
+    receive(&mut eng, 219, peer_audio_ssrc(), 6, AMBIGUOUS);
+    start_at_second_tick(&mut eng, AudioCodec::Mlow);
+    assert_eq!(eng.media_stats().codec_switches, 0);
+}
+
+#[test]
+fn priming_follows_an_opus_switch_across_another_gap() {
+    let mut eng = reprime_with_two_agreements();
+    for (seq, bytes) in [(5u16, AMBIGUOUS), (6, CELT)] {
+        let mut packet = plain_peer_audio(120, seq, bytes);
+        packet[4..8].copy_from_slice(&((u32::from(seq) - 1) * SAMPLES).to_be_bytes());
+        eng.on_piggybacked_audio(219, &packet);
+    }
+    eng.handle_input(220, Input::Timeout);
+    receive(&mut eng, 222, peer_audio_ssrc(), 8, CELT);
+    eng.handle_input(240, Input::Timeout);
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 2);
+    assert_eq!(eng.jitter_len(), 2 * 960 - PLAYOUT_DRAIN);
+}

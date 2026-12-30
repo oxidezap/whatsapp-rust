@@ -9,7 +9,7 @@ use super::rangecoder::RangeDecoder;
 use super::red::depack_split_red;
 use super::smpl_cc_tables::load_cc_tables;
 use super::smpl_celpdec::CelpDecParams;
-use super::smpl_decode::{decode_smpl_lsf, load_smpl_tables};
+use super::smpl_decode::{SmplLsfIndices, SmplLsfState, decode_smpl_lsf, load_smpl_tables};
 use super::smpl_gains::decode_smpl_gains;
 use super::smpl_mem::load_smpl_mem;
 use super::smpl_pitch::decode_smpl_pitch;
@@ -18,7 +18,7 @@ use super::smpl_synth::{
     SMPL_INTF_LEN, SmplDecodeRollback, SmplDecoderState, load_smpl_synth_tables,
     smpl_reconstruct_nlsf,
 };
-use super::toc::parse_mlow_toc;
+use super::toc::{MlowToc, parse_mlow_toc};
 
 const OPUS_FRAME_SAMPS: usize = 960; // 60 ms @ 16 kHz
 /// The decoder synthesises at 16 kHz regardless of the internal rate a TOC declares.
@@ -98,6 +98,20 @@ impl<'a> Packet<'a> {
         };
         *cadence
     }
+
+    fn preview_report(&self) -> MlowFrameReport {
+        let mut report = MlowFrameReport::default();
+        match self {
+            Self::Frame(frame) => report.inspect(frame),
+            Self::Multi { frames, .. } => {
+                for frame in frames {
+                    report.inspect(frame);
+                }
+            }
+            _ => report.concealed = 1,
+        }
+        report
+    }
 }
 
 /// Internal 20 ms frames chained inside one packet, or `None` for a duration this decoder cannot
@@ -110,6 +124,13 @@ impl<'a> Packet<'a> {
 /// would consume the payload with the wrong symbol count and desync the range coder.
 fn internal_frames(frame_ms: i32) -> Option<usize> {
     (frame_ms > 10).then_some(((frame_ms + 10) / 20) as usize)
+}
+
+fn active_frames(toc: MlowToc) -> Result<usize, (&'static str, i64)> {
+    if toc.sample_rate != 16000 {
+        return Err(("rate", i64::from(toc.sample_rate / 1000)));
+    }
+    internal_frames(toc.frame_ms).ok_or(("frame_ms", i64::from(toc.frame_ms)))
 }
 
 /// Does a decode that ended after `consumed` bytes of a `storage`-byte body land where a valid
@@ -146,6 +167,36 @@ pub struct MlowFrameReport {
     pub inactive_or_sid: u8,
 }
 
+impl MlowFrameReport {
+    pub(crate) fn produced(&self) -> bool {
+        self.decoded > 0 || self.inactive_or_sid > 0
+    }
+
+    fn inspect(&mut self, frame: &[u8]) {
+        let toc = parse_mlow_toc(frame[0]);
+        if toc.std_opus {
+            self.off_point += 1;
+        } else if toc.sid {
+            self.inactive_or_sid += 1;
+        } else if let Ok(frames) = active_frames(toc) {
+            if read_symbols(
+                &mut RangeDecoder::new(&frame[1..]),
+                &mut SmplLsfState::default(),
+                usize::from(toc.low_rate),
+                frames,
+                toc.active,
+                |_, _, _| {},
+            ) {
+                self.decoded += frames as u8;
+            } else {
+                self.concealed += 1;
+            }
+        } else {
+            self.off_point += 1;
+        }
+    }
+}
+
 /// Stateful pure-Rust MLow decoder. Decodes one RTP payload (a bare MLow frame, or a SplitRed
 /// packet when redundancy was negotiated) into a PCM frame at 16 kHz, one 20 ms internal frame
 /// per chained frame in the packet.
@@ -178,6 +229,74 @@ pub struct MlowDecoder {
     /// a SID, a drop or a standard-Opus escape emits a fixed slot regardless of duration. Consumers
     /// sizing a jitter cushion need the declared value, since that is what sets arrival cadence.
     last_packet_samps: usize,
+}
+
+// Endpoint validation depends only on the entropy symbols. The first
+// internal frame resets the LSF and pitch predictors for each packet.
+fn read_symbols(
+    dec: &mut RangeDecoder<'_>,
+    lstate: &mut SmplLsfState,
+    config: usize,
+    frames: usize,
+    coded_as_active_voice: bool,
+    mut emit: impl FnMut(SmplLsfIndices, &[i32], &CelpDecParams),
+) -> bool {
+    let tbl = load_smpl_tables();
+    let mem = load_smpl_mem();
+    let cc = load_cc_tables();
+    let subframes: usize = if config != 0 { 2 } else { 4 };
+    for f in 0..frames {
+        let lsf = decode_smpl_lsf(dec, tbl, lstate, config, f, coded_as_active_voice);
+        let pulses = decode_smpl_pulses(
+            dec,
+            cc,
+            SMPL_INTF_LEN as i32,
+            subframes as i32,
+            i32::from(coded_as_active_voice),
+            config as i32,
+            lsf.stage1,
+        );
+        let voiced = lsf.stage1 == 1;
+        let mut params = CelpDecParams {
+            voiced,
+            sf_pulses: pulses.subfr,
+            fcbg_idx: [0; 4],
+            nrgres_dbq_q14: [0; 4],
+            acbg_idx: [0; 4],
+            block_lags: [0.0; 8],
+            total_pulses: pulses.subfr.iter().sum(),
+        };
+        if voiced {
+            let pr = decode_smpl_pitch(
+                dec,
+                mem,
+                cc,
+                lstate,
+                SMPL_INTF_LEN as i32,
+                subframes as i32,
+                config as i32,
+                pulses.subfr,
+            );
+            // lag = laginds*0.5 + SMPL_MIN_PITCH_LAG, clamped; one per 40-block, 8 per frame.
+            for b in 0..8 {
+                params.block_lags[b] = ((pr.block_lags[b] as f64 * 0.5 + 32.0).min(320.0)) as f32;
+            }
+            for sf in 0..4 {
+                params.acbg_idx[sf] = pr.gain_idx[sf];
+                // The voiced FCB gain index is decoded in the pitch block (filt_idx).
+                params.fcbg_idx[sf] = pr.filt_idx[sf].max(0);
+            }
+        } else {
+            let g = decode_smpl_gains(dec, cc, subframes as i32, pulses.subfr);
+            // The unvoiced gains decode yields gain_q (the nrgres_dbq_Q14 field) and nrg_res (the
+            // fcbg_idx field).
+            params.nrgres_dbq_q14 = g.gain_q;
+            params.fcbg_idx = g.nrg_res;
+        }
+        emit(lsf, &pulses.pulses, &params);
+    }
+    let consumed = (dec.tell().max(0) as u32).div_ceil(8);
+    endpoint_is_valid(dec.storage(), consumed) && dec.err == 0
 }
 
 impl Default for MlowDecoder {
@@ -215,8 +334,17 @@ impl MlowDecoder {
     }
 
     /// Project one held packet, updating only the caller's simulated cadence.
-    pub(crate) fn packet_samples(payload: &[u8], red: bool, cadence: &mut usize) -> usize {
-        Packet::parse(payload, red).output_samples(cadence)
+    pub(crate) fn preview_packet(
+        payload: &[u8],
+        red: bool,
+        cadence: &mut usize,
+        inspect: bool,
+    ) -> (usize, Option<MlowFrameReport>) {
+        let packet = Packet::parse(payload, red);
+        (
+            packet.output_samples(cadence),
+            inspect.then(|| packet.preview_report()),
+        )
     }
 
     /// Take what the last [`MlowDecoder::decode`] did, clearing it.
@@ -315,28 +443,22 @@ impl MlowDecoder {
         // the range coder (garbage plus a poisoned cross-frame predictor that propagates to later
         // packets). Drop those as lost frames so the predictor holds its last good values. low_rate=1
         // (the smpl TOC's flag2) is decoded with its own two-subframe geometry.
-        let frames = internal_frames(toc.frame_ms);
-        let off_point = if toc.sample_rate != 16000 {
-            Some(("rate", i64::from(toc.sample_rate / 1000)))
-        } else if frames.is_none() {
-            Some(("frame_ms", i64::from(toc.frame_ms)))
-        } else {
-            None
-        };
-        if let Some((dim, val)) = off_point {
-            self.dropped_unsupported += 1;
-            if self.dropped_unsupported == 1 || self.dropped_unsupported.is_multiple_of(100) {
-                log::warn!(
-                    "mlow: dropping out-of-operating-point frame #{} ({dim}={val}, TOC 0x{:02x}); \
+        let frames = match active_frames(toc) {
+            Ok(frames) => frames,
+            Err((dim, val)) => {
+                self.dropped_unsupported += 1;
+                if self.dropped_unsupported == 1 || self.dropped_unsupported.is_multiple_of(100) {
+                    log::warn!(
+                        "mlow: dropping out-of-operating-point frame #{} ({dim}={val}, TOC 0x{:02x}); \
                      the decoder runs 16kHz / 20-120ms",
-                    self.dropped_unsupported,
-                    frame[0]
-                );
+                        self.dropped_unsupported,
+                        frame[0]
+                    );
+                }
+                self.report.off_point = self.report.off_point.saturating_add(1);
+                return vec![0.0; silence_samps(self.last_packet_samps)];
             }
-            self.report.off_point = self.report.off_point.saturating_add(1);
-            return vec![0.0; silence_samps(self.last_packet_samps)];
-        }
-        let frames = frames.expect("the guard above rejected every unsupported duration");
+        };
         self.decode_active_frame(frame, frames * SMPL_INTF_LEN, frames, toc.active)
     }
 
@@ -350,10 +472,7 @@ impl MlowDecoder {
         coded_as_active_voice: bool,
     ) -> Vec<f32> {
         let config = (frame[0] >> 2) as usize & 1;
-        let tbl = load_smpl_tables();
         let synth_t = load_smpl_synth_tables();
-        let mem = load_smpl_mem();
-        let cc = load_cc_tables();
         let mut dec = RangeDecoder::new(&frame[1..]);
 
         // The low_rate bit of the smpl TOC. A low-rate internal frame is two 160-sample subframes;
@@ -382,90 +501,42 @@ impl MlowDecoder {
         // for the per-packet harmonic postfilter.
         let mut packet_lags: Vec<f32> = Vec::with_capacity(frames * 8);
         let mut avg_norm_br = 0.0f32;
-        for f in 0..frames {
-            let lsf = decode_smpl_lsf(
-                &mut dec,
-                tbl,
-                &mut self.state.lstate,
-                config,
-                f,
-                coded_as_active_voice,
-            );
-            let pulses = decode_smpl_pulses(
-                &mut dec,
-                cc,
-                SMPL_INTF_LEN as i32,
-                subframes as i32,
-                i32::from(coded_as_active_voice),
-                config as i32,
-                lsf.stage1,
-            );
-            let voiced = lsf.stage1 == 1;
-            let mut params = CelpDecParams {
-                voiced,
-                sf_pulses: pulses.subfr,
-                fcbg_idx: [0; 4],
-                nrgres_dbq_q14: [0; 4],
-                acbg_idx: [0; 4],
-                block_lags: [0.0; 8],
-                total_pulses: pulses.subfr.iter().sum(),
-            };
-            if voiced {
-                let pr = decode_smpl_pitch(
-                    &mut dec,
-                    mem,
-                    cc,
-                    &mut self.state.lstate,
+        let valid = read_symbols(
+            &mut dec,
+            &mut self.state.lstate,
+            config,
+            frames,
+            coded_as_active_voice,
+            |lsf, pulses, params| {
+                packet_lags.extend_from_slice(&params.block_lags);
+                avg_norm_br += super::smpl_gennoise::smpl_get_normalized_bitrate(
+                    params.total_pulses,
                     SMPL_INTF_LEN as i32,
-                    subframes as i32,
-                    config as i32,
-                    pulses.subfr,
                 );
-                // lag = laginds*0.5 + SMPL_MIN_PITCH_LAG, clamped; one per 40-block, 8 per frame.
-                for b in 0..8 {
-                    params.block_lags[b] =
-                        ((pr.block_lags[b] as f64 * 0.5 + 32.0).min(320.0)) as f32;
-                }
-                for sf in 0..4 {
-                    params.acbg_idx[sf] = pr.gain_idx[sf];
-                    // The voiced FCB gain index is decoded in the pitch block (filt_idx).
-                    params.fcbg_idx[sf] = pr.filt_idx[sf].max(0);
-                }
-            } else {
-                let g = decode_smpl_gains(&mut dec, cc, subframes as i32, pulses.subfr);
-                // The unvoiced gains decode yields gain_q (the nrgres_dbq_Q14 field) and nrg_res (the
-                // fcbg_idx field).
-                params.nrgres_dbq_q14 = g.gain_q;
-                params.fcbg_idx = g.nrg_res;
-            }
-            packet_lags.extend_from_slice(&params.block_lags);
-            avg_norm_br += super::smpl_gennoise::smpl_get_normalized_bitrate(
-                params.total_pulses,
-                SMPL_INTF_LEN as i32,
-            );
 
-            let nlsf = smpl_reconstruct_nlsf(
-                synth_t,
-                lsf.stage1 as usize,
-                config,
-                lsf.grid as usize,
-                &lsf.stage2,
-                &self.state.prev_nlsf,
-            );
-            let mut sig = [0f32; SMPL_INTF_LEN];
-            self.state.celp.synth_frame(
-                &nlsf,
-                lsf.extra as usize,
-                &pulses.pulses,
-                &params,
-                low_rate,
-                SMPL_INTF_LEN as i32,
-                subframes,
-                &mut sig,
-            );
-            self.state.prev_nlsf = nlsf;
-            out.extend_from_slice(&sig);
-        }
+                let nlsf = smpl_reconstruct_nlsf(
+                    synth_t,
+                    lsf.stage1 as usize,
+                    config,
+                    lsf.grid as usize,
+                    &lsf.stage2,
+                    &self.state.prev_nlsf,
+                );
+                let mut sig = [0f32; SMPL_INTF_LEN];
+                self.state.celp.synth_frame(
+                    &nlsf,
+                    lsf.extra as usize,
+                    pulses,
+                    params,
+                    low_rate,
+                    SMPL_INTF_LEN as i32,
+                    subframes,
+                    &mut sig,
+                );
+                self.state.prev_nlsf = nlsf;
+                out.extend_from_slice(&sig);
+            },
+        );
 
         // Endpoint check, before the postfilter as in the reference: the range decoder returns zero
         // past either end of its storage WITHOUT flagging it, so an impossible stream decodes into
@@ -474,9 +545,9 @@ impl MlowDecoder {
         // outside the accepted window is a malformed frame, concealed as a lost one rather than
         // synthesized, and the state the loop advanced is rolled back below -- deliberately unlike
         // the reference, for the reason given where the snapshot is taken.
-        let consumed_bytes = (dec.tell().max(0) as u32).div_ceil(8);
-        let body = dec.storage();
-        if !endpoint_is_valid(body, consumed_bytes) || dec.err != 0 {
+        if !valid {
+            let consumed_bytes = (dec.tell().max(0) as u32).div_ceil(8);
+            let body = dec.storage();
             // Sticky flag first: this branch swallows the range-decoder failure it is reporting, and
             // `had_error` is what the suites read to see it.
             if dec.err != 0 {
@@ -556,7 +627,7 @@ pub(crate) fn diag_decode_params() -> Vec<DiagParam> {
     let tbl = load_smpl_tables();
     let mem = load_smpl_mem();
     let cc = load_cc_tables();
-    let mut lstate = super::smpl_decode::SmplLsfState::default();
+    let mut lstate = SmplLsfState::default();
     let mut out = Vec::new();
     for (packet, hex_frame) in frames.iter().enumerate() {
         let frame = hex::decode(hex_frame).unwrap();
@@ -752,7 +823,7 @@ mod tests {
         let report = decoder.take_frame_report();
         let mut cadence = OPUS_FRAME_SAMPS;
         assert_eq!(
-            MlowDecoder::packet_samples(&envelope, false, &mut cadence),
+            MlowDecoder::preview_packet(&envelope, false, &mut cadence, false).0,
             pcm.len()
         );
         assert_eq!(cadence, decoder.last_packet_samps());
@@ -801,10 +872,12 @@ mod tests {
                 (false, &[0x82, 2, 1, 0x98, 0x98]),
                 (true, &[0, 0x82, 2, 1, 0x88, 0x88]),
             ] {
-                let projected = MlowDecoder::packet_samples(payload, red, &mut cadence);
+                let (projected, report) =
+                    MlowDecoder::preview_packet(payload, red, &mut cadence, true);
                 decoder.set_redundancy(i32::from(red));
                 assert_eq!(decoder.decode(payload).len(), projected);
                 assert_eq!(decoder.last_packet_samps(), cadence);
+                assert_same_report(report.unwrap(), decoder.take_frame_report());
             }
         }
     }
@@ -1327,7 +1400,12 @@ mod tests {
                 return;
             }
             decoded += 1;
+            let mut cadence = dec.last_packet_samps();
+            let (samples, report) = MlowDecoder::preview_packet(input, false, &mut cadence, true);
             let out = dec.decode(input);
+            assert_eq!(samples, out.len());
+            assert_eq!(cadence, dec.last_packet_samps());
+            assert_same_report(report.unwrap(), dec.take_frame_report());
             assert!(
                 out.len() <= MAX_SAMPS,
                 "decode emitted {} > {MAX_SAMPS} samples for input len {}",
@@ -1378,6 +1456,13 @@ mod tests {
             "shard {shard} covered {decoded} of {}",
             hi - lo
         );
+    }
+
+    fn assert_same_report(projected: MlowFrameReport, actual: MlowFrameReport) {
+        assert_eq!(projected.decoded, actual.decoded);
+        assert_eq!(projected.concealed, actual.concealed);
+        assert_eq!(projected.off_point, actual.off_point);
+        assert_eq!(projected.inactive_or_sid, actual.inactive_or_sid);
     }
 
     #[test]
@@ -1531,7 +1616,7 @@ mod tests {
         let red_out = red_dec.decode(&env);
         let mut cadence = OPUS_FRAME_SAMPS;
         assert_eq!(
-            MlowDecoder::packet_samples(&env, true, &mut cadence),
+            MlowDecoder::preview_packet(&env, true, &mut cadence, false).0,
             red_out.len()
         );
         assert_eq!(cadence, red_dec.last_packet_samps());

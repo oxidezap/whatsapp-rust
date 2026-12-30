@@ -190,27 +190,32 @@ pub(crate) struct InboundCodecProbe {
 }
 
 impl InboundCodecProbe {
-    /// A successful MLow decode bypasses the probe. While projecting we
-    /// cannot tell which packets will decode, so keep the longest possible
-    /// streak without changing the live decision.
+    /// Only a batch with enough possible agreements can change the grammar.
     #[cfg(feature = "voip-mlow")]
-    pub fn preview(
+    pub fn can_decide<'a>(
         &self,
+        packets: impl Iterator<Item = &'a [u8]>,
         format: AudioFormat,
-    ) -> impl FnMut(&[u8], Option<u32>) -> Option<AudioCodec> {
-        let mut probe = self.clone();
-        move |payload, span| {
-            let before = probe.agreeing;
-            let verdict = probe.observe(
-                payload,
-                format.codec,
-                span,
-                format.rtp_clock_rate,
-                format.rtp_timestamp_step,
-            );
-            probe.agreeing = probe.agreeing.max(before);
-            verdict
+    ) -> bool {
+        if self.decided || format.codec != AudioCodec::Mlow {
+            return false;
         }
+        let needed = usize::from(AGREEING_PACKETS_TO_SWITCH - self.agreeing);
+        if packets.size_hint().1.is_some_and(|max| max < needed) {
+            return false;
+        }
+        packets
+            .filter(|payload| {
+                Self::matches_duration(payload, format.rtp_clock_rate, format.rtp_timestamp_step)
+            })
+            .nth(needed - 1)
+            .is_some()
+    }
+
+    fn matches_duration(payload: &[u8], rate: u32, step: u32) -> bool {
+        opus_packet_shape(payload)
+            .and_then(|shape| shape.total_samples(rate))
+            .is_some_and(|declared| declared == step)
     }
 
     /// Feed one authenticated inbound payload. Returns the codec to switch to, once.
@@ -243,10 +248,7 @@ impl InboundCodecProbe {
             self.agreeing = 0;
             return None;
         }
-        let agrees = opus_packet_shape(payload)
-            .and_then(|shape| shape.total_samples(clock_rate))
-            .is_some_and(|declared| declared == span);
-        if !agrees {
+        if !Self::matches_duration(payload, clock_rate, span) {
             self.agreeing = 0;
             return None;
         }

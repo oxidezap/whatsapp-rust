@@ -4646,15 +4646,12 @@ impl CallEngine {
             // `!unauthenticated` for the reason the encoded path has it: random ciphertext can be
             // classified as a SID or even decode to something, and crediting that resets the silence
             // window, so a sustained tag failure would suppress the very alarm that names it.
-            if !unauthenticated && (decode_report.decoded > 0 || decode_report.inactive_or_sid > 0)
-            {
+            if !unauthenticated && decode_report.produced() {
                 self.health.on_audio_produced();
             }
             // A SID counts as decoded here too: the peer told us it is silent and the decoder
             // honoured it, so the queue holds what the peer meant rather than a failure's residue.
-            pcm.last_decoded_codec = (decode_report.decoded > 0
-                || decode_report.inactive_or_sid > 0)
-                .then_some(AudioCodec::Mlow);
+            pcm.last_decoded_codec = decode_report.produced().then_some(AudioCodec::Mlow);
             if pcm.last_decoded_codec.is_none() {
                 pcm.mark_concealed(start);
             }
