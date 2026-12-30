@@ -1,5 +1,55 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn a_colliding_phone_tracks_shared_moves_during_startup() {
+    let host = Arc::new(HostMappings::default());
+    let reader = host.open().await;
+    let writer = host.open().await;
+    let cache = &reader.lid_pn_cache;
+    // Reuse the same digits in the PN and LID namespaces to force a shared key.
+    let hash = contact_notification_hash(PHONE);
+    let snapshot = LidPnEntry::with_timestamp(NEXT, OTHER, 1, LearningSource::Usync);
+    writer
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            PHONE,
+            OTHER,
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    writer.lid_pn_cache.evict_reverse_for_tests(PHONE).await;
+    for rank in [3, 7] {
+        confirm(&reader, PHONE, rank).await;
+        *host.delayed_read.lock().unwrap() = Some((FIRST, ReadDelay::Stall));
+        cache.warm_up([snapshot.clone()]).await;
+        *host.delayed_read.lock().unwrap() = None;
+        assert_eq!(
+            reader.resolve_device_contact_hash(hash).await.as_deref(),
+            Some(FIRST)
+        );
+        cache.warm_up([snapshot.clone()]).await;
+        assert_eq!(
+            reader.resolve_device_contact_hash(hash).await.as_deref(),
+            Some(FIRST)
+        );
+        confirm(&writer, "12025550103", rank + 1).await;
+        cache.warm_up([snapshot.clone()]).await;
+        assert_eq!(
+            reader.resolve_device_contact_hash(hash).await.as_deref(),
+            Some(PHONE)
+        );
+    }
+    confirm(&reader, PHONE, 10).await;
+    let replacement = "100000000000103";
+    assign(&writer, replacement, 11).await;
+    cache.warm_up([snapshot]).await;
+    assert_eq!(
+        reader.resolve_device_contact_hash(hash).await.as_deref(),
+        Some(replacement)
+    );
+}
+
 #[tokio::test]
 async fn shared_fallback_rechecks_the_replacement_against_its_own_storage() {
     for moved_again in [false, true] {

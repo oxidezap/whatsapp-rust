@@ -307,24 +307,34 @@ impl LidPnCache {
                 }
                 None
             }
-            // A forward row alone cannot change this LID's recovered number
-            // or displace a live phone indexed under its own hash.
-            DeviceUpdate::ForwardLid(row)
+            DeviceUpdate::ForwardLid(row) => {
                 if current.is_some_and(|route| {
-                    route.lid() == &row.lid
-                        || row.is_retired_phone_observation()
-                        || matches!(route, DeviceRoute::Phone(active)
-                            if !active.is_retired_phone_observation() && active.phone_hash_key() == key)
-                }) =>
-            {
-                return;
+                    route.lid() == &row.lid || row.is_retired_phone_observation()
+                }) {
+                    return;
+                }
+                // A phone indexed under its own hash wins until retired. Another
+                // client can move it without updating this process's copy.
+                if let Some(DeviceRoute::Phone(active)) = current
+                    && !active.is_retired_phone_observation()
+                    && active.phone_hash_key() == key
+                {
+                    if !self.has_custom_store() {
+                        return;
+                    }
+                    match self.recheck_colliding_phone(active).await {
+                        Some(owner) if owner.lid == active.lid => return,
+                        Some(owner) => Some(DeviceRoute::Phone(owner)),
+                        None => Some(DeviceRoute::Lid(row.lid.clone())),
+                    }
+                } else {
+                    Some(DeviceRoute::Lid(row.lid.clone()))
+                }
             }
-            DeviceUpdate::ReverseLid(row)
-                if current.is_some_and(|route| route.retains_pair(row)) =>
-            {
-                return;
-            }
-            DeviceUpdate::ReverseLid(row) | DeviceUpdate::ForwardLid(row) => {
+            DeviceUpdate::ReverseLid(row) => {
+                if current.is_some_and(|route| route.retains_pair(row)) {
+                    return;
+                }
                 Some(DeviceRoute::Lid(row.lid.clone()))
             }
             DeviceUpdate::Bind(DeviceRoute::Lid(_)) if current.is_some() => return,

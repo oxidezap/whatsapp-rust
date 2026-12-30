@@ -12,6 +12,11 @@ enum ReversePhoneEvidence {
     Missing,
 }
 
+enum DeviceFallback<'a> {
+    Lookup(Option<&'a str>),
+    Indexed(&'a Arc<CachedMapping>),
+}
+
 pub(crate) struct ContactCandidate<'a> {
     cache: &'a LidPnCache,
     lid: &'a str,
@@ -199,8 +204,11 @@ impl LidPnCache {
         fallback: Option<&str>,
         guard: &LidPnMutationGuard<'_>,
     ) {
-        if let Some(Some(row)) = self
-            .host_io(REPAIR_BUDGET, self.shared_device_owner(phone, fallback))
+        if let Some(Ok(Some(row))) = self
+            .host_io(
+                REPAIR_BUDGET,
+                self.shared_device_owner(phone, DeviceFallback::Lookup(fallback)),
+            )
             .await
         {
             self.remember_lid_hash(&row).await;
@@ -210,27 +218,54 @@ impl LidPnCache {
         }
     }
 
+    pub(super) fn recheck_colliding_phone<'a>(
+        &'a self,
+        indexed: &'a Arc<CachedMapping>,
+    ) -> wacore::runtime::BoxFuture<'a, Option<Arc<CachedMapping>>> {
+        Box::pin(async move {
+            let check =
+                self.shared_device_owner(&indexed.phone_number, DeviceFallback::Indexed(indexed));
+            match self.host_io(REPAIR_BUDGET, check).await {
+                Some(Ok(owner)) => owner,
+                // An unavailable store supplies no evidence of a move.
+                Some(Err(_)) | None => Some(indexed.clone()),
+            }
+        })
+    }
+
     // A durable owner can receive device updates without being a live
     // correction for pictures or migration. Never infer either from a hint.
     #[inline(never)]
     async fn shared_device_owner(
         &self,
         phone: &str,
-        fallback: Option<&str>,
-    ) -> Option<Arc<CachedMapping>> {
+        fallback: DeviceFallback<'_>,
+    ) -> CacheResult<Option<Arc<CachedMapping>>> {
+        let (fallback, indexed) = match fallback {
+            DeviceFallback::Lookup(lid) => (lid, None),
+            DeviceFallback::Indexed(row) => (Some(row.lid.as_ref()), Some(row)),
+        };
         for _ in 0..2 {
-            let forward = self.pn_to_entry.get_checked(phone).await.ok()?;
-            let lid = forward.as_ref().map(|row| row.lid.as_ref()).or(fallback)?;
-            let reverse = self.lid_to_entry.get_checked(lid).await.ok()?;
+            let forward = self.pn_to_entry.get_checked(phone).await?;
+            let Some(lid) = forward.as_ref().map(|row| row.lid.as_ref()).or(fallback) else {
+                return Ok(None);
+            };
+            let reverse = self.lid_to_entry.get_checked(lid).await?;
             if forward
                 .iter()
                 .chain(reverse.iter())
                 .any(|row| row.phone_number.as_ref() != phone || row.lid.as_ref() != lid)
             {
-                return None;
+                return Ok(None);
             }
             let (confirmed, _) = strongest_confirmation(forward.as_ref(), reverse.as_ref());
-            let owner = confirmed.or(forward.as_ref()).or(reverse.as_ref())?;
+            let Some(owner) = confirmed
+                .or(forward.as_ref())
+                .or(reverse.as_ref())
+                .or(indexed)
+            else {
+                return Ok(None);
+            };
             let reciprocal = unchanged(forward.as_deref(), reverse.as_deref());
             let observed = !owner.reverse_owner();
             if owner.is_retired_phone_observation()
@@ -240,34 +275,34 @@ impl LidPnCache {
                     row.is_retired_phone_observation() && row.created_at >= owner.created_at
                 })
             {
-                return None;
+                return Ok(None);
             }
-            if observed || !reciprocal {
+            if observed || !reciprocal || forward.is_none() {
                 let retired = self
                     .retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
-                    .await
-                    .ok()?;
+                    .await?;
                 if retired.is_some_and(|row| observed || row.created_at >= owner.created_at) {
-                    return None;
+                    return Ok(None);
                 }
-                let current = self.lid_to_entry.get_checked(lid).await.ok()?;
+                let current = self.lid_to_entry.get_checked(lid).await?;
                 if !unchanged(reverse.as_deref(), current.as_deref()) {
                     continue;
                 }
             }
             // Reassignment may leave the old reverse row intact. Validate
             // the phone last and allow one change within the same deadline.
-            let current = self.pn_to_entry.get_checked(phone).await.ok()?;
+            let current = self.pn_to_entry.get_checked(phone).await?;
             if unchanged(forward.as_deref(), current.as_deref()) {
-                return Some(Arc::clone(owner));
+                return Ok(Some(Arc::clone(owner)));
             }
         }
-        None
+        Ok(None)
     }
 
     pub(crate) async fn shared_device_route(&self, phone: &str) -> Option<LidPnEntry> {
-        self.shared_device_owner(phone, None)
+        self.shared_device_owner(phone, DeviceFallback::Lookup(None))
             .await
+            .ok()?
             .map(|row| row.to_entry())
     }
 
