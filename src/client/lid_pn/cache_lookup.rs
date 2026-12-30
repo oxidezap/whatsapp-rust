@@ -292,6 +292,7 @@ impl Client {
         // A timeout or disconnect can abandon a read. Once admitted, the
         // recovery worker must finish both local mapping writes under the guard.
         let admission = async {
+            let mut retried_owner = false;
             loop {
                 let snapshot = cache.await_picture_mapping_snapshot().await;
                 let mut owner = self
@@ -335,18 +336,26 @@ impl Client {
                     {
                         return Err(());
                     }
-                    if let Some((lid, reverse)) = fallback
-                        && let Some(entry) = Box::pin(cache.shared_device_route(phone)).await
-                        && entry.lid.as_ref() == lid.as_str()
-                        && reverse.is_none_or(|row| {
+                    if let Some((lid, reverse)) = fallback {
+                        let entry = Box::pin(cache.shared_device_route(phone)).await.ok_or(())?;
+                        // A replacement needs its own durable read. Retry once
+                        // under this deadline, then leave offline recovery to USync.
+                        if entry.lid.as_ref() != lid.as_str() {
+                            if retried_owner {
+                                return Err(());
+                            }
+                            retried_owner = true;
+                            continue;
+                        }
+                        if reverse.is_none_or(|row| {
                             row.phone_number == phone
                                 || (row.updated_at < entry.created_at
                                     && crate::lid_pn_cache::is_live_phone_authority(
                                         entry.learning_source,
                                     ))
-                        })
-                    {
-                        owner = DurablePhoneMatch::Live(entry);
+                        }) {
+                            owner = DurablePhoneMatch::Live(entry);
+                        }
                     }
                     return Ok::<_, ()>((guard, owner));
                 }
@@ -365,24 +374,27 @@ impl Client {
         if !scope.is_current(self) || &self.device_sync_account_and_revision() != binding {
             return Err(());
         }
-        let lid = match owner {
+        let restore = matches!(owner, DurablePhoneMatch::Stored(_)) && !cache.has_custom_store();
+        let entry = match owner {
             DurablePhoneMatch::Stored(mut row) => {
                 row.created_at = row.updated_at;
-                let entry = mapping_to_entry(row);
-                cache.restore_device_route(&entry, &guard).await;
-                entry.lid
+                mapping_to_entry(row)
             }
-            DurablePhoneMatch::Live(entry) => {
-                cache.index_device_pair(&entry, &guard).await;
-                entry.lid
-            }
+            DurablePhoneMatch::Live(entry) => entry,
             DurablePhoneMatch::Missing
             | DurablePhoneMatch::Rejected
             | DurablePhoneMatch::RejectedHistorical => return Ok(None),
             DurablePhoneMatch::Unsettled => return Err(()),
         };
+        // A remote write may commit after cancellation. Recovery only
+        // restores the mapping itself when both directions are local.
+        if restore {
+            cache.restore_guarded(&entry, &guard).await;
+        } else {
+            cache.index_device_pair(&entry, &guard).await;
+        }
         if scope.is_current(self) && &self.device_sync_account_and_revision() == binding {
-            Ok(Some(lid))
+            Ok(Some(entry.lid))
         } else {
             Err(())
         }

@@ -9,6 +9,12 @@ enum PhoneLookup<'a> {
     Durable(&'a LidPnMappingEntry),
 }
 
+enum DeviceUpdate<'a> {
+    Bind(DeviceRoute),
+    Publish(&'a Arc<CachedMapping>),
+    Forget(&'a CachedMapping),
+}
+
 impl LidPnCache {
     pub(crate) fn phone_is_suppressed(&self, phone: &str) -> bool {
         self.pn_to_entry.is_key_suppressed(phone)
@@ -233,6 +239,7 @@ impl LidPnCache {
         self.release_phone_hint(mapping).await;
     }
 
+    #[inline(never)]
     pub(super) async fn release_phone_hint(&self, mapping: &CachedMapping) {
         // Only an evictable route needs a fallback. A hash collision must
         // not consume a different phone's hint.
@@ -248,46 +255,81 @@ impl LidPnCache {
         }
     }
 
-    pub(super) async fn remember_device_route(&self, key: u32, route: DeviceRoute) {
-        let existing = self.contact_hash_to_lid.get(&key).await;
-        if let DeviceRoute::Phone(mapping) = &route
-            && mapping.is_retired_phone_observation()
-            && let Some(current) = existing.as_ref().and_then(ContactHashEntry::device)
-            && (!current.names_phone(&mapping.phone_number) || current.lid() != &mapping.lid)
-        {
-            return;
-        }
-        if let Some(ContactHashEntry::Picture(details)) = existing {
-            let mut details = Arc::unwrap_or_clone(details);
-            details.device = Some(route);
-            self.store_picture_details(key, details).await;
-        } else {
-            self.contact_hash_to_lid
-                .insert(key, ContactHashEntry::Device(route))
-                .await;
-        }
+    pub(super) fn remember_device_route(
+        &self,
+        key: u32,
+        route: DeviceRoute,
+    ) -> impl Future<Output = ()> {
+        self.update_device_route(key, DeviceUpdate::Bind(route))
+    }
+
+    pub(super) fn invalidate_moved_phone(&self, old: &CachedMapping) -> impl Future<Output = ()> {
+        self.update_device_route(old.phone_hash_key(), DeviceUpdate::Forget(old))
     }
 
     pub(super) async fn remember_device_phone(&self, mapping: &Arc<CachedMapping>) {
-        if mapping.is_retired_phone_observation() {
-            return self.remember_hydrated_phone(mapping).await;
-        }
-        let key = mapping.phone_hash_key();
-        let route = DeviceRoute::Phone(Arc::clone(mapping));
-        let entry = match self.contact_hash_to_lid.get(&key).await {
-            Some(ContactHashEntry::Picture(details)) => {
-                let mut details = Arc::unwrap_or_clone(details);
-                details.remove_bindings(|binding| {
-                    binding.lid != mapping.lid
-                        && binding.phone() == Some(mapping.phone_number.as_ref())
-                });
-                details.device = Some(route);
-                ContactHashEntry::Picture(Arc::new(details))
+        let update = if mapping.is_retired_phone_observation() {
+            DeviceUpdate::Bind(DeviceRoute::Phone(mapping.clone()))
+        } else {
+            DeviceUpdate::Publish(mapping)
+        };
+        self.update_device_route(mapping.phone_hash_key(), update)
+            .await;
+        self.release_phone_hint(mapping).await;
+    }
+
+    #[inline(never)]
+    async fn update_device_route(&self, key: u32, update: DeviceUpdate<'_>) {
+        let mut existing = self.contact_hash_to_lid.get(&key).await;
+        let current = existing.as_ref().and_then(ContactHashEntry::device);
+        let route = match update {
+            DeviceUpdate::Forget(old) => {
+                if !matches!(current, Some(DeviceRoute::Phone(row))
+                    if row.lid == old.lid && row.phone_number == old.phone_number && row.created_at <= old.created_at)
+                {
+                    return;
+                }
+                if let Some(ContactHashEntry::Picture(details)) = &mut existing {
+                    Arc::make_mut(details).remove_phone(&old.lid, &old.phone_number);
+                }
+                None
             }
-            _ => ContactHashEntry::Device(route),
+            DeviceUpdate::Bind(DeviceRoute::Lid(lid)) if matches!(current, Some(DeviceRoute::Phone(row)) if row.lid == lid && !row.is_retired_phone_observation()) =>
+            {
+                return;
+            }
+            DeviceUpdate::Bind(DeviceRoute::Phone(row))
+                if row.is_retired_phone_observation()
+                    && current.is_some_and(|known| {
+                        !known.names_phone(&row.phone_number) || known.lid() != &row.lid
+                    }) =>
+            {
+                return;
+            }
+            DeviceUpdate::Bind(route) => Some(route),
+            DeviceUpdate::Publish(row) => {
+                if let Some(ContactHashEntry::Picture(details)) = &mut existing {
+                    Arc::make_mut(details).remove_bindings(|binding| {
+                        binding.lid != row.lid && binding.phone() == Some(row.phone_number.as_ref())
+                    });
+                }
+                Some(DeviceRoute::Phone(row.clone()))
+            }
+        };
+        let entry = match (existing, route) {
+            (Some(ContactHashEntry::Picture(mut details)), route)
+                if route.is_some() || details.first.is_some() =>
+            {
+                Arc::make_mut(&mut details).device = route;
+                ContactHashEntry::Picture(details)
+            }
+            (_, Some(route)) => ContactHashEntry::Device(route),
+            (_, None) => {
+                self.contact_hash_to_lid.invalidate(&key).await;
+                return;
+            }
         };
         self.contact_hash_to_lid.insert(key, entry).await;
-        self.release_phone_hint(mapping).await;
     }
 
     pub(in super::super) async fn restore_warm_hashes(

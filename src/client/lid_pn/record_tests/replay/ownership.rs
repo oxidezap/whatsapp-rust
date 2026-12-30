@@ -1,5 +1,7 @@
 use super::*;
 
+mod movement;
+
 #[derive(Clone, Copy)]
 pub(super) enum ReadDelay {
     Yield,

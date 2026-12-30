@@ -624,6 +624,7 @@ impl LidPnCache {
         self.store_picture_details(key, entry).await;
     }
 
+    #[inline(never)]
     async fn remember_lid_hash(&self, mapping: &CachedMapping) {
         let key = mapping.lid_hash_key();
         let mut entry = self.contact_hash_details(key).await;
@@ -638,7 +639,13 @@ impl LidPnCache {
             lid: Arc::clone(&mapping.lid),
             alias: ContactAlias::Lid(witness),
         });
-        entry.device = Some(DeviceRoute::Lid(Arc::clone(&mapping.lid)));
+        // The direct picture binding must retain the recovered device's
+        // phone for invalidation after the host reverse row expires.
+        if !matches!(&entry.device, Some(DeviceRoute::Phone(row))
+            if row.lid == mapping.lid && row.phone_number == mapping.phone_number && !row.is_retired_phone_observation())
+        {
+            entry.device = Some(DeviceRoute::Lid(Arc::clone(&mapping.lid)));
+        }
         self.store_picture_details(key, entry).await;
     }
 

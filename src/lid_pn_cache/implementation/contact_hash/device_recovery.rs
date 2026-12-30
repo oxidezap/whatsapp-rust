@@ -11,20 +11,7 @@ impl LidPnCache {
             .await
     }
 
-    pub(crate) async fn restore_device_route(
-        &self,
-        entry: &LidPnEntry,
-        guard: &LidPnMutationGuard<'_>,
-    ) {
-        // Recovery can be cancelled at any await. A host store can complete
-        // a submitted write after cancellation, so only publish its local route.
-        if self.has_custom_store() {
-            self.index_device_pair(entry, guard).await;
-        } else {
-            self.restore_guarded(entry, guard).await;
-        }
-    }
-
+    #[inline(never)]
     pub(crate) async fn index_device_pair(
         &self,
         entry: &LidPnEntry,

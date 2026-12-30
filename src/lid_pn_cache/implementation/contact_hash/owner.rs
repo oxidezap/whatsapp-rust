@@ -165,13 +165,14 @@ impl LidPnCache {
                 .await;
             let current = latest.and_then(Result::ok).flatten();
             let updated = current.as_deref().filter(moved);
-            if let Some(old) = known
-                && updated.is_some_and(|new| new.phone_number != old.phone_number)
-            {
+            let previous =
+                known.filter(|old| updated.is_some_and(|new| new.phone_number != old.phone_number));
+            if let Some(old) = previous {
+                self.invalidate_moved_phone(old).await;
                 self.remember_unresolved_phone(old.phone_number.clone(), guard)
                     .await;
             }
-            if let Some(row) = updated.or(known) {
+            for row in [previous, updated.or(known)].into_iter().flatten() {
                 self.index_device_phone(&row.phone_number, Some(&entry.lid), guard)
                     .await;
             }
@@ -184,6 +185,7 @@ impl LidPnCache {
         self.remember_recovered_lid_hash(&entry.lid, guard).await;
     }
 
+    #[inline(never)]
     async fn index_device_phone(
         &self,
         phone: &Arc<str>,
@@ -203,6 +205,7 @@ impl LidPnCache {
 
     // A durable owner can receive device updates without being a live
     // correction for pictures or migration. Never infer either from a hint.
+    #[inline(never)]
     async fn shared_device_owner(
         &self,
         phone: &str,
