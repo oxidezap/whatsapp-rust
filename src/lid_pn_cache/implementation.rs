@@ -935,9 +935,9 @@ impl LidPnCache {
         }
         let previous_lid = self.lid_to_entry.get(&*entry.lid).await;
         if !record_topology && durable_owner && self.has_custom_store() {
-            let forward = previous_pn.as_deref();
-            let reverse = previous_lid.as_ref();
-            if !self.warm_pair_allowed(entry, forward, reverse, guard).await {
+            let rows = (previous_pn.as_deref(), previous_lid.as_deref());
+            if !self.warm_pair_allowed(entry, rows).await {
+                self.index_surviving_owners(entry, guard).await;
                 return;
             }
         }

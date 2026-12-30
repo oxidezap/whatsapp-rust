@@ -89,9 +89,7 @@ impl LidPnCache {
     pub(in super::super) async fn warm_pair_allowed(
         &self,
         entry: &LidPnEntry,
-        forward: Option<&CachedMapping>,
-        reverse: Option<&Arc<CachedMapping>>,
-        guard: &LidPnMutationGuard<'_>,
+        (forward, reverse): (Option<&CachedMapping>, Option<&CachedMapping>),
     ) -> bool {
         if crate::lid_pn_cache::is_ranked_historical_alias(entry.learning_source, entry.created_at)
         {
@@ -102,8 +100,6 @@ impl LidPnCache {
             && row.reverse_owner()
             && row.created_at > entry.created_at
         {
-            self.restore_warm_hashes(entry, Some(Arc::clone(row)), None)
-                .await;
             return false;
         }
         let exact = forward.filter(|row| row.lid == entry.lid);
@@ -130,16 +126,39 @@ impl LidPnCache {
             // A concurrent move can retire the forward row in place without
             // writing a marker. Both inputs to the repair must still match.
             if let Ok((lid, phone)) = self.shared_rows(&entry.lid, &entry.phone_number).await
-                && unchanged(reverse.map(Arc::as_ref), lid.as_deref())
+                && unchanged(reverse, lid.as_deref())
                 && unchanged(forward, phone.as_deref())
             {
                 return true;
             }
         }
+        false
+    }
+
+    pub(in super::super) async fn index_surviving_owners(
+        &self,
+        entry: &LidPnEntry,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        // Rejecting the snapshot rules out only that pair. Each side can
+        // now belong to a different contact, even after a concurrent move.
+        let (lid, phone) = futures::future::join(
+            self.lid_to_entry.get_checked(&*entry.lid),
+            self.phone_entry_checked(&entry.phone_number),
+        )
+        .await;
+        let moved = lid
+            .ok()
+            .flatten()
+            .filter(|row| row.phone_number != entry.phone_number && row.reverse_owner());
+        let reassigned = phone
+            .ok()
+            .flatten()
+            .filter(|row| row.lid != entry.lid && !row.is_retired_phone_observation());
+        self.restore_warm_hashes(entry, moved, reassigned).await;
         self.remember_recovered_lid_hash(&entry.lid, guard).await;
         self.remember_unresolved_phone(entry.phone_number.clone(), guard)
             .await;
-        false
     }
 
     pub(in super::super) fn current_phone_entry<'a>(
@@ -530,7 +549,7 @@ impl LidPnCache {
         durable: Option<&LidPnMappingEntry>,
     ) -> StoreResult<PicturePhoneOwner> {
         let Some((replacement, mut observation)) = self
-            .confirmed_phone_observation(phone, i64::MIN)
+            .confirmed_phone_observation(phone, durable.map_or(i64::MIN, |row| row.updated_at))
             .await
             .map_err(alias_cache_read_error)?
             .filter(|(lid, _)| {
@@ -546,9 +565,6 @@ impl LidPnCache {
                 .observation_evidence(&replacement, phone, &mut observation)
                 .await?
             {
-                _ if durable.is_some_and(|row| row.updated_at > observation.at) => {
-                    PicturePhoneOwner::Durable
-                }
                 ReversePhoneEvidence::Retired => PicturePhoneOwner::Durable,
                 ReversePhoneEvidence::Conflicting => PicturePhoneOwner::Contradicted(replacement),
                 evidence @ (ReversePhoneEvidence::Matching

@@ -66,13 +66,70 @@ async fn check_partial_refresh(failed: &str) {
 }
 
 #[tokio::test]
-async fn a_stale_startup_row_cannot_resurrect_a_retired_confirmation() {
-    for rank in [1, 3] {
-        check_stale_snapshot(rank).await;
+async fn an_unreadable_old_reverse_cannot_block_a_newer_stored_owner() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    confirm(&client, PHONE, 3).await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(NEXT, PHONE, 10))
+        .await
+        .unwrap();
+    host.fail_read(Some(FIRST));
+    assert!(
+        matches!(client.read_durable_phone_hash_owner(PHONE).await.unwrap(),
+        DurablePhoneMatch::Stored(owner) if owner.lid == NEXT)
+    );
+}
+
+#[tokio::test]
+async fn startup_indexes_both_current_pairs_when_the_snapshot_names_the_old_pair() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    confirm(&writer, OTHER, 5).await;
+    writer
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            NEXT,
+            PHONE,
+            6,
+            LearningSource::Usync,
+        ))
+        .await;
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    for _ in 0..2 {
+        cache
+            .warm_up([LidPnEntry::with_timestamp(
+                FIRST,
+                PHONE,
+                1,
+                LearningSource::Usync,
+            )])
+            .await;
+        for (id, owner) in [(PHONE, NEXT), (NEXT, NEXT), (FIRST, FIRST), (OTHER, FIRST)] {
+            assert_eq!(
+                cache
+                    .lid_for_contact_hash(contact_notification_hash(id))
+                    .await
+                    .as_deref(),
+                Some(owner),
+                "{id}"
+            );
+        }
     }
 }
 
-async fn check_stale_snapshot(rank: i64) {
+#[tokio::test]
+async fn a_stale_startup_row_cannot_resurrect_a_retired_confirmation() {
+    for rank in [1, 3] {
+        check_stale_snapshot(rank, false).await;
+        check_stale_snapshot(rank, true).await;
+    }
+}
+
+async fn check_stale_snapshot(rank: i64, fresh: bool) {
     let host = Arc::new(HostMappings::default());
     let client = host.open().await;
     let writer = host.open().await;
@@ -82,7 +139,12 @@ async fn check_stale_snapshot(rank: i64) {
         .put_lid_mapping(&row(FIRST, PHONE, rank))
         .await
         .unwrap();
-    confirm(&client, PHONE, 3).await;
+    let seed = if fresh {
+        host.open().await
+    } else {
+        client.clone()
+    };
+    confirm(&seed, PHONE, 3).await;
     host.fail_read(Some(PHONE));
     confirm(&writer, OTHER, 4).await;
     host.fail_read(None);
@@ -98,6 +160,24 @@ async fn check_stale_snapshot(rank: i64) {
         );
         assert!(client.lid_pn_cache.get_current_lid(PHONE).await.is_none());
         assert!(client.lid_pn_cache.get_phone_number(FIRST).await.is_none());
+        assert_eq!(
+            client
+                .lid_pn_cache
+                .lid_for_contact_hash(contact_notification_hash(FIRST))
+                .await
+                .as_deref(),
+            Some(FIRST)
+        );
+        if fresh {
+            assert_eq!(
+                client
+                    .lid_pn_cache
+                    .unresolved_phone_for_hash(contact_notification_hash(PHONE))
+                    .await
+                    .as_deref(),
+                Some(PHONE)
+            );
+        }
     }
 }
 
@@ -114,6 +194,14 @@ async fn a_move_during_startup_must_survive_snapshot_repair() {
     assert!(futures::poll!(startup.as_mut()).is_pending());
     confirm(&writer, OTHER, 5).await;
     startup.await;
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .lid_for_contact_hash(contact_notification_hash(OTHER))
+            .await
+            .as_deref(),
+        Some(FIRST)
+    );
     assert_eq!(
         client.lid_pn_cache.get_phone_number(FIRST).await.as_deref(),
         Some(OTHER)
