@@ -7594,10 +7594,14 @@ impl Client {
     /// Guards for memoized DM addressing. Reuses the stored lock expansion
     /// while the mapping generation is unchanged, since no learned mapping
     /// can have widened the alias set since; otherwise re-expands live so a
-    /// later-learned mapping fences its PN slot.
+    /// later-learned mapping fences its PN slot. The reuse is restricted to
+    /// locally stable caches: with a custom store or expiring entries, an
+    /// alias can change without a local write advancing the generation, so
+    /// those keep the live expansion.
     async fn dm_session_guards(&self, addressing: &wacore::send::DmSignalAddressing) -> DmGuards {
         let stored_generation = addressing.lock_generation();
-        if stored_generation.is_multiple_of(2)
+        if self.lid_pn_cache.is_unbounded_local()
+            && stored_generation.is_multiple_of(2)
             && self.lid_pn_cache.mutation_generation() == stored_generation
         {
             let guards = self.session_guards_for(addressing.lock_keys()).await;
