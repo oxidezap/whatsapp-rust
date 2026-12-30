@@ -18510,12 +18510,12 @@ mod tests {
             tokio::spawn(async move { client.flush_after_offline_delivery(generation).await })
         };
         poll_until("initial offline IQ", || transport.sent_count() == 1).await;
-        let hash = wacore::crypto::contact_notification_hash(&user.user);
+
         let binding = client.device_sync_account_and_revision();
         let shutdown = client.connection_shutdown_signal();
         let scope = crate::client::NotificationScope::new(generation, &shutdown);
         client
-            .queue_hashed_device_update(user.clone(), hash, scope, binding.clone(), true)
+            .queue_hashed_device_update(user.clone(), None, scope, binding.clone(), true)
             .await;
         client
             .flush_recovered_offline_contact(&user, &binding)

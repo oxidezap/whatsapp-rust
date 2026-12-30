@@ -175,7 +175,7 @@ impl Client {
     pub(crate) async fn resolve_device_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
         use crate::lid_pn_cache::DeviceHashTarget;
         let phone = match self.lid_pn_cache.device_hash_target(hash).await? {
-            DeviceHashTarget::Lid(lid) => return Some(lid),
+            DeviceHashTarget::Lid(lid, _) => return Some(lid),
             DeviceHashTarget::PhoneHint(phone) => phone,
         };
         let shutdown = self.connection_shutdown_signal();
@@ -217,7 +217,7 @@ impl Client {
             client
                 .queue_hashed_device_update(
                     jid,
-                    wacore::crypto::contact_notification_hash(&phone),
+                    client.lid_pn_cache.has_custom_store().then_some(phone),
                     scope,
                     binding,
                     is_offline,
@@ -229,7 +229,7 @@ impl Client {
     pub(crate) async fn queue_hashed_device_update(
         self: &Arc<Self>,
         jid: Jid,
-        hash: [u8; 3],
+        recovered_phone: Option<Arc<str>>,
         scope: NotificationScope<'_>,
         binding: (Option<Jid>, u64),
         is_offline: bool,
@@ -253,10 +253,7 @@ impl Client {
             .run(self, async {
                 let (alias, recovered) = if jid.is_lid() {
                     let alias = self.device_list_identity_alias(&jid).await;
-                    let recovered = self
-                        .lid_pn_cache
-                        .recovered_phone_at(&jid.user, hash)
-                        .await
+                    let recovered = recovered_phone
                         .filter(|phone| {
                             alias
                                 .as_ref()

@@ -320,7 +320,7 @@ async fn startup_repairs_a_colliding_lid_route_from_a_surviving_phone_row() {
         cache.warm_up([snapshot.clone()]).await;
         assert!(matches!(
             cache.device_hash_target(hash).await,
-            Some(DeviceHashTarget::Lid(lid)) if lid.as_ref() == expected
+            Some(DeviceHashTarget::Lid(lid, _)) if lid.as_ref() == expected
         ));
         assert!(matches!(
             cache.picture_hash_match(hash).await,

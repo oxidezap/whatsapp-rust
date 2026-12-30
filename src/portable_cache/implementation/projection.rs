@@ -20,6 +20,7 @@ where
 
     /// Avoid building a managed lookup future on an uncontended plain read.
     /// The projection runs under the read lock and must not reenter this cache.
+    #[inline(always)]
     pub(crate) fn get_projected<R>(
         &self,
         key: &K,

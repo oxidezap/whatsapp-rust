@@ -222,15 +222,14 @@ impl LidPnCache {
         &'a self,
         phone: &'a str,
         indexed: Option<&'a Arc<CachedMapping>>,
-    ) -> wacore::runtime::BoxFuture<'a, Option<Arc<CachedMapping>>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<Option<Arc<CachedMapping>>, ()>> {
         Box::pin(async move {
             let fallback = indexed.map_or(DeviceFallback::Lookup(None), DeviceFallback::Indexed);
             let check = self.shared_device_owner(phone, fallback);
-            match self.host_io(REPAIR_BUDGET, check).await {
-                Some(Ok(owner)) => owner,
-                // An unavailable store supplies no evidence of a move.
-                Some(Err(_)) | None => indexed.cloned(),
-            }
+            self.host_io(REPAIR_BUDGET, check)
+                .await
+                .ok_or(())?
+                .map_err(|_| ())
         })
     }
 

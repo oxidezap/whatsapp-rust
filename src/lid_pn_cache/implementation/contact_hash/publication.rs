@@ -286,14 +286,14 @@ impl LidPnCache {
         // The route may have outlived a different or nearly expired hint.
         hints.insert(key, old.phone_number.clone()).await;
         let evictable = self.contact_hash_to_lid.can_evict();
-        let mut replaced = false;
+        let mut replacement = None;
         self.contact_hash_to_lid
             .take_if(&key, &mut |entry| {
                 let Some(route) = entry.device() else {
                     return false;
                 };
                 if superseded(route) {
-                    replaced = !route.names_phone(&old.phone_number) || !evictable;
+                    replacement = Some(route.clone());
                     return false;
                 }
                 let ContactHashEntry::Picture(details) = entry else {
@@ -305,9 +305,24 @@ impl LidPnCache {
                 details.first.is_none()
             })
             .await;
-        if replaced {
+        if let Some(route) = replacement {
+            // An evictable winner still needs its own fallback. Leave a
+            // hint published by a later writer alone.
             hints
-                .remove_if(&key, &|phone| *phone == old.phone_number)
+                .take_if(&key, &mut |phone| {
+                    if *phone != old.phone_number {
+                        return false;
+                    }
+                    if evictable
+                        && let DeviceRoute::Phone(row) = &route
+                        && row.phone_hash_key() == key
+                        && !row.is_retired_phone_observation()
+                    {
+                        *phone = row.phone_number.clone();
+                        return false;
+                    }
+                    true
+                })
                 .await;
         }
     }
@@ -402,11 +417,16 @@ impl LidPnCache {
             if !self.has_custom_store() {
                 return;
             }
-            if let Some(owner) = self
+            let Ok(owner) = self
                 .recheck_colliding_phone(&active.phone_number, Some(active))
                 .await
-            {
-                if !super::super::same_entry(&owner, active) {
+            else {
+                return;
+            };
+            if let Some(owner) = owner {
+                if super::super::same_entry(&owner, active) {
+                    self.index_recovered_lid(&owner).await;
+                } else {
                     self.index_recovered_pair(&owner).await;
                 }
                 return;
@@ -417,7 +437,7 @@ impl LidPnCache {
             if self.has_custom_store()
                 && let Some(hints) = self.unresolved_device_phones()
                 && let Some(phone) = hints.get(&key).await
-                && let Some(owner) = self.recheck_colliding_phone(&phone, None).await
+                && let Ok(Some(owner)) = self.recheck_colliding_phone(&phone, None).await
             {
                 self.index_recovered_pair(&owner).await;
                 return;

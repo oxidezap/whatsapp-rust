@@ -22,9 +22,13 @@ impl LidPnCache {
     }
 
     pub(super) async fn index_recovered_pair(&self, row: &Arc<CachedMapping>) {
+        self.index_recovered_lid(row).await;
+        self.remember_hydrated_phone(row).await;
+    }
+
+    pub(super) async fn index_recovered_lid(&self, row: &Arc<CachedMapping>) {
         self.remember_device_route(row.lid_hash_key(), DeviceRoute::Phone(row.clone()))
             .await;
-        self.remember_hydrated_phone(row).await;
     }
 
     #[cfg(test)]
@@ -33,23 +37,41 @@ impl LidPnCache {
             .await
     }
 
-    /// The notification's own slot can still name the phone when the
-    /// reverse hash belongs to a different contact. Only use it for invalidation.
+    #[cfg(test)]
     pub(crate) async fn recovered_phone_at(&self, lid: &str, hash: [u8; 3]) -> Option<Arc<str>> {
-        if !self.has_custom_store() {
-            return None;
-        }
-        let entry = self
-            .contact_hash_to_lid
-            .get(&pack_contact_hash(hash))
-            .await?;
-        match entry.device()? {
-            DeviceRoute::Phone(row)
-                if row.lid.as_ref() == lid && !row.is_retired_phone_observation() =>
-            {
-                Some(row.phone_number.clone())
-            }
+        match self.device_hit(pack_contact_hash(hash)).await? {
+            DeviceHashTarget::Lid(found, phone) if found.as_ref() == lid => phone,
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lid_for_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
+        match self.device_hit(pack_contact_hash(hash)).await? {
+            DeviceHashTarget::Lid(lid, _) => Some(lid),
+            DeviceHashTarget::PhoneHint(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    async fn device_hit(&self, key: u32) -> Option<DeviceHashTarget> {
+        // Capture the invalidation alias with the route. Either slot may
+        // disappear while the host resolves its current alias.
+        let select = |entry: &ContactHashEntry| {
+            let route = entry.device()?;
+            let phone = match route {
+                DeviceRoute::Phone(row)
+                    if self.has_custom_store() && !row.is_retired_phone_observation() =>
+                {
+                    Some(row.phone_number.clone())
+                }
+                _ => None,
+            };
+            Some(DeviceHashTarget::Lid(route.lid().clone(), phone))
+        };
+        match self.contact_hash_to_lid.get_projected(&key, select) {
+            std::ops::ControlFlow::Break(value) => value.flatten(),
+            std::ops::ControlFlow::Continue(read) => read.await.flatten(),
         }
     }
 
@@ -105,11 +127,11 @@ impl LidPnCache {
     }
 
     pub(crate) async fn device_hash_target(&self, hash: [u8; 3]) -> Option<DeviceHashTarget> {
-        if let Some(lid) = self.lid_for_contact_hash(hash).await {
-            return Some(DeviceHashTarget::Lid(lid));
+        let key = pack_contact_hash(hash);
+        if let Some(hit) = self.device_hit(key).await {
+            return Some(hit);
         }
         let hints = self.unresolved_device_phones()?;
-        let key = pack_contact_hash(hash);
         // The writer publishes each replacement before removing its predecessor.
         // Pin a permanent hint miss until the route recheck so a second move
         // cannot remove that route in between. Evictable routes keep their hints.
@@ -117,15 +139,13 @@ impl LidPnCache {
         if let Some(phone) = hint {
             return Some(DeviceHashTarget::PhoneHint(phone));
         }
-        self.lid_for_contact_hash(hash)
-            .await
-            .map(DeviceHashTarget::Lid)
+        self.device_hit(key).await
     }
 
     #[cfg(test)]
     pub(crate) async fn unresolved_phone_for_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
         match self.device_hash_target(hash).await? {
-            DeviceHashTarget::Lid(_) => None,
+            DeviceHashTarget::Lid(..) => None,
             DeviceHashTarget::PhoneHint(phone) => Some(phone),
         }
     }
@@ -158,7 +178,7 @@ mod tests {
                 assert!(futures::poll!(read.as_mut()).is_pending());
                 drop(writer);
                 assert!(
-                    matches!(read.await, Some(DeviceHashTarget::Lid(found)) if found.as_ref() == lid)
+                    matches!(read.await, Some(DeviceHashTarget::Lid(found, _)) if found.as_ref() == lid)
                 );
             }
         }
@@ -234,6 +254,54 @@ mod tests {
                 Some(phone)
             );
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn a_replacement_keeps_its_fallback_after_competing_cleanup_and_eviction() {
+        use crate::cache_config::CacheEntryConfig;
+        let cache = LidPnCache::with_config(&CacheEntryConfig::new(None, 8), None);
+        let guard = cache.lock_mutation().await;
+        let old = LidPnEntry::with_timestamp(
+            "100000000000104",
+            "12025550104",
+            5,
+            crate::lid_pn_cache::LearningSource::Usync,
+        );
+        let other = LidPnEntry::with_timestamp(
+            "100000000000105",
+            "12025550105",
+            6,
+            crate::lid_pn_cache::LearningSource::Usync,
+        );
+        let hash = contact_notification_hash(&old.phone_number);
+        let key = pack_contact_hash(hash);
+        cache
+            .store_phone_hint(key, other.phone_number.clone())
+            .await;
+        cache.index_device_pair(&old, &guard).await;
+        let row = cache.device_phone_entry(&old.phone_number).await.unwrap();
+        let hints = cache.unresolved_device_phones().unwrap();
+        let held = hints.hold_read_for_test().await;
+        let mut forget = std::pin::pin!(cache.invalidate_moved_phone(&row));
+        assert!(futures::poll!(forget.as_mut()).is_pending());
+        let mut replacement = CachedMapping::new(other.clone(), 0, None, None);
+        let CachedMapping::Current(data) = &mut replacement else {
+            unreachable!()
+        };
+        data.phone_hash = wacore::types::byte_roles::PhoneHash::from_bytes(hash);
+        cache.remember_device_phone(&Arc::new(replacement)).await;
+        drop(held);
+        forget.await;
+        assert_eq!(
+            cache.lid_for_contact_hash(hash).await.as_ref(),
+            Some(&other.lid)
+        );
+        cache.contact_hash_to_lid.invalidate(&key).await;
+        assert_eq!(
+            cache.unresolved_phone_for_hash(hash).await.as_ref(),
+            Some(&other.phone_number)
+        );
     }
 
     #[tokio::test]
@@ -435,7 +503,7 @@ mod tests {
         for _ in 0..3 {
             clock.advance(idle / 2).unwrap();
             assert!(
-                matches!(cache.device_hash_target(hash).await, Some(DeviceHashTarget::Lid(found)) if found == lid)
+                matches!(cache.device_hash_target(hash).await, Some(DeviceHashTarget::Lid(found, _)) if found == lid)
             );
         }
         clock.advance(idle).unwrap();

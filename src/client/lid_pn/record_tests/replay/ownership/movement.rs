@@ -42,6 +42,10 @@ async fn check_collision_replacement(reconfirm: bool) {
             reader.resolve_device_contact_hash(hash).await.as_deref(),
             Some(FIRST)
         );
+        assert_eq!(
+            cache.recovered_device_phone(FIRST).await.as_deref(),
+            Some(PHONE)
+        );
         confirm(&writer, "12025550103", rank + 1).await;
         cache.warm_up([snapshot.clone()]).await;
         assert_eq!(
@@ -67,6 +71,43 @@ async fn check_collision_replacement(reconfirm: bool) {
         cache.recovered_device_phone(replacement).await.as_deref(),
         Some(PHONE)
     );
+}
+
+#[tokio::test]
+async fn a_selected_phone_survives_eviction_during_alias_resolution() {
+    let host = Arc::new(HostMappings::default());
+    let reader = host.open().await;
+    let cache = &reader.lid_pn_cache;
+    let hash = contact_notification_hash(PHONE);
+    {
+        let guard = cache.lock_mutation().await;
+        cache.index_device_pair(&stale_pair(), &guard).await;
+    }
+    let before = reader.device_topology.current();
+    let shutdown = reader.connection_shutdown_signal();
+    let scope = crate::client::NotificationScope::new(
+        reader.connection_generation.load(Ordering::Acquire),
+        &shutdown,
+    );
+    *host.delayed_read.lock().unwrap() = Some((FIRST, ReadDelay::Yield));
+    let Some(crate::lid_pn_cache::DeviceHashTarget::Lid(lid, phone)) =
+        cache.device_hash_target(hash).await
+    else {
+        panic!("expected the recovered device")
+    };
+    let mut update = std::pin::pin!(reader.queue_hashed_device_update(
+        Jid::lid(&*lid),
+        phone,
+        scope,
+        reader.device_sync_account_and_revision(),
+        true,
+    ));
+    assert!(futures::poll!(update.as_mut()).is_pending());
+    cache.evict_contact_hash_for_tests(PHONE).await;
+    *host.delayed_read.lock().unwrap() = None;
+    update.await;
+    let phones = crate::client::member_index::MemberIndex::from_users([PHONE]);
+    assert!(!reader.device_topology.unchanged_for(before, &phones));
 }
 
 #[tokio::test]
@@ -310,7 +351,7 @@ async fn startup_picture_binding_preserves_phone_invalidation_after_reverse_evic
     reader
         .queue_hashed_device_update(
             Jid::lid(NEXT),
-            contact_notification_hash(NEXT),
+            cache.recovered_device_phone(NEXT).await,
             scope,
             reader.device_sync_account_and_revision(),
             true,
