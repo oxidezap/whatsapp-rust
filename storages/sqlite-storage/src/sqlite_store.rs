@@ -135,71 +135,6 @@ pub(crate) async fn retry_backoff(delay_ms: u64) {
 
 pub(crate) type SqlitePool = crate::pool::Pool;
 
-#[derive(QueryableByName)]
-#[allow(dead_code)]
-struct DeviceRow {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    id: i32,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    lid: String,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    pn: String,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    registration_id: i32,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    noise_key: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    identity_key: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    signed_pre_key: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    signed_pre_key_id: i32,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    signed_pre_key_signature: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    adv_secret_key: Vec<u8>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    account: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    push_name: String,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    app_version_primary: i32,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    app_version_secondary: i32,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    app_version_tertiary: i64,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    app_version_last_fetched_ms: i64,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    edge_routing_info: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    props_hash: Option<String>,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    next_pre_key_id: i32,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    nct_salt: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    server_has_prekeys: bool,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    server_cert_chain: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    login_counter: i32,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    first_unupload_pre_key_id: i32,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    lid_migrated: bool,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    last_signed_pre_key_rotation_ms: i64,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    read_receipts_disabled: bool,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    server_client_expiration: Option<String>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    status_privacy: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    mobile_session_binding: crate::bounded_mobile_binding::GuardedMobileBinding,
-}
-
 /// One account in a database that holds several, as [`crate::SqliteDatabase::list_devices`]
 /// reports it.
 ///
@@ -2999,7 +2934,7 @@ impl SqliteStore {
         let row = self
             .read_query(move |conn| {
                 crate::upsert_queries::LoadDevice { id: device_id }
-                    .get_result::<DeviceRow>(conn)
+                    .get_result::<crate::upsert_queries::DeviceRow>(conn)
                     .optional()
                     .map_err(database_error)
             })
@@ -7392,6 +7327,49 @@ mod tests {
         SqliteStore::open(&db_name)
             .await
             .expect("Failed to create test store")
+    }
+
+    #[tokio::test]
+    async fn device_projection_rebinds_without_swapping_same_type_columns() {
+        use diesel::connection::{InstrumentationEvent, SimpleConnection};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let first = create_test_store().await;
+        let second = first.share_for_device(42);
+        first.create().await.unwrap();
+        second.create().await.unwrap();
+        let cached = Arc::new(AtomicUsize::new(0));
+        {
+            let mut conn = first.pool.get().unwrap();
+            conn.batch_execute(
+                "UPDATE device SET app_version_primary = 11, app_version_secondary = 22,
+                 app_version_tertiary = 3000000000, app_version_last_fetched_ms = 4000000000,
+                 next_pre_key_id = 51, first_unupload_pre_key_id = 32, login_counter = 9,
+                 server_has_prekeys = 1, lid_migrated = 0, read_receipts_disabled = 1
+                 WHERE id = 42",
+            )
+            .unwrap();
+            let observed = cached.clone();
+            conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+                if let InstrumentationEvent::CacheQuery { .. } = event {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        for _ in 0..2 {
+            assert_eq!(first.load().await.unwrap().unwrap().login_counter, 0);
+            assert!(first.share_for_device(43).load().await.unwrap().is_none());
+            let row = second.load().await.unwrap().unwrap();
+            assert_eq!(row.app_version_primary, 11);
+            assert_eq!(row.app_version_secondary, 22);
+            assert_eq!(row.app_version_tertiary, 3_000_000_000);
+            assert_eq!(row.app_version_last_fetched_ms, 4_000_000_000);
+            assert_eq!(row.next_pre_key_id, 51);
+            assert_eq!(row.first_unupload_pre_key_id, 32);
+            assert_eq!(row.login_counter, 9);
+            assert!(row.server_has_prekeys && !row.lid_migrated && row.read_receipts_disabled);
+        }
+        assert_eq!(cached.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
