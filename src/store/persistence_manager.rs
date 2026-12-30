@@ -688,10 +688,13 @@ impl PersistenceManager {
     /// Note: The backend should already be configured with the correct device_id
     /// (via SqliteDatabase::store for multi-account scenarios).
     pub async fn new(backend: Arc<dyn Backend>) -> Result<Self, StoreError> {
-        debug!("PersistenceManager: Ensuring device row exists.");
-        // Ensure a device row exists for this backend's device_id; create it if not.
-        let exists = backend.exists().await?;
-        if !exists {
+        if let Some(manager) = Self::restore(backend.clone()).await? {
+            return Ok(manager);
+        }
+
+        // A backend can reserve an empty row. Re-read after the existence
+        // check too, since another opener may have provisioned it meanwhile.
+        if !backend.exists().await? {
             debug!("PersistenceManager: No device row found. Creating new device row.");
             let id = backend.create().await?;
             debug!("PersistenceManager: Created device row with id={id}.");
@@ -2464,6 +2467,9 @@ impl PersistenceManager {
             .await
     }
 }
+
+#[cfg(test)]
+mod restore_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4411,25 +4417,6 @@ mod tests {
         assert!(
             !pm.read_receipts_pending_save_work(),
             "after the retry persists, the slow path is clean again"
-        );
-    }
-
-    #[tokio::test]
-    async fn status_privacy_persistence_survives_manager_restart() {
-        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
-        let pm = PersistenceManager::new(backend.clone()).await.unwrap();
-        let action = {
-            let mut proto_ = waproto::whatsapp::sync_action_value::StatusPrivacyAction::default();
-            proto_.mode = Some(waproto::protobuf::EnumValue::Unknown(99));
-            proto_.user_jid = vec!["120363000000000042@lid".into()];
-            proto_
-        };
-        pm.persist_status_privacy(&action).await.unwrap();
-
-        let restarted = PersistenceManager::new(backend).await.unwrap();
-        assert_eq!(
-            restarted.get_device_snapshot().status_privacy.as_deref(),
-            Some(&action)
         );
     }
 

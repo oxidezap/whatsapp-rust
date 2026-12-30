@@ -254,6 +254,7 @@ impl DeviceStore for ProbeBackend {
         self.backend.load().await
     }
     async fn exists(&self) -> Result<bool> {
+        self.before_call("exists").await;
         self.backend.exists().await
     }
     async fn create(&self) -> Result<i32> {

@@ -251,3 +251,131 @@ fn offline_replay(bencher: divan::Bencher, sqlite: bool) {
                 .expect("offline replay committed and acknowledged in order");
         });
 }
+
+mod connect {
+    use std::sync::Arc;
+    use tokio::time::Instant;
+    use whatsapp_rust::bench_support::connected_idle::{
+        Account, BackendFixture, ConnectionSample, wave_database,
+    };
+
+    const ACCOUNTS: u16 = 250;
+
+    struct Wave<'a> {
+        runtime: &'a tokio::runtime::Runtime,
+        accounts: Vec<Account>,
+        results: Vec<ConnectionSample>,
+        start: Option<Instant>,
+    }
+
+    impl Wave<'_> {
+        #[expect(
+            clippy::print_stderr,
+            reason = "opt-in timing report outside the sample"
+        )]
+        fn report(&self, start: Instant) {
+            let report =
+                |name: &str, interval: fn(Instant, &ConnectionSample) -> (Instant, Instant)| {
+                    let mut times = self
+                        .results
+                        .iter()
+                        .map(|sample| {
+                            let (a, b) = interval(start, sample);
+                            b.duration_since(a).as_micros()
+                        })
+                        .collect::<Vec<_>>();
+                    times.sort_unstable();
+                    let percentile = |p: usize| times[(p * times.len()).div_ceil(100) - 1];
+                    eprintln!(
+                        "{name} us p50={} p95={} p99={} max={}",
+                        percentile(50),
+                        percentile(95),
+                        percentile(99),
+                        percentile(100)
+                    );
+                };
+            report("queue", |start, s| (start, s.started));
+            report("restore", |_, s| (s.started, s.restored));
+            report("build", |_, s| (s.restored, s.built));
+            report("transport and hello", |_, s| (s.built, s.hello));
+            report("XX through success", |_, s| (s.hello, s.success));
+            report("login to active", |_, s| (s.success, s.active));
+            report("offline to ready", |_, s| (s.active, s.ready));
+            report("wave", |start, s| (start, s.ready));
+        }
+    }
+
+    impl Drop for Wave<'_> {
+        fn drop(&mut self) {
+            if let Some(start) = self.start
+                && std::env::var_os("WA_CONNECT_STAGES").is_some()
+            {
+                self.report(start);
+            }
+            self.runtime.block_on(async {
+                for sample in self.results.drain(..) {
+                    sample.session.shutdown().await.expect("shutdown");
+                }
+            });
+        }
+    }
+
+    /// All accounts enter the queue together. The CPU case uses one executor
+    /// thread. The SQLite case shares a single in-memory connection across four workers.
+    #[divan::bench(args = [false, true], sample_count = 5, sample_size = 1)]
+    fn paired_250(bencher: divan::Bencher, sqlite: bool) {
+        let runtime = if sqlite {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .expect("runtime")
+        } else {
+            super::runtime()
+        };
+        bencher
+            .with_inputs(|| {
+                let accounts = runtime.block_on(async {
+                    let db = if sqlite {
+                        Some(wave_database().await.expect("database"))
+                    } else {
+                        None
+                    };
+                    let mut accounts = Vec::with_capacity(usize::from(ACCOUNTS));
+                    for index in 1..=ACCOUNTS {
+                        let backend = match &db {
+                            Some(db) => Arc::new(db.store(i32::from(index))),
+                            None => BackendFixture::memory().backend(),
+                        };
+                        accounts.push(
+                            Account::prepare(index, backend)
+                                .await
+                                .expect("paired account"),
+                        );
+                    }
+                    accounts
+                });
+                Wave {
+                    runtime: &runtime,
+                    accounts,
+                    results: Vec::with_capacity(usize::from(ACCOUNTS)),
+                    start: None,
+                }
+            })
+            .bench_local_refs(|wave| {
+                wave.runtime.block_on(async {
+                    let start = Instant::now();
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for account in wave.accounts.drain(..) {
+                        tasks.spawn(account.connect());
+                    }
+                    while let Some(result) = tasks.join_next().await {
+                        wave.results
+                            .push(result.expect("login task").expect("ready"));
+                    }
+                    assert_eq!(wave.results.len(), usize::from(ACCOUNTS));
+                    wave.start = Some(start);
+                });
+            });
+    }
+}
