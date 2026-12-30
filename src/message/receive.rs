@@ -3311,11 +3311,11 @@ impl Client {
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
                         // Expiry deliberately ends recovery for this slot, but
                         // cannot poison a useful sibling's durable receipt.
-                        self.report_raw_enc_decrypt_failure(
+                        self.report_skmsg_decrypt_failure(
                             info,
-                            enc_index,
-                            Some(enc_type),
+                            payload,
                             EncDecryptFailureReason::NoSenderKey,
+                            false,
                         );
                         log::debug!(
                             "[msg:{}] Skipping retry for expired status from {}",
@@ -3329,11 +3329,11 @@ impl Client {
                     // a protocol-only sibling's successful response.
                     skdm_only = false;
                     expired_only = false;
-                    self.report_enc_decrypt_failure(
+                    self.report_skmsg_decrypt_failure(
                         info,
-                        enc_index,
-                        enc_type,
+                        payload,
                         EncDecryptFailureReason::NoSenderKey,
+                        true,
                     );
 
                     let sync_binding = self.device_sync_account_and_revision();
@@ -3388,12 +3388,7 @@ impl Client {
                         reason => reason,
                     };
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
-                        self.report_raw_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            Some(enc_type),
-                            reason,
-                        );
+                        self.report_skmsg_decrypt_failure(info, payload, reason, false);
                         log::debug!(
                             "[msg:{}] Ignoring decrypt error for expired status from {}: {:?}",
                             ObservedId::new(info.id.as_str()),
@@ -3404,7 +3399,7 @@ impl Client {
                     }
                     skdm_only = false;
                     expired_only = false;
-                    self.report_enc_decrypt_failure(info, enc_index, enc_type, reason);
+                    self.report_skmsg_decrypt_failure(info, payload, reason, true);
 
                     // Recoverable sender-key desync: retry receipt (prompts an SKDM
                     // resend), not a 500 NACK that would drop the message permanently.

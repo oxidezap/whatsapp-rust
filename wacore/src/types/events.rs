@@ -3608,6 +3608,38 @@ pub struct EncDecryptFailed {
     pub enc_type: Option<Cow<'static, str>>,
     /// Where the client stopped.
     pub reason: EncDecryptFailureReason,
+    /// The chain an `skmsg` was encrypted under, read from its plaintext header.
+    ///
+    /// `None` for every other type and for a body whose header does not parse.
+    /// It tells a sender whose distribution message was lost once (the same
+    /// `key_id` with a growing `iteration`) from one that keeps starting chains
+    /// this device is never given (a `key_id` that keeps changing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_key: Option<SenderKeyPosition>,
+}
+
+/// Which sender key, and how far along it, an `skmsg` names for itself.
+///
+/// The header is outside the ciphertext and nothing verified it: on a failure
+/// there was no key to check its signature against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct SenderKeyPosition {
+    /// The id the sender drew when it created the chain.
+    pub key_id: u32,
+    /// The message counter within that chain, from zero.
+    pub iteration: u32,
+}
+
+impl SenderKeyPosition {
+    /// Read the header of a serialized `SenderKeyMessage`.
+    pub fn from_skmsg(ciphertext: Bytes) -> Option<Self> {
+        let message = crate::libsignal::protocol::SenderKeyMessage::try_from(ciphertext).ok()?;
+        Some(Self {
+            key_id: message.key_id(),
+            iteration: message.iteration(),
+        })
+    }
 }
 
 /// Payload of [`Event::SentFrame`]: one marshaled stanza, exactly as it was

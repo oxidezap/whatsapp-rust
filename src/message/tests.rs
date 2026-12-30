@@ -21012,10 +21012,8 @@ async fn a_group_enc_without_a_sender_key_reports_no_sender_key() {
         ..Default::default()
     });
 
-    // Version 3 + protobuf + a 64-byte signature: parses as a SenderKeyMessage,
-    // so the lookup for the chain is what fails.
-    let mut skmsg = vec![0x33, 0x08, 0x01, 0x10, 0x01, 0x1A, 0x00];
-    skmsg.extend(vec![0u8; 64]);
+    // Version 3, key 7, iteration 2 and a 64-byte signature: only the lookup fails.
+    let skmsg = [&[0x33, 0x08, 0x07, 0x10, 0x02, 0x1A, 0x00][..], &[0; 64]].concat();
 
     client
         .clone()
@@ -21044,6 +21042,8 @@ async fn a_group_enc_without_a_sender_key_reports_no_sender_key() {
             EncDecryptFailureReason::NoSenderKey
         )],
     );
+    let chain = recorder.failures.lock().unwrap()[0].sender_key.unwrap();
+    assert_eq!((chain.key_id, chain.iteration), (7, 2));
     crate::test_utils::wait_for_outbound_tasks(&client).await;
 }
 

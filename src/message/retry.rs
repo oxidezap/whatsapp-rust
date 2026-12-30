@@ -140,6 +140,32 @@ impl Client {
             enc_index,
             Some(std::borrow::Cow::Borrowed(enc_type)),
             reason,
+            None,
+        );
+    }
+
+    /// [`Self::report_enc_decrypt_failure`] for an `skmsg` that reached the
+    /// cipher, naming the chain it was encrypted under. The header is parsed
+    /// only past the forwarding gate.
+    pub(crate) fn report_skmsg_decrypt_failure(
+        &self,
+        info: &Arc<MessageInfo>,
+        payload: &EncPayload,
+        reason: EncDecryptFailureReason,
+        fails_receipt: bool,
+    ) {
+        if fails_receipt && self.inbound_journal_enabled() {
+            self.inbound_commit_batch.live_retention.fail_receipt(info);
+        }
+        if !self.enc_decrypt_failed_forwarding_enabled() {
+            return;
+        }
+        self.dispatch_enc_decrypt_failure(
+            info,
+            payload.enc_index,
+            Some(std::borrow::Cow::Borrowed(payload.enc_type.as_wire_str())),
+            reason,
+            crate::types::events::SenderKeyPosition::from_skmsg(payload.ciphertext.clone()),
         );
     }
 
@@ -162,6 +188,7 @@ impl Client {
             enc_index,
             enc_type.map(|enc_type| std::borrow::Cow::Owned(enc_type.to_owned())),
             reason,
+            None,
         );
     }
 
@@ -171,6 +198,7 @@ impl Client {
         enc_index: usize,
         enc_type: Option<std::borrow::Cow<'static, str>>,
         reason: EncDecryptFailureReason,
+        sender_key: Option<crate::types::events::SenderKeyPosition>,
     ) {
         self.core.event_bus.dispatch(Event::EncDecryptFailed(
             crate::types::events::EncDecryptFailed::builder()
@@ -178,6 +206,7 @@ impl Client {
                 .enc_index(enc_index)
                 .maybe_enc_type(enc_type)
                 .reason(reason)
+                .maybe_sender_key(sender_key)
                 .build(),
         ));
     }
