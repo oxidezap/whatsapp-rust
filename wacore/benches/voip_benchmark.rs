@@ -1,10 +1,9 @@
 //! VoIP media-plane hot paths: the per-packet work a live 1:1 call pays every 60 ms each way on
 //! audio, and ~1200 times a second on video.
-//! Two layers are benched so a regression can be localized: the raw primitives (MLow encode/decode,
-//! E2E-SRTP protect/unprotect, the AES-CTR payload cipher, SFrame, H.264 packetize/depacketize) and
-//! the full engine inputs that compose them (`on_mic`, `on_rtp`). `divan::AllocProfiler` is wired as
-//! the global allocator so each row reports allocation count + bytes alongside wall time -- the codec
-//! dominates CPU, but the crypto/framing seam is where the avoidable per-packet allocations live.
+//! The duplex rows measure two-way traffic with virtual packet timing.
+
+#[path = "voip_benchmark/duplex.rs"]
+mod duplex;
 
 use bytes::Bytes;
 use divan::{Bencher, black_box};

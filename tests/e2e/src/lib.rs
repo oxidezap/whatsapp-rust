@@ -23,7 +23,22 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
 use whatsapp_rust_ureq_http_client::UreqHttpClient;
 
-async fn wait_for_initial_prekeys(
+/// Transport close can finish before the reader retires its connection.
+pub async fn wait_for_disconnected(
+    client: &whatsapp_rust::Client,
+    timeout_secs: u64,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+    while client.is_socket_connected() {
+        if tokio::time::Instant::now() >= deadline && client.is_socket_connected() {
+            anyhow::bail!("Timed out after {timeout_secs}s waiting for the client to go offline");
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+    }
+    Ok(())
+}
+
+pub async fn wait_for_initial_prekeys(
     client: &whatsapp_rust::Client,
     timeout: tokio::time::Duration,
 ) -> anyhow::Result<()> {
@@ -59,10 +74,6 @@ fn mock_server_authority() -> String {
         .to_owned()
 }
 
-/// Translate the `MOCK_SERVER_URL` (a `ws[s]://host:port/ws/chat` WebSocket
-/// URL) to the matching admin HTTP URL for the QR-scan endpoint exposed by
-/// bartender. Same host/port, scheme `ws`→`http` / `wss`→`https`, path
-/// `/admin/mock-phone/scan-qr`.
 fn mock_admin_scan_qr_url() -> String {
     let ws = mock_server_url();
     let http_scheme = if ws.starts_with("wss://") {
@@ -79,20 +90,24 @@ pub fn is_last_history_chunk(event: &Event) -> bool {
         if sync.sync_type() == wa::history_sync::HistorySyncType::NON_BLOCKING_DATA as i32)
 }
 
+pub async fn scan_pairing_qr(code: &str) -> anyhow::Result<()> {
+    let req = HttpRequest::post(mock_admin_scan_qr_url()).with_body(code.as_bytes().to_vec());
+    let response = UreqHttpClient::new().execute(req).await?;
+    anyhow::ensure!(
+        (200..300).contains(&response.status_code),
+        "QR scan returned HTTP {}",
+        response.status_code
+    );
+    Ok(())
+}
+
 async fn pair_and_wait_for_history(
     events: async_channel::Receiver<Arc<Event>>,
 ) -> anyhow::Result<()> {
     loop {
         let event = events.recv().await?;
         if let Event::PairingQrCode(qr) = &*event {
-            let req =
-                HttpRequest::post(mock_admin_scan_qr_url()).with_body(qr.code.as_bytes().to_vec());
-            let response = UreqHttpClient::new().execute(req).await?;
-            anyhow::ensure!(
-                (200..300).contains(&response.status_code),
-                "QR scan returned HTTP {}",
-                response.status_code
-            );
+            scan_pairing_qr(&qr.code).await?;
             break;
         }
     }
@@ -609,32 +624,8 @@ impl TestClient {
 
     // ── Connection lifecycle ────────────────────────────────────────────────
 
-    /// Wait until the current connection is torn down.
-    ///
-    /// `reconnect()` / `reconnect_immediately()` only ask the transport to
-    /// close; the client is still bookkeeping-connected until the run loop
-    /// finishes `cleanup_connection_state`. Offline tests must observe that
-    /// transition before acting, and polling it is bounded and self-reporting
-    /// where a fixed sleep is neither.
     pub async fn wait_for_disconnected(&self, timeout_secs: u64) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
-
-        loop {
-            if !self.client.is_socket_connected() {
-                return Ok(());
-            }
-
-            // Re-sample the flag: the teardown runs on another task and can flip it
-            // between the check above and the deadline expiring, and a disconnect
-            // that lands in that window is a success, not a timeout.
-            if tokio::time::Instant::now() >= deadline && self.client.is_socket_connected() {
-                return Err(anyhow::anyhow!(
-                    "Timed out after {timeout_secs}s waiting for the client to go offline"
-                ));
-            }
-
-            tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
-        }
+        wait_for_disconnected(&self.client, timeout_secs).await
     }
 
     /// Take the client offline and keep it there until [`come_back_online`](Self::come_back_online).

@@ -372,10 +372,21 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "bench-integration"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "async-channel",
  "codspeed-divan-compat",
  "e2e-tests",
  "env_logger",
+ "flate2",
+ "futures",
+ "nix",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "tokio",
+ "ureq",
  "whatsapp-rust",
 ]
 
@@ -4672,9 +4683,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.1",
  "errno",

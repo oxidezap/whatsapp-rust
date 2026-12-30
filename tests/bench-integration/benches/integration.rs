@@ -309,3 +309,43 @@ fn reconnect(bencher: divan::Bencher) {
             });
         });
 }
+
+/// One admission window of fresh QR logins. Stop on readiness and prekey
+/// publication. Opening the shared database and closing clients are setup costs.
+#[divan::bench(args=[false,true], sample_count=1, sample_size=1)]
+fn fresh_login_window(bencher: divan::Bencher, sqlite: bool) {
+    use bench_integration::{Fleet, Store};
+    struct Window {
+        store: Option<Store>,
+        fleet: Option<Fleet>,
+    }
+    impl Drop for Window {
+        fn drop(&mut self) {
+            if let Some(fleet) = self.fleet.take() {
+                rt().block_on(fleet.close()).expect("close login window");
+            }
+        }
+    }
+    let runtime = rt();
+    bencher
+        .with_inputs(|| Window {
+            store: Some(if sqlite {
+                runtime
+                    .block_on(Store::sqlite())
+                    .expect("shared WAL database")
+            } else {
+                Store::Memory
+            }),
+            fleet: None,
+        })
+        .bench_local_refs(|sample| {
+            sample.fleet = Some(
+                runtime
+                    .block_on(Fleet::connect(
+                        16,
+                        sample.store.take().expect("unused store"),
+                    ))
+                    .expect("16 fresh logins"),
+            );
+        });
+}

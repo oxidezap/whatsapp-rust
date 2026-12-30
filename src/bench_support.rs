@@ -15,13 +15,8 @@
 //!   client that has already resolved the group holds them. No usync or
 //!   group-info IQ is issued, which is also why no IQ response has to be faked.
 //!
-//! Everything a real client resolves once and holds across sends — the
-//! `Arc<GroupRoutingInfo>`, the resolved device set, the sender key, the warm marks —
-//! is established in [`GroupSendHarness::new`](crate::bench_support::GroupSendHarness::new),
-//! outside anything a benchmark measures. That is deliberate: PR #1279 found that building an N-participant
-//! `GroupRoutingInfo` *inside* the measured body was the entirety of the apparent
-//! per-member growth in the `wacore` benchmark. A fixture that scales with the
-//! sweep parameter measures the fixture.
+//! Group routing metadata is prepared before measurement. The first send
+//! distributes sender keys. Warm samples start after two sends.
 //!
 //! Only compiled under the non-default `bench-harness` feature.
 
@@ -143,6 +138,23 @@ impl GroupSendHarness {
     /// for own devices only", not "needs nothing". A harness with no companion
     /// would measure a state production rarely sits in.
     pub fn new(group_size: usize) -> Self {
+        let fixture = Self::unsent(group_size);
+        fixture.runtime.block_on(async {
+            send_once(&fixture.client, &fixture.group).await;
+            send_once(&fixture.client, &fixture.group).await;
+            settle_signal_flush_worker(&fixture.client).await;
+        });
+        fixture
+    }
+
+    pub fn send_payload(&self, message: wa::Message) {
+        self.runtime
+            .block_on(self.client.send_message(self.group.clone(), message))
+            .expect("group send");
+    }
+
+    /// Sessions and membership exist, but no sender key has been distributed.
+    pub fn unsent(group_size: usize) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -285,30 +297,13 @@ async fn build_fixture(group_size: usize) -> Fixture {
     for participant in &participants {
         seed_peer_session(&client, participant).await;
     }
-    // Our own companion is the exception: it is re-targeted on EVERY send
-    // (WA Web `!isMeDevice`), so it is the one session whose state every
-    // measured iteration depends on. A one-way `process_prekey_bundle` leaves
-    // the initiator holding an unacknowledged pre-key, and `message_encrypt`
-    // then emits a `pkmsg` — wrapping the identity key, base key and
-    // registration id — forever, because the sink transport can never deliver
-    // the reply that clears it. That would measure first contact on every
-    // iteration instead of the warm pairwise send. Established both ways, and
-    // asserted below, for the same reason `wacore`'s DM fan-out benchmark
-    // asserts it.
+    // WA Web re-targets our companion on every send. A one-way session would
+    // keep producing pkmsg because the sink cannot acknowledge its pre-key.
     let companion = own_pn.with_device(1);
     establish_acknowledged_session(&client, &companion).await;
 
     let group: Jid = GROUP_JID.parse().expect("group jid");
-    // Self is in the participant list, as the server's group metadata has it —
-    // you are a member of the group you send to. Leaving it out is not a
-    // harmless simplification: `ensure_self_in_group` runs per send and CLONES
-    // the whole `GroupRoutingInfo` when self is absent, so a self-less fixture charges
-    // every send an N-participant copy no real send performs. Measured both
-    // ways at 512 members, that artifact alone is 22,836 instructions per send
-    // (525,989 self-absent vs 503,153 self-present) — 45 instructions per
-    // member, which would have roughly doubled the per-member slope this sweep
-    // reports. Same class of error as the one PR #1279 removed from the
-    // `wacore` sweep.
+    // Omitting self makes ensure_self_in_group clone the entire roster per send.
     participants.push(own_pn.to_non_ad());
     let group_info = Arc::new(GroupRoutingInfo::new(participants, AddressingMode::Pn));
     client
@@ -317,14 +312,6 @@ async fn build_fixture(group_size: usize) -> Fixture {
         .await;
 
     install_offline_socket(&client).await;
-
-    // Two sends, both outside every measurement: the first is cold (creates the
-    // sender key and distributes to all `group_size` members), the second
-    // establishes the warm memos. A benchmark measures send three onwards.
-    send_once(&client, &group).await;
-    send_once(&client, &group).await;
-
-    settle_signal_flush_worker(&client).await;
 
     Fixture {
         client,
@@ -631,6 +618,16 @@ pub struct DmSendHarness {
 }
 
 impl DmSendHarness {
+    pub fn with_peer<T>(&self, f: impl AsyncFnOnce(&Client, &Jid) -> T) -> T {
+        self.runtime.block_on(f(&self.client, &self.to))
+    }
+
+    pub fn send_payload(&self, message: wa::Message) {
+        self.runtime
+            .block_on(self.client.send_message(self.to.clone(), message))
+            .expect("DM send");
+    }
+
     pub fn new(peer_devices: usize, addressing: DmAddressing) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

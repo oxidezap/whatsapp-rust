@@ -5,10 +5,21 @@ edition = "2024"
 rust-version.workspace = true
 publish = false
 
+[features]
+calls = ["whatsapp-rust/voip"]
+
 [dependencies]
-divan = { workspace = true }
+anyhow = { workspace = true, features = ["std"] }
+async-channel.workspace = true
 e2e-tests = { path = "../e2e" }
-env_logger = { workspace = true }
+flate2.workspace = true
+futures.workspace = true
+rand.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider"] }
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 whatsapp-rust = { path = "../..", default-features = false, features = [
     "bench-harness",
@@ -16,11 +27,25 @@ whatsapp-rust = { path = "../..", default-features = false, features = [
     "tokio-runtime",
     "tokio-native",
     "signal",
+    "sqlite-storage-bundled",
+    "tokio-transport",
+    "ureq-client",
 ] }
 
 [[bench]]
 name = "integration"
 harness = false
 
+[[bench]]
+name = "workloads"
+harness = false
+
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["process", "time"] }
+
+[dev-dependencies]
+divan.workspace = true
+env_logger.workspace = true
