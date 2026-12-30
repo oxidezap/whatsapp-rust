@@ -579,3 +579,61 @@ fn neteq_invalid_envelope_cannot_prime_a_retired_source() {
     assert_eq!(eng.media_stats().neteq_resets, 1);
     assert_eq!(eng.media_stats().audio_frames_decoded, 6);
 }
+
+#[test]
+fn neteq_rapid_handovers_keep_each_retired_source_separate() {
+    let frame = &mlow_tone_frames(1)[0];
+    let mut eng = allocated_engine();
+    eng.enable_neteq();
+    for ssrc in 1..=3 {
+        neteq_packet(&mut eng, u64::from(ssrc - 1) * 20, ssrc, 0, 0, 120, frame);
+    }
+    neteq_packet(&mut eng, 60, 1, 1, 960, 120, frame);
+    neteq_packet(&mut eng, 100, 3, 1, 960, 120, frame);
+    assert_eq!(eng.media_stats().neteq_resets, 2);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+    neteq_packet(&mut eng, 165, 1, 2, 1920, 120, frame);
+    neteq_packet(&mut eng, 175, 2, 3, 2880, 120, frame);
+    assert_eq!(eng.media_stats().neteq_resets, 2);
+    neteq_packet(&mut eng, 195, 2, 4, 3840, 120, frame);
+    assert_eq!(eng.media_stats().neteq_resets, 3);
+    neteq_packet(&mut eng, 210, 1, 3, 2880, 120, frame);
+    assert_eq!(eng.media_stats().neteq_resets, 3);
+    neteq_packet(&mut eng, 621, 1, 4, 3840, 120, frame);
+    assert_eq!(eng.media_stats().neteq_resets, 4);
+}
+
+#[test]
+fn neteq_stall_cannot_restart_with_pre_flush_speech() {
+    let frame = &mlow_tone_frames(1)[0];
+    for render_first in [true, false] {
+        let mut eng = allocated_engine();
+        eng.enable_neteq();
+        for (i, seq) in [u16::MAX - 1, 0].into_iter().enumerate() {
+            neteq_packet(
+                &mut eng,
+                i as u64 * 60,
+                1,
+                seq,
+                (i as u32) * 1920,
+                120,
+                frame,
+            );
+        }
+        eng.handle_input(60, Input::Timeout);
+        if render_first {
+            eng.handle_input(260, Input::Timeout);
+        }
+        let discarded = eng.media_stats().neteq_discarded_packets;
+        neteq_packet(&mut eng, 270, 1, u16::MAX, 960, 120, frame);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+        assert_eq!(eng.media_stats().neteq_discarded_packets, discarded + 1);
+        neteq_packet(&mut eng, 280, 1, 1, 2880, 120, frame);
+        assert_eq!(eng.media_stats().neteq_resets, 1);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+        neteq_packet(&mut eng, 300, 1, u16::MAX - 2, u32::MAX - 959, 120, frame);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+        neteq_packet(&mut eng, 1000, 1, 0, 0, 120, frame);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+    }
+}

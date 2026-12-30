@@ -23,7 +23,9 @@ pub(super) struct Receiver {
     frame: AudioFrame,
     bytes: Vec<u8>,
     source: Option<Source>,
-    retired: Option<Retired>,
+    retired: Vec<Retired>,
+    candidate: Option<(u32, u16)>,
+    resume_after: Option<u16>,
     first_ms: Option<Millis>,
     last_ms: Millis,
     newest_ts: u32,
@@ -41,7 +43,6 @@ struct Source {
 struct Retired {
     source: Source,
     switched: Millis,
-    candidate: Option<u16>,
 }
 
 impl Source {
@@ -75,7 +76,9 @@ impl Receiver {
             frame: AudioFrame::new(),
             bytes: Vec::with_capacity(3840),
             source: None,
-            retired: None,
+            retired: Vec::new(),
+            candidate: None,
+            resume_after: None,
             first_ms: None,
             last_ms: 0,
             newest_ts: 0,
@@ -116,27 +119,23 @@ impl Receiver {
         stats: &mut CallMediaStats,
         has_media: impl FnOnce() -> bool,
     ) -> bool {
-        let Some(retired) = &mut self.retired else {
+        let Some(retired) = self.retired.iter().find(|old| {
+            old.source.ssrc == header.ssrc && now.saturating_sub(old.switched) < IDLE_MS
+        }) else {
             return false;
         };
-        if now.saturating_sub(retired.switched) >= IDLE_MS {
-            self.retired = None;
-            return false;
-        }
-        if retired.source.ssrc != header.ssrc {
-            return false;
-        }
         // A marker can also arrive late. Require two advancing packets
         // without intervening progress from the active source.
         if retired.source.advances(header.sequence_number) && has_media() {
-            if let Some(first) = retired.candidate
+            if let Some((ssrc, first)) = self.candidate
+                && ssrc == header.ssrc
                 && (header.sequence_number.wrapping_sub(first) as i16) > 0
                 && let Some(active) = self.source
                 && now.saturating_sub(self.last_ms) >= u64::from(active.duration_ms)
             {
                 return false;
             }
-            retired.candidate.get_or_insert(header.sequence_number);
+            self.candidate = Some((header.ssrc, header.sequence_number));
         }
         self.count_drop(stats);
         true
@@ -149,17 +148,24 @@ impl Receiver {
         samples: usize,
         stats: &mut CallMediaStats,
     ) -> bool {
-        if let Some(first) = self.first_ms
-            && !self.changes_source(header.ssrc)
-            && (header.timestamp.wrapping_sub(self.newest_ts) as i32) <= 0
-            && !self.stalled(now, first)
-            && now.saturating_sub(self.last_ms) <= IDLE_MS
-            && self.depth_ms() + samples.div_ceil(16) > MAX_DELAY_MS as usize
-        {
-            self.count_drop(stats);
-            return true;
+        if self.changes_source(header.ssrc) || now.saturating_sub(self.last_ms) > IDLE_MS {
+            return false;
         }
-        false
+        let stale = match self.first_ms {
+            Some(first) if !self.stalled(now, first) => {
+                self.resume_after
+                    .is_some_and(|floor| (header.sequence_number.wrapping_sub(floor) as i16) <= 0)
+                    || ((header.timestamp.wrapping_sub(self.newest_ts) as i32) <= 0
+                        && self.depth_ms() + samples.div_ceil(16) > MAX_DELAY_MS as usize)
+            }
+            _ => self
+                .source
+                .is_some_and(|s| !s.advances(header.sequence_number)),
+        };
+        if stale {
+            self.count_drop(stats);
+        }
+        stale
     }
 
     fn depth_ms(&self) -> usize {
@@ -198,6 +204,9 @@ impl Receiver {
             stats.neteq_errors = stats.neteq_errors.saturating_add(1);
             return false;
         }
+        if self.reject_late(now, header, samples.len(), stats) {
+            return false;
+        }
         self.clock.set_time_us(micros(now));
         let incoming_ms = samples.len().div_ceil(16);
         let newer = (header.timestamp.wrapping_sub(self.newest_ts) as i32) > 0;
@@ -209,10 +218,6 @@ impl Receiver {
             {
                 self.flush(stats);
             } else if before + incoming_ms > MAX_DELAY_MS as usize {
-                if !newer {
-                    self.count_drop(stats);
-                    return false;
-                }
                 // NetEq exposes no head trim. Consume only the excess in 10 ms
                 // blocks. Bound work to one maximum packet even during loss,
                 // when a pull can produce PLC without draining queued samples.
@@ -256,14 +261,27 @@ impl Receiver {
         if self.first_ms.is_none() || newer {
             self.newest_ts = header.timestamp;
         }
+        if self.first_ms.is_none() {
+            self.resume_after = self
+                .source
+                .filter(|s| s.ssrc == header.ssrc && now.saturating_sub(self.last_ms) <= IDLE_MS)
+                .map(|s| s.sequence);
+        }
         if let Some(previous) = self.source
             && previous.ssrc != header.ssrc
         {
-            self.retired = (now.saturating_sub(self.last_ms) <= IDLE_MS).then_some(Retired {
-                source: previous,
-                switched: now,
-                candidate: None,
+            self.retired.retain(|old| {
+                old.source.ssrc != header.ssrc && now.saturating_sub(old.switched) < IDLE_MS
             });
+            if now.saturating_sub(self.last_ms) <= IDLE_MS {
+                if self.retired.len() == super::session::SRTP_REPLAY_STREAM_CAP - 1 {
+                    self.retired.remove(0);
+                }
+                self.retired.push(Retired {
+                    source: previous,
+                    switched: now,
+                });
+            }
         }
         // A reordered packet can fill a gap but cannot set the next arrival deadline.
         if self.first_ms.is_none()
@@ -276,8 +294,14 @@ impl Receiver {
                 sequence: header.sequence_number,
                 duration_ms: incoming_ms as u8,
             });
-            if let Some(retired) = &mut self.retired {
-                retired.candidate = None;
+            self.candidate = None;
+            // Once the SRTP replay window has moved past the flush boundary,
+            // no packet from before the stall can reach playout.
+            if self.resume_after.is_some_and(|floor| {
+                u64::from(header.sequence_number.wrapping_sub(floor))
+                    >= super::session::SRTP_REPLAY_WINDOW_BITS
+            }) {
+                self.resume_after = None;
             }
             self.last_ms = now;
         }
@@ -331,6 +355,33 @@ mod tests {
             extension_word: None,
             video_extension: None,
         }
+    }
+
+    #[test]
+    fn retired_sources_are_bounded_and_expire_independently() {
+        let mut rx = Receiver::new().unwrap();
+        let mut stats = CallMediaStats::default();
+        let cap = super::super::session::SRTP_REPLAY_STREAM_CAP;
+        for i in 0..(2 * cap) {
+            let packet = RtpHeader {
+                ssrc: i as u32,
+                ..header(0)
+            };
+            assert!(rx.insert(i as u64, packet, [1; 960].into_iter(), &mut stats));
+            assert_eq!(rx.retired.len(), i.min(cap - 1));
+        }
+        let oldest = RtpHeader {
+            ssrc: cap as u32,
+            ..header(0)
+        };
+        let next = RtpHeader {
+            ssrc: oldest.ssrc + 1,
+            ..header(0)
+        };
+        let expiry = cap as u64 + 1 + IDLE_MS;
+        assert!(rx.reject_retired(expiry - 1, oldest, &mut stats, || true));
+        assert!(!rx.reject_retired(expiry, oldest, &mut stats, || true));
+        assert!(rx.reject_retired(expiry, next, &mut stats, || true));
     }
 
     #[test]
