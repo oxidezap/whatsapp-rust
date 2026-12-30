@@ -24,7 +24,7 @@ pub(super) struct Receiver {
     bytes: Vec<u8>,
     source: Option<Source>,
     retired: Vec<Retired>,
-    candidate: Option<u32>,
+    candidate: Option<Source>,
     resume_after: Option<u16>,
     first_ms: Option<Millis>,
     last_ms: Millis,
@@ -123,19 +123,24 @@ impl Receiver {
         }) else {
             return false;
         };
-        // A marker can also arrive late. Require two advancing packets
-        // without intervening progress from the active source.
-        if retired.source.advances(header.sequence_number) {
-            if self.candidate == Some(header.ssrc)
-                && let Some(active) = self.source
-                && now.saturating_sub(self.last_ms) >= u64::from(active.duration_ms)
-            {
-                // Only insert() commits a handover. The decoder may produce
-                // no PCM, so keep the last candidate available for a retry.
-                return false;
-            }
+        // Remember the newest arrival even if decoding fails. Until the
+        // active stream advances, a retry only has to beat the candidate
+        // that opened this attempt. After insert() clears it, delayed
+        // packets must beat the newest arrival to start another attempt.
+        let advances = retired.source.advances(header.sequence_number);
+        if advances {
             retired.source.sequence = header.sequence_number;
-            self.candidate = Some(header.ssrc);
+        }
+        if let Some(candidate) = self.candidate
+            && candidate.ssrc == header.ssrc
+            && candidate.advances(header.sequence_number)
+            && let Some(active) = self.source
+            && now.saturating_sub(self.last_ms) >= u64::from(active.duration_ms)
+        {
+            return false;
+        }
+        if advances {
+            self.candidate = Some(retired.source);
         }
         self.count_drop(stats);
         true

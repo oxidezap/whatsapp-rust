@@ -748,3 +748,42 @@ fn neteq_failed_takeover_does_not_commit_a_retired_sequence() {
         }
     }
 }
+
+#[test]
+fn neteq_progress_from_active_source_ends_the_failed_takeover_retry() {
+    let frame = &mlow_tone_frames(1)[0];
+    for base in [10u16, u16::MAX - 1] {
+        let mut eng = allocated_engine();
+        eng.enable_neteq();
+        neteq_packet(&mut eng, 0, 1, base, 0, 120, frame);
+        neteq_packet(&mut eng, 20, 2, 0, 0, 120, frame);
+        neteq_packet(&mut eng, 30, 1, base.wrapping_add(1), 960, 120, frame);
+        neteq_packet(
+            &mut eng,
+            85,
+            1,
+            base.wrapping_add(4),
+            3840,
+            120,
+            &[0xcc, 1, 2],
+        );
+        assert_eq!(eng.media_stats().audio_frames_without_decoder, 1);
+        neteq_packet(&mut eng, 90, 2, 1, 960, 120, frame);
+        for (now, step) in [(100, 2u16), (155, 3), (160, 5)] {
+            neteq_packet(
+                &mut eng,
+                now,
+                1,
+                base.wrapping_add(step),
+                u32::from(step) * 960,
+                120,
+                frame,
+            );
+            assert_eq!(eng.media_stats().neteq_resets, 1);
+            assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+        }
+        neteq_packet(&mut eng, 170, 1, base.wrapping_add(6), 5760, 120, frame);
+        assert_eq!(eng.media_stats().neteq_resets, 2);
+        assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+    }
+}
