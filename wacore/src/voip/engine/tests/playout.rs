@@ -649,3 +649,47 @@ fn native_padding_survives_the_negotiated_switch_without_becoming_a_gap() {
         assert_eq!(eng.media_stats().audio_frames_decoded, 3 * (i as u32 + 1));
     }
 }
+
+#[test]
+fn codec_probe_uses_adjacent_slot_timing_across_padding() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+    for seq in 10..=16 {
+        assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
+        let payload: &[u8] = if seq % 2 == 0 { &[0x58, 1, 2] } else { &[] };
+        receive(&mut eng, u64::from(seq) * 60, 1, seq, payload);
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.media_stats().codec_switches, 1);
+}
+
+#[test]
+fn active_padding_prevents_a_retired_stream_from_displacing_held_audio() {
+    let frames = mlow_tone_frames(3);
+    let mut eng = allocated_engine();
+    receive(&mut eng, 0, 1, 10, &frames[0]);
+    receive(&mut eng, 10, 2, 20, &frames[0]);
+    receive(&mut eng, 100, 2, 22, &frames[2]);
+    receive(&mut eng, 155, 2, 23, &[]);
+    receive(&mut eng, 161, 1, 11, &frames[1]);
+    receive(&mut eng, 162, 1, 12, &frames[2]);
+    assert_eq!(eng.media.as_ref().unwrap().audio_reception.ssrc(), Some(2));
+    receive(&mut eng, 163, 2, 21, &frames[1]);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+}
+
+#[test]
+fn early_padding_supplies_timing_only_after_the_missing_packet_arrives() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+    for (now, seq) in [10, 12, 11, 14, 13, 15].into_iter().enumerate() {
+        let payload: &[u8] = if matches!(seq, 12 | 14) {
+            &[]
+        } else {
+            &[0x58, 1, 2]
+        };
+        receive(&mut eng, now as Millis, 1, seq, payload);
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
+}

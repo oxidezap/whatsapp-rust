@@ -126,7 +126,7 @@ const RETIRED_SSRC_MEMORY: usize = 4;
 
 const RETIRED_SSRC_RESUME_PACKETS: u32 = 3;
 
-const SRTP_REPLAY_WINDOW_BITS: u64 = 64;
+pub(super) const SRTP_REPLAY_WINDOW_BITS: u64 = 64;
 /// Concurrent inbound RTP streams tracked per pipeline, matching [`SRTCP_REPLAY_STREAM_CAP`].
 ///
 /// One is the norm. A peer that renumbers its SSRC mid-call adds a second, and the bound keeps a

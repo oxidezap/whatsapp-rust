@@ -4195,12 +4195,10 @@ impl CallEngine {
             self.health.on_padding_only_keepalive();
         }
         #[cfg(feature = "voip-mlow")]
-        let mut ordered = m
-            .pcm
-            .as_mut()
-            .filter(|_| self.group.is_none() && m.active_format.codec == AudioCodec::Mlow);
+        let mut direct_pcm = m.pcm.as_mut().filter(|_| self.group.is_none());
         #[cfg(feature = "voip-mlow")]
-        if let Some(pcm) = ordered.as_deref_mut()
+        if let Some(pcm) = direct_pcm.as_deref_mut()
+            && m.active_format.codec == AudioCodec::Mlow
             && pcm.order.changes_source(header.ssrc)
             && !encoded.is_empty()
         {
@@ -4233,29 +4231,24 @@ impl CallEngine {
         m.audio_reception
             .count_payload(header.ssrc, payload_len, now);
         #[cfg(feature = "voip-mlow")]
-        if let Some(pcm) = ordered {
-            let first = if unauthenticated || encoded.is_empty() {
-                pcm.order.skip(header);
-                None
-            } else {
-                pcm.order.offer(
+        if let Some(pcm) = direct_pcm {
+            if unauthenticated || encoded.is_empty() {
+                pcm.order.skip(header, now);
+                if m.active_format.codec == AudioCodec::Mlow {
+                    self.release_audio(now, playout::Wake::Arrival(None));
+                    return;
+                }
+            } else if m.active_format.codec == AudioCodec::Mlow {
+                let first = pcm.order.offer(
                     playout::Packet {
                         header,
                         encoded,
                         arrived: now,
                     },
                     &mut self.media_stats,
-                )
-            };
-            self.release_audio(now, playout::Wake::Arrival(first));
-            return;
-        }
-        #[cfg(feature = "voip-mlow")]
-        if self.group.is_none()
-            && let Some(pcm) = m.pcm.as_mut()
-        {
-            if unauthenticated || encoded.is_empty() {
-                pcm.order.skip(header);
+                );
+                self.release_audio(now, playout::Wake::Arrival(first));
+                return;
             } else {
                 pcm.order.note_native(header, now);
             }
