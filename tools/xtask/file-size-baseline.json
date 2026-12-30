@@ -225,7 +225,6 @@
     "wacore/src/protocol/retry.rs": 981,
     "wacore/src/reporting_token.rs": 2478,
     "wacore/src/runtime.rs": 886,
-    "wacore/src/send/classify.rs": 882,
     "wacore/src/send/dm.rs": 947,
     "wacore/src/send/encrypt.rs": 2182,
     "wacore/src/send/group.rs": 1135,
