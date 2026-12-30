@@ -13,6 +13,23 @@ async fn client() -> Arc<Client> {
     client_with_policy(Wait).await
 }
 
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "mobile-core"),
+    not(feature = "tracing")
+))]
+#[tokio::test]
+async fn pending_web_connect_stays_below_six_kib() {
+    let client = client().await;
+    let attempt = client.connect_boxed();
+    let bytes = size_of_val(&*attempt);
+    // Wrapping join! in an async block retained both the captures and the join state.
+    assert!(
+        bytes <= 6 * 1024,
+        "pending connection retains {bytes} bytes"
+    );
+}
+
 async fn client_with_policy(policy: impl ConnectAdmission + 'static) -> Arc<Client> {
     Client::builder()
         .with_runtime(crate::runtime_impl::TokioRuntime)

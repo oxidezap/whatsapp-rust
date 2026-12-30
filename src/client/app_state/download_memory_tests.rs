@@ -620,6 +620,9 @@ fn blob_budget_is_lazy_and_shared_between_callers() {
     assert_eq!(first.used(), 0);
 }
 
+#[path = "download_memory_tests/bootstrap.rs"]
+mod bootstrap;
+
 struct RoutedBlobHttp {
     routes: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
 }
@@ -729,33 +732,7 @@ async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
         .await
         .unwrap();
 
-    async fn answer_sync(
-        client: &Arc<Client>,
-        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
-        frame: usize,
-        collections: &[(WAPatchName, Vec<u8>)],
-    ) {
-        let request = crate::test_utils::decode_sent_iq(transport, frame).await;
-        let id = request.get().attrs().optional_string("id").unwrap();
-        let children: Vec<_> = collections
-            .iter()
-            .map(|(name, reference)| {
-                NodeBuilder::new("collection")
-                    .attr("name", name.as_str())
-                    .children([NodeBuilder::new("snapshot")
-                        .bytes(reference.clone())
-                        .build()])
-                    .build()
-            })
-            .collect();
-        let response = NodeBuilder::new("iq")
-            .attr("type", "result")
-            .attr("id", id.as_ref())
-            .attr("from", "s.whatsapp.net")
-            .children([NodeBuilder::new("sync").children(children).build()])
-            .build();
-        crate::test_utils::answer_iq(client, &id, &response).await;
-    }
+    use bootstrap::answer_sync;
 
     // The refused collection answers first, so applying the valid sibling
     // proves the round continued past it.

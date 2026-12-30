@@ -1,5 +1,18 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn first_qr_releases_the_rotation_task_between_logins() -> Result<()> {
+    for _ in 0..2 {
+        Pairing::prepare(1)
+            .await?
+            .first_qr()
+            .await?
+            .shutdown()
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "sqlite-storage")]
 #[tokio::test]
 async fn overlapping_sqlite_waves_can_reuse_device_ids() -> Result<()> {

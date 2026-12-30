@@ -7,6 +7,8 @@
 
 #[macro_use]
 mod util;
+use util::Greeting;
+pub use util::Pairing;
 pub(crate) use util::{ContextExt, Result};
 
 use async_trait::async_trait;
@@ -159,6 +161,7 @@ pub async fn wait_for_startup_tasks(client: &Client) -> Result<()> {
 
 #[derive(Default)]
 struct Counts {
+    qr_codes: AtomicUsize,
     messages: AtomicUsize,
     history: AtomicUsize,
     committed: AtomicUsize,
@@ -168,6 +171,9 @@ struct Counts {
 impl EventHandler for Counts {
     fn handle_event(&self, event: Arc<Event>) {
         match &*event {
+            Event::PairingQrCode(qr) if qr.code.starts_with("2@fixture-0,") => {
+                self.qr_codes.fetch_add(1, Ordering::Relaxed);
+            }
             Event::Messages(batch) => {
                 self.messages
                     .fetch_add(batch.messages.len(), Ordering::Relaxed);
@@ -350,7 +356,7 @@ pub struct Account {
 }
 
 struct Peer {
-    lid: Jid,
+    greeting: Greeting,
     identity: KeyPair,
     ephemeral: KeyPair,
     hello: OnceLock<Instant>,
@@ -371,7 +377,6 @@ pub struct ConnectionSample {
 
 impl Account {
     pub async fn prepare(index: u16, backend: Arc<dyn Backend>) -> Result<Self> {
-        use rand::SeedableRng;
         let pm = PersistenceManager::new(backend.clone()).await?;
         let pn = Jid::new(format!("190455{index:05}"), Server::Pn).with_device(1);
         let lid = Jid::new(format!("1000000000{index:05}"), Server::Lid).with_device(1);
@@ -381,17 +386,9 @@ impl Account {
         pm.process_command(DeviceCommand::SetAppVersion((2, 3000, 0)))
             .await;
         pm.flush().await?;
-        let mut rng = rand::rngs::StdRng::seed_from_u64(u64::from(index));
         Ok(Self {
             backend,
-            peer: Peer {
-                lid,
-                identity: KeyPair::generate(&mut rng),
-                ephemeral: KeyPair::generate(&mut rng),
-                hello: OnceLock::new(),
-                success: OnceLock::new(),
-                active: OnceLock::new(),
-            },
+            peer: Peer::seeded(index, Greeting::Login(lid)),
         })
     }
 
@@ -1479,16 +1476,7 @@ impl Wire {
                     .await?;
             }
             if logged_in {
-                let lid = if let Some(peer) = &self.peer {
-                    peer.success
-                        .set(Instant::now())
-                        .map_err(|_| "duplicate login")?;
-                    peer.lid.to_string()
-                } else {
-                    "100000000000001:1@lid".to_owned()
-                };
-                self.reply(NodeBuilder::new("success").attr("lid", lid).build())
-                    .await?;
+                self.reply(util::greeting(self.peer.as_deref())?).await?;
             }
             let Some(node) = &decoded else { continue };
             if let Some(capture) = &self.outgoing_capture
@@ -1496,6 +1484,16 @@ impl Wire {
             {
                 capture.record(node.to_owned())?;
             } else if node.tag == "iq" {
+                if let Some(Peer {
+                    greeting: Greeting::PairDevice(ack),
+                    ..
+                }) = self.peer.as_deref()
+                {
+                    ensure!(node.attrs().optional_string("id").as_deref() == Some("pair-1"));
+                    ensure!(node.attrs().optional_string("type").as_deref() == Some("result"));
+                    ack.set(()).map_err(|_| "duplicate pair-device ack")?;
+                    continue;
+                }
                 let active = node.get_optional_child("active").is_some();
                 let ping = node
                     .attrs()

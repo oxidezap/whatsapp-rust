@@ -1820,7 +1820,7 @@ impl Client {
         }
         let shutdown = self.shutdown_signal();
         let connected = {
-            let connecting = async { futures::join!(version_future, transport_future) }.fuse();
+            let connecting = futures::future::join(version_future, transport_future).fuse();
             let stopped = self.wait_for_connect_shutdown(&shutdown).fuse();
             futures::pin_mut!(connecting, stopped);
             futures::select_biased! {

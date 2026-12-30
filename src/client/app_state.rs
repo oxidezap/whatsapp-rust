@@ -3160,7 +3160,7 @@ impl Client {
                     scope,
                     settles,
                     already_stranded,
-                    Duration::ZERO,
+                    None,
                     false,
                     join_obligation.clone(),
                 );
@@ -3197,7 +3197,7 @@ impl Client {
                         scope,
                         settles,
                         recovery.stranded(),
-                        Duration::ZERO,
+                        None,
                         false,
                         join_obligation.clone(),
                     );
@@ -3241,7 +3241,7 @@ impl Client {
                         scope,
                         settles,
                         recovery.stranded(),
-                        floor,
+                        retry_not_before(&self.runtime, floor),
                         split,
                         join.clone(),
                     );
@@ -3255,7 +3255,7 @@ impl Client {
                         scope,
                         settles,
                         recovery.stranded(),
-                        Duration::ZERO,
+                        None,
                         false,
                         join.clone(),
                     );
@@ -3278,7 +3278,7 @@ impl Client {
                     scope,
                     settles,
                     stranded_elsewhere,
-                    Duration::ZERO,
+                    None,
                     false,
                     join_obligation.clone(),
                 );
@@ -3384,7 +3384,7 @@ impl Client {
             scope,
             SyncSettles::InitialSync,
             already_stranded,
-            Duration::ZERO,
+            None,
             false,
             join_obligation,
         );
@@ -3508,18 +3508,10 @@ impl Client {
         }
     }
 
-    /// Record whether the initial bootstrap still has work outstanding.
-    ///
-    /// The gate is shared across connections, so a task from a retired one must
-    /// not touch it: clearing would let the live connection skip a bootstrap it
-    /// still needs, and arming would cost it one it does not. Routing every
-    /// write through here is what keeps that check from being the caller's job —
-    /// it was forgotten twice when it was.
+    /// Both starting and settling a bootstrap must respect the generation
+    /// that owns the gate. A stale arm costs a sync, a stale clear loses one.
     #[inline(never)]
-    pub(crate) fn settle_bootstrap(&self, scope: SyncScope, outstanding: bool) {
-        // Two guards, closing two different holes, which is why neither alone
-        // was enough on the previous attempts.
-        //
+    pub(super) fn update_bootstrap_gate(&self, scope: SyncScope, outstanding: bool) -> bool {
         // The admission check keeps a writer whose connection is already gone
         // from having a say at all. The compare-and-swap keeps any write from
         // clobbering one made on behalf of a newer connection. Between them the
@@ -3535,7 +3527,7 @@ impl Client {
                 target: "Client/AppState",
                 "Bootstrap gate left alone: connection {} retired", scope.generation
             );
-            return;
+            return false;
         }
         if !self
             .needs_initial_full_sync
@@ -3545,6 +3537,13 @@ impl Client {
                 target: "Client/AppState",
                 "Bootstrap gate left to a newer connection than {}", scope.generation
             );
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn settle_bootstrap(&self, scope: SyncScope, outstanding: bool) {
+        if !self.update_bootstrap_gate(scope, outstanding) {
             return;
         }
         if outstanding {
@@ -3816,13 +3815,12 @@ impl Client {
     /// one retry loop earns the hint, so a sibling owner for the same
     /// collection cannot send ahead of it on its local delay.
     #[inline(never)]
-    pub(crate) fn merge_retry_floor_for_collections(&self, names: &[WAPatchName], floor: Duration) {
-        if floor.is_zero() {
-            return;
-        }
-        let Some(not_before) = retry_not_before(&self.runtime, floor) else {
-            return;
-        };
+    pub(super) fn merge_retry_floor_for_collections(
+        &self,
+        names: &[WAPatchName],
+        floor: Duration,
+    ) -> Option<wacore::time::Instant> {
+        let not_before = retry_not_before(&self.runtime, floor)?;
         let claims = self
             .app_state_syncing
             .state
@@ -3845,6 +3843,7 @@ impl Client {
                 }
             }
         }
+        Some(not_before)
     }
 
     /// Whether any retry owner claiming `name` is currently floored.
@@ -3861,7 +3860,10 @@ impl Client {
     /// The latest floor deadline any retry owner claiming `name` carries,
     /// across both claim kinds and both task modes.
     #[inline(never)]
-    fn collection_retry_floor_deadline(&self, name: WAPatchName) -> Option<wacore::time::Instant> {
+    pub(super) fn collection_retry_floor_deadline(
+        &self,
+        name: WAPatchName,
+    ) -> Option<wacore::time::Instant> {
         let claims = self
             .app_state_syncing
             .state
@@ -4203,7 +4205,7 @@ impl Client {
             scope,
             settles,
             already_stranded,
-            delay_floor,
+            retry_not_before(&self.runtime, delay_floor),
             false,
             None,
         );
@@ -4229,7 +4231,7 @@ impl Client {
         scope: SyncScope,
         settles: SyncSettles,
         already_stranded: bool,
-        delay_floor: Duration,
+        not_before: Option<wacore::time::Instant>,
         background_participant: bool,
         join_obligation: Option<SplitSettlementAttach>,
     ) -> Option<SplitSettlementAttach> {
@@ -4246,7 +4248,6 @@ impl Client {
         // not settle. The same scoping seeds a new owner at creation.
         let bootstrap_stranded = already_stranded && settles == SyncSettles::InitialSync;
         let stranded_fact = bootstrap_stranded.then_some(scope.generation);
-        let not_before = retry_not_before(&self.runtime, delay_floor);
         let mut return_obligation: Option<SplitSettlementAttach> = None;
         let (new_shared, owned, stranded) = {
             let mut claims = self
@@ -4531,12 +4532,10 @@ impl Client {
         self: &Arc<Self>,
         refused: Vec<WAPatchName>,
         scope: SyncScope,
-        floor: Duration,
+        not_before: wacore::time::Instant,
         stranded: bool,
     ) -> Option<SplitSettlementAttach> {
-        if refused.is_empty() || floor.is_zero() {
-            return None;
-        }
+        // An elapsed floor still owes the retry and its share of settlement.
         // The critical watchdog deadline belongs to the bootstrap fetch
         // that just refused. A server floor can outlive it by hours, and
         // an expired scope can never reserve again, so the scheduler
@@ -4552,7 +4551,7 @@ impl Client {
             scope,
             SyncSettles::InitialSync,
             stranded,
-            floor,
+            Some(not_before),
             true,
             None,
         )
@@ -6347,6 +6346,13 @@ impl Client {
             }
             drop(patch_lists);
             let patch_lists = prepared_lists;
+            if scope.is_bootstrap() && !missing_all.is_empty() {
+                Box::pin(self.wait_for_initial_share(scope)).await;
+                if self.admits_bound_sync(scope, guard).is_err() {
+                    outcome.retryable.extend(pending);
+                    return Ok(());
+                }
+            }
             // Bound the key wait by the critical-sync deadline when one was given
             // (initial bootstrap), so a late/never-auto-shared key still recovers via
             // the explicit request on this connection; otherwise a fixed short wait.
@@ -7267,70 +7273,6 @@ impl Client {
         }
         debug!(target: "Client/AppState", "Finished app state sync for {name:?} as {outcome:?} (final version={})", state.version);
         Ok(outcome)
-    }
-
-    /// Request the missing decode keys, wait up to `timeout` for the re-share, then
-    /// VERIFY they actually landed. Returns true only when every requested key is now
-    /// stored (the caller may process); false means the share didn't arrive in time and
-    /// the caller must NOT process -- doing so would abort with KeyNotFound -- and should
-    /// skip the collection so it re-syncs on a later cycle. Empty input returns true
-    /// (nothing to wait for). Waits even when the per-key dedup suppressed the send: a
-    /// deduped request means an earlier one is still in flight, so the key may yet land
-    /// here, and a re-verify that fails can't be masked by treating "request sent" as
-    /// success or by a wake from an unrelated key share.
-    async fn request_keys_and_wait(
-        &self,
-        mut missing: Vec<crate::AppStateKeyId>,
-        timeout: Duration,
-    ) -> bool {
-        if missing.is_empty() {
-            return true;
-        }
-        let deadline = self.runtime.monotonic_time() + timeout;
-        let backend = self.persistence_manager.backend();
-        let mut retry_after = initial_app_state_key_retry(timeout);
-        loop {
-            let listener = self.initial_keys_synced_notifier.listen();
-            remove_available_app_state_keys(&*backend, &mut missing).await;
-            if missing.is_empty() {
-                return true;
-            }
-
-            let schedule = {
-                let request = self.request_missing_keys_with_dedup(&missing, retry_after);
-                match self
-                    .await_app_state_key_request(&*backend, &missing, deadline, listener, request)
-                    .await
-                {
-                    AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
-                    AppStateKeyRequestProgress::KeysReady => return true,
-                    AppStateKeyRequestProgress::TimedOut => return false,
-                }
-            };
-            if schedule.sent {
-                debug!(target: "Client/AppState", "Requested {} missing app-state key(s); retrying after {retry_after:?} if no share arrives", missing.len());
-                retry_after = next_key_retry(retry_after);
-            }
-
-            let listener = self.initial_keys_synced_notifier.listen();
-            remove_available_app_state_keys(&*backend, &mut missing).await;
-            if missing.is_empty() {
-                return true;
-            }
-
-            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
-            if remaining.is_zero() {
-                return false;
-            }
-
-            let retry_wait = schedule
-                .retry_at
-                .saturating_duration_since(self.runtime.monotonic_time());
-            let wait = remaining.min(retry_wait);
-            if !wait.is_zero() {
-                let _ = rt_timeout(&*self.runtime, wait, listener).await;
-            }
-        }
     }
 
     /// Request missing app-state keys with dedup stamps.
@@ -21770,7 +21712,7 @@ mod retry_scheduler_coalescing_tests {
             .schedule_refused_critical_floor(
                 vec![WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow],
                 scope,
-                Duration::from_secs(3600),
+                client.runtime.monotonic_time() + Duration::from_secs(3600),
                 false,
             )
             .expect("the background slice joins the carried obligation");
@@ -21926,7 +21868,7 @@ mod retry_scheduler_coalescing_tests {
             .schedule_refused_critical_floor(
                 vec![WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow],
                 scope,
-                Duration::from_secs(3600),
+                client.runtime.monotonic_time() + Duration::from_secs(3600),
                 false,
             )
             .expect("the refused partition obligation");
@@ -21938,7 +21880,7 @@ mod retry_scheduler_coalescing_tests {
             scope,
             SyncSettles::InitialSync,
             false,
-            Duration::ZERO,
+            None,
             false,
             Some(Arc::clone(&join)),
         );
@@ -22138,7 +22080,7 @@ mod retry_scheduler_coalescing_tests {
             .schedule_refused_critical_floor(
                 vec![WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow],
                 scope,
-                Duration::from_secs(3600),
+                client.runtime.monotonic_time() + Duration::from_secs(3600),
                 false,
             )
             .expect("the background slice joins the new partition obligation");

@@ -4,6 +4,98 @@
 use super::*;
 
 impl Client {
+    pub(in crate::client) const CRITICAL_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
+
+    pub(in crate::client) async fn wait_for_initial_share(&self, scope: SyncScope) {
+        const GRACE: Duration = Duration::from_secs(10);
+        if self.initial_app_state_keys_received.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(budget) = scope.remaining_with(|| self.runtime.monotonic_time()) else {
+            return;
+        };
+        // Charge device discovery, IQ and downloads to the same grace period.
+        let remaining = budget.saturating_sub(Self::CRITICAL_SYNC_TIMEOUT - GRACE);
+        if remaining.is_zero() {
+            return;
+        }
+        let shutdown = self.connection_shutdown_signal();
+        let listener = self.initial_keys_synced_notifier.listen();
+        if self.initial_app_state_keys_received.load(Ordering::Acquire)
+            || self.admits(scope).is_err()
+        {
+            return;
+        }
+        let wait = rt_timeout(&*self.runtime, remaining, listener);
+        let closed = wacore::runtime::wait_for_shutdown(&shutdown);
+        futures::pin_mut!(wait, closed);
+        let _ = futures::future::select(wait, closed).await;
+    }
+
+    /// Request the missing decode keys, wait up to `timeout` for the re-share, then
+    /// VERIFY they actually landed. Returns true only when every requested key is now
+    /// stored (the caller may process); false means the share didn't arrive in time and
+    /// the caller must NOT process -- doing so would abort with KeyNotFound -- and should
+    /// skip the collection so it re-syncs on a later cycle. Empty input returns true
+    /// (nothing to wait for). Waits even when the per-key dedup suppressed the send: a
+    /// deduped request means an earlier one is still in flight, so the key may yet land
+    /// here, and a re-verify that fails can't be masked by treating "request sent" as
+    /// success or by a wake from an unrelated key share.
+    pub(super) async fn request_keys_and_wait(
+        &self,
+        mut missing: Vec<crate::AppStateKeyId>,
+        timeout: Duration,
+    ) -> bool {
+        if missing.is_empty() {
+            return true;
+        }
+        let deadline = self.runtime.monotonic_time() + timeout;
+        let backend = self.persistence_manager.backend();
+        let mut retry_after = initial_app_state_key_retry(timeout);
+        loop {
+            let listener = self.initial_keys_synced_notifier.listen();
+            remove_available_app_state_keys(&*backend, &mut missing).await;
+            if missing.is_empty() {
+                return true;
+            }
+
+            let schedule = {
+                let request = self.request_missing_keys_with_dedup(&missing, retry_after);
+                match self
+                    .await_app_state_key_request(&*backend, &missing, deadline, listener, request)
+                    .await
+                {
+                    AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
+                    AppStateKeyRequestProgress::KeysReady => return true,
+                    AppStateKeyRequestProgress::TimedOut => return false,
+                }
+            };
+            if schedule.sent {
+                debug!(target: "Client/AppState", "Requested {} missing app-state key(s); retrying after {retry_after:?} if no share arrives", missing.len());
+                retry_after = next_key_retry(retry_after);
+            }
+
+            let listener = self.initial_keys_synced_notifier.listen();
+            remove_available_app_state_keys(&*backend, &mut missing).await;
+            if missing.is_empty() {
+                return true;
+            }
+
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
+            if remaining.is_zero() {
+                return false;
+            }
+
+            let retry_wait = schedule
+                .retry_at
+                .saturating_duration_since(self.runtime.monotonic_time());
+            let wait = remaining.min(retry_wait);
+            if !wait.is_zero() {
+                let _ = rt_timeout(&*self.runtime, wait, listener).await;
+            }
+        }
+    }
+
     pub(super) async fn await_app_state_key_request<F>(
         &self,
         backend: &dyn crate::store::traits::Backend,

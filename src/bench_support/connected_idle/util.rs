@@ -1,5 +1,9 @@
-//! Fixture-only bounded polling and owned SQLite-file cleanup.
+//! Synthetic peer setup, bounded polling and owned SQLite-file cleanup.
 
+use super::{
+    Arc, DeviceCommand, Instant, Jid, KeyPair, Node, NodeBuilder, OnceLock, Ordering, Peer,
+    PersistenceManager, Server, Session,
+};
 use std::time::Duration;
 
 pub type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
@@ -56,6 +60,91 @@ macro_rules! bail {
     };
 }
 
+pub(super) enum Greeting {
+    Login(Jid),
+    PairDevice(OnceLock<()>),
+}
+
+impl Peer {
+    pub(super) fn seeded(index: u16, greeting: Greeting) -> Self {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(u64::from(index));
+        Self {
+            greeting,
+            identity: KeyPair::generate(&mut rng),
+            ephemeral: KeyPair::generate(&mut rng),
+            hello: OnceLock::new(),
+            success: OnceLock::new(),
+            active: OnceLock::new(),
+        }
+    }
+}
+
+pub(super) fn greeting(peer: Option<&Peer>) -> Result<Node> {
+    let lid = match peer {
+        Some(Peer {
+            greeting: Greeting::PairDevice(_),
+            ..
+        }) => {
+            return Ok(NodeBuilder::new("iq")
+                .attr("from", Jid::new("", Server::Pn))
+                .attr("type", "set")
+                .attr("id", "pair-1")
+                .attr("xmlns", "md")
+                .children([NodeBuilder::new("pair-device")
+                    .children((0..6).map(|i| {
+                        NodeBuilder::new("ref")
+                            .bytes(format!("2@fixture-{i}").into_bytes())
+                            .build()
+                    }))
+                    .build()])
+                .build());
+        }
+        Some(Peer {
+            greeting: Greeting::Login(lid),
+            success,
+            ..
+        }) => {
+            success.set(Instant::now()).map_err(|_| "duplicate login")?;
+            lid.to_string()
+        }
+        None => "100000000000001:1@lid".to_owned(),
+    };
+    Ok(NodeBuilder::new("success").attr("lid", lid).build())
+}
+
+/// Fresh identity and server keys prepared before the first QR measurement.
+pub struct Pairing {
+    pm: Arc<PersistenceManager>,
+    peer: Box<Peer>,
+}
+
+impl Pairing {
+    pub async fn prepare(index: u16) -> Result<Self> {
+        let pm = Arc::new(
+            PersistenceManager::new(Arc::new(wacore::store::InMemoryBackend::new())).await?,
+        );
+        pm.process_command(DeviceCommand::SetAppVersion((2, 3000, 0)))
+            .await;
+        Ok(Self {
+            pm,
+            peer: Box::new(Peer::seeded(index, Greeting::PairDevice(OnceLock::new()))),
+        })
+    }
+
+    pub async fn first_qr(self) -> Result<Session> {
+        let (session, _) = Session::start(self.pm, None, Some(self.peer)).await?;
+        session
+            .wait_until(|| session.counts.qr_codes.load(Ordering::Relaxed) > 0)
+            .await?;
+        let peer = session.wire.peer.as_ref().context("missing peer")?;
+        ensure!(matches!(&peer.greeting, Greeting::PairDevice(ack) if ack.get().is_some()));
+        ensure!(session.counts.qr_codes.load(Ordering::Relaxed) == 1);
+        ensure!(!session.client.is_session_ready());
+        Ok(session)
+    }
+}
+
 pub(crate) async fn wait_until(timeout: Duration, ready: impl Fn() -> bool) -> Result<()> {
     tokio::time::timeout(timeout, async {
         while !ready() {
@@ -88,7 +177,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn false_condition_reaches_the_virtual_deadline() {
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         let timeout = Duration::from_millis(10);
         let error = wait_until(timeout, || false)
             .await
