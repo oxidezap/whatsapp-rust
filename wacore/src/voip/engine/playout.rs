@@ -8,15 +8,26 @@ const HOLD_MS: Millis = 2 * PLAYOUT_MS;
 pub(super) const MAX_HELD: usize = 4;
 const MAX_HELD_BYTES: usize = 4096;
 const MAX_AGE_MS: Millis = (super::PLAYOUT_CAP / 16) as Millis;
+const WINDOW: u16 = crate::voip::session::SRTP_REPLAY_WINDOW_BITS as u16;
 
 pub(super) struct Packet {
     pub header: RtpHeader,
-    pub encoded: Vec<u8>,
+    pub payload: Payload,
     pub arrived: Millis,
 }
 
+pub(super) enum Payload {
+    Speech(Vec<u8>),
+    OpusLoss,
+}
+
+pub(super) struct Arrival {
+    pub header: RtpHeader,
+    pub payload: Option<Payload>,
+}
+
 pub(super) enum Wake {
-    Arrival(Option<Packet>),
+    Arrival(Option<Arrival>),
     Deadline,
     BatchEnd,
 }
@@ -58,13 +69,21 @@ impl Cursor {
         }
     }
 
+    fn advance(&mut self, sequence: u16) {
+        if !self.skipped.is_empty() {
+            let distance = usize::from(sequence.wrapping_sub(self.sequence));
+            self.skipped.drain(..distance.min(self.skipped.len()));
+        }
+        self.sequence = sequence;
+    }
+
     fn mark_skipped(&mut self, header: RtpHeader) {
         let offset = usize::from(
             header
                 .sequence_number
                 .wrapping_sub(self.sequence.wrapping_add(1)),
         );
-        if offset >= crate::voip::session::SRTP_REPLAY_WINDOW_BITS as usize {
+        if offset >= usize::from(WINDOW) {
             return;
         }
         if offset == 0 && self.skipped.is_empty() {
@@ -123,17 +142,6 @@ impl Order {
                 || ((header.timestamp.wrapping_sub(last.media_timestamp) as i32) > 0
                     && (header.sequence_number.wrapping_sub(last.sequence) as i16) > 0)
         })
-    }
-
-    pub fn skip(&mut self, header: RtpHeader, now: Millis) {
-        if let Some(last) = self.last.as_mut()
-            && last.ssrc == header.ssrc
-            && header.sequence_number.wrapping_sub(last.sequence) as i16 > 0
-        {
-            last.latest_arrival = last.latest_arrival.max(now);
-            self.returning = None;
-            last.mark_skipped(header);
-        }
     }
 
     fn discard_held(&mut self, stats: &mut super::CallMediaStats) {
@@ -195,29 +203,59 @@ impl Order {
         true
     }
 
-    pub fn offer(
+    fn offer(
         &mut self,
-        packet: Packet,
+        arrival: Arrival,
+        now: Millis,
         codec: AudioCodec,
         stats: &mut super::CallMediaStats,
     ) -> Option<Packet> {
-        let h = packet.header;
-        let Some(last) = &mut self.last else {
-            return Some(packet);
+        let h = arrival.header;
+        let packet = |payload| Packet {
+            header: h,
+            payload,
+            arrived: now,
         };
-        debug_assert_eq!(last.ssrc, h.ssrc);
-        let step = h.sequence_number.wrapping_sub(last.sequence);
-        if step as i16 <= 0 {
-            stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
+        let Some(last) = &mut self.last else {
+            // Only valid speech may establish the sequence after a rekey.
+            return arrival
+                .payload
+                .filter(|p| matches!(p, Payload::Speech(_)))
+                .map(packet);
+        };
+        if last.ssrc != h.ssrc {
             return None;
         }
+        let delta = h.sequence_number.wrapping_sub(last.sequence) as i16;
+        if delta <= 0 {
+            if arrival.payload.is_some() {
+                stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
+            }
+            return None;
+        }
+        // SRTP can still admit the 63 packets before the newest one.
+        // Earlier holes cannot be repaired, even during a long mute.
+        if delta > WINDOW as i16 {
+            last.advance(h.sequence_number.wrapping_sub(WINDOW));
+            last.skip_contiguous();
+        }
+        let Some(payload) = arrival.payload else {
+            last.latest_arrival = last.latest_arrival.max(now);
+            self.returning = None;
+            last.mark_skipped(h);
+            return None;
+        };
+        let packet = packet(payload);
+        let step = h.sequence_number.wrapping_sub(last.sequence);
         if step == 1
             || (self.held.is_empty()
                 && (codec == AudioCodec::Opus || usize::from(step) > MAX_HELD + 1))
         {
             return Some(packet);
         }
-        if packet.encoded.capacity() > MAX_HELD_BYTES {
+        if let Payload::Speech(bytes) = &packet.payload
+            && bytes.capacity() > MAX_HELD_BYTES
+        {
             last.mark_skipped(h);
             stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
             return None;
@@ -240,15 +278,27 @@ impl Order {
         codec: AudioCodec,
         stats: &mut super::CallMediaStats,
     ) -> Option<Packet> {
+        if !self.held.is_empty() {
+            self.discard_matching(stats, |p| now.saturating_sub(p.arrived) > MAX_AGE_MS);
+        }
+        // Deliver accepted speech before advancing the window past it.
+        if let Wake::Arrival(Some(arrival)) = wake
+            && let Some(first) = self.held.first()
+            && first.header.ssrc == arrival.header.ssrc
+            && arrival
+                .header
+                .sequence_number
+                .wrapping_sub(first.header.sequence_number) as i16
+                >= WINDOW as i16
+        {
+            return Some(self.held.remove(0));
+        }
         if let Wake::Arrival(slot) = wake
-            && let Some(packet) = slot.take()
+            && let Some(arrival) = slot.take()
+            && let Some(packet) = self.offer(arrival, now, codec, stats)
         {
             return Some(packet);
         }
-        if self.held.is_empty() {
-            return None;
-        }
-        self.discard_matching(stats, |p| now.saturating_sub(p.arrived) > MAX_AGE_MS);
         let first = self.held.first()?;
         let next = self.last.as_ref()?.sequence.wrapping_add(1);
         // The same timer can release several video repairs. Give them all
@@ -271,17 +321,21 @@ impl Order {
             self.last = Some(Cursor::new(header, arrived));
             return None;
         };
-        let span = header.timestamp.wrapping_sub(last.slot_timestamp);
-        if !last.skipped.is_empty() {
-            let distance = usize::from(header.sequence_number.wrapping_sub(last.sequence));
-            last.skipped.drain(..distance.min(last.skipped.len()));
-        }
-        last.sequence = header.sequence_number;
+        // Padding can occupy its own interval or share the next packet's
+        // timestamp. Only a slot strictly between speech timestamps divides it.
+        let media_span = header.timestamp.wrapping_sub(last.media_timestamp);
+        let slot_span = header.timestamp.wrapping_sub(last.slot_timestamp);
+        let span = if slot_span > 0 && slot_span < media_span {
+            slot_span
+        } else {
+            media_span
+        };
+        last.advance(header.sequence_number);
         last.media_timestamp = header.timestamp;
         last.slot_timestamp = header.timestamp;
         last.latest_arrival = last.latest_arrival.max(arrived);
         last.skip_contiguous();
-        (span > 0 && span <= 16_000).then_some(span)
+        (media_span as i32 > 0 && span <= 16_000).then_some(span)
     }
 }
 
