@@ -70,7 +70,7 @@
     "src/message/commit_batch.rs": 5582,
     "src/message/dispatch.rs": 1051,
     "src/message/durability.rs": 816,
-    "src/message/edit_revoke.rs": 1031,
+    "src/message/edit_revoke.rs": 1041,
     "src/message/history_durability_tests.rs": 2666,
     "src/message/live_retention.rs": 1499,
     "src/message/msg_secret.rs": 2068,

@@ -3791,19 +3791,19 @@ impl Client {
                 .is_some_and(|chat| chat == info.source.chat)
         {
             let snapshot = self.persistence_manager.get_device_snapshot();
-            let participant = key
-                .participant
-                .as_deref()
-                .and_then(|jid| jid.parse::<Jid>().ok());
-            // Sender revokes use the authenticated sender's perspective of fromMe.
-            // Admin revokes name the original author, or nobody when that is us.
-            let unnamed = !info.source.is_from_me && key.from_me != Some(true);
-            let own = [snapshot.pn.as_ref(), snapshot.lid.as_ref()];
-            let targets_self = participant.as_ref().map_or(unnamed, |participant| {
-                own.into_iter()
+            // An absent participant is our own message when the key is not in our
+            // own frame, as `edit_revoke::normalize_target` reads it; one that does
+            // not parse names nobody.
+            let targets_self = match key.participant.as_deref().map(str::parse::<Jid>) {
+                Some(Ok(participant)) => [snapshot.pn.as_ref(), snapshot.lid.as_ref()]
+                    .into_iter()
                     .flatten()
-                    .any(|own| wacore::types::jid::same_account_user(own, participant))
-            });
+                    .any(|own| wacore::types::jid::same_account_user(own, &participant)),
+                Some(Err(_)) => false,
+                None => !info.source.is_from_me && key.from_me != Some(true),
+            };
+            // Sender revokes use the authenticated sender's perspective of fromMe.
+            // Admin revokes name the original author explicitly.
             let own_revoke = info.source.is_from_me
                 && key.from_me == Some(true)
                 && (key.participant.is_none() || targets_self);

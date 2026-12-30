@@ -298,7 +298,7 @@ fn normalize_target<'a>(
             // message. Android writes that shape when an admin deletes a group
             // status, and `authorize` still demands the admin stamp for it.
             None => match own.into_iter().flatten().next() {
-                Some(own) if !info.source.is_from_me => own.clone(),
+                Some(own) if key.participant.is_none() && !info.source.is_from_me => own.clone(),
                 _ => return Err(RejectReason::MissingTargetKey),
             },
         }
@@ -636,6 +636,16 @@ mod tests {
             assert!(matches!(
                 verdict(&msg, &info(GROUP, OTHER, edit)),
                 Verdict::Reject(RejectReason::AuthorMismatch)
+            ));
+        }
+        // A participant that does not parse is a malformed key, not a missing one.
+        for participant in ["", "not a jid"] {
+            assert!(matches!(
+                verdict(
+                    &admin_revoke(GROUP, participant),
+                    &info(GROUP, OTHER, EditAttribute::AdminRevoke)
+                ),
+                Verdict::Reject(RejectReason::MissingTargetKey)
             ));
         }
         // In our own frame the key names nobody.

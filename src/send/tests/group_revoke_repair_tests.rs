@@ -47,6 +47,8 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
             false,
         ),
         (false, true, false, Some("5511000000099@lid"), false),
+        // Malformed is not the same as absent.
+        (false, true, false, Some("not a jid"), false),
     ] {
         let fixture = GroupSendFixture::new().await;
         let id = "GROUPREPAIRREVOKED";
