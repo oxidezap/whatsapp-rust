@@ -136,18 +136,27 @@ impl Client {
 
     /// Identity forms whose issuance locks dedup one recipient across a
     /// PN-to-LID mapping learned mid-flight: the addressed form, the
-    /// canonical resolved form, and, for a LID address, its reverse-mapped
-    /// PN form when the pair is still current in both directions. A
-    /// historical PN row whose current LID moved to another account is not
-    /// included: that PN now belongs to a different recipient, and locking
-    /// it would let that account's issuance block this one.
-    async fn tc_issuance_lock_ids(&self, to: &Jid, token_key: &str) -> Vec<Jid> {
+    /// canonical resolved form, the issuance target itself, and, for a LID
+    /// address, its reverse-mapped PN form when the pair is still current
+    /// in both directions. A historical PN row whose current LID moved to
+    /// another account is not included as a recipient form: that PN now
+    /// belongs to a different recipient. It can still enter the set as the
+    /// issuance target, which is correct: a historical LID resolving its
+    /// issuance to that PN and a send to the PN itself issue the same IQ
+    /// target, so one in-flight request must dedup the other.
+    async fn tc_issuance_lock_ids(
+        &self,
+        to: &Jid,
+        token_key: &str,
+        issuance_jid: &Jid,
+    ) -> Vec<Jid> {
         let mut ids = vec![to.to_non_ad()];
         let push_unique = |ids: &mut Vec<Jid>, jid: Jid| {
             if !ids.contains(&jid) {
                 ids.push(jid);
             }
         };
+        push_unique(&mut ids, issuance_jid.to_non_ad());
         if token_key != to.user {
             push_unique(&mut ids, Jid::lid(token_key));
         }
@@ -182,7 +191,10 @@ impl Client {
         // accounts, and unprefixed full JIDs collide with the
         // identity-change reissue lock.
         let token_key = self.resolve_tc_token_key(to).await;
-        let lock_ids = self.tc_issuance_lock_ids(to, &token_key).await;
+        let issuance_jid = self.resolve_issuance_jid(to).await;
+        let lock_ids = self
+            .tc_issuance_lock_ids(to, &token_key, &issuance_jid)
+            .await;
         // Acquire in sorted key order: concurrent PN- and LID-addressed
         // sends build the same set in opposite insertion orders, and
         // opposite orders would let each hold its first lock, fail the
@@ -221,7 +233,6 @@ impl Client {
             return;
         }
 
-        let issuance_jid = self.resolve_issuance_jid(to).await;
         // WA Web's sendTcToken ignores the response body — the echoed token, if
         // any, is not the one we attach (that comes from the privacy_token
         // notification). Only the sender-side timestamp is recorded on success.
@@ -609,7 +620,10 @@ mod tests {
         crate::test_utils::authenticate_iq_test_client(&client);
         let to = Jid::new("770000006", Server::Lid);
         let token_key = client.resolve_tc_token_key(&to).await;
-        let lock_ids = client.tc_issuance_lock_ids(&to, &token_key).await;
+        let issuance_jid = client.resolve_issuance_jid(&to).await;
+        let lock_ids = client
+            .tc_issuance_lock_ids(&to, &token_key, &issuance_jid)
+            .await;
         let mut in_flight = Vec::new();
         for jid in &lock_ids {
             let key = format!("tc-issue:{}", jid.to_non_ad_string());
