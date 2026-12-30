@@ -3,7 +3,7 @@ use std::time::Duration;
 use wacore::runtime::{Runtime, timeout};
 
 const MARKER_BUDGET: Duration = Duration::from_millis(250);
-const REPAIR_BUDGET: Duration = Duration::from_secs(1);
+pub(super) const REPAIR_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub(super) enum RetirementQuery<'a> {
@@ -30,7 +30,11 @@ impl LidPnCache {
         }
     }
 
-    async fn marker_io<T>(&self, budget: Duration, work: impl Future<Output = T>) -> Option<T> {
+    pub(super) async fn host_io<T>(
+        &self,
+        budget: Duration,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
         use futures::FutureExt;
         let runtime = self
             .mapping_aux
@@ -72,7 +76,7 @@ impl LidPnCache {
         write: &crate::cache_store::ordered::OrderedWrite<'_>,
     ) {
         if matches!(
-            self.marker_io(MARKER_BUDGET, write.set(&key)).await,
+            self.host_io(MARKER_BUDGET, write.set(&key)).await,
             Some(Ok(()))
         ) {
             return;
@@ -80,7 +84,7 @@ impl LidPnCache {
         // Read-back can avoid a duplicate retry. Only the host can order
         // an already submitted write that completes after this deadline.
         let saved = self
-            .marker_io(REPAIR_BUDGET, async {
+            .host_io(REPAIR_BUDGET, async {
                 if let Ok(Some(stored)) = self.pn_to_entry.get_checked(key.as_str()).await
                     && stored.is_retired_phone_observation()
                     && stored.phone_number == row.phone_number
@@ -99,7 +103,7 @@ impl LidPnCache {
 
     async fn read_marker(&self, key: Option<String>) -> CacheResult<Option<Arc<CachedMapping>>> {
         let Some(key) = key else { return Ok(None) };
-        self.marker_io(MARKER_BUDGET, self.pn_to_entry.get_checked(key.as_str()))
+        self.host_io(MARKER_BUDGET, self.pn_to_entry.get_checked(key.as_str()))
             .await
             .ok_or_else(|| {
                 wacore::store::cache::CacheError::new(std::io::Error::new(

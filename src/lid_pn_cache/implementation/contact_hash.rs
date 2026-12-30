@@ -565,6 +565,7 @@ impl LidPnCache {
             Some((&entry.phone_number, entry.live_phone_observation())),
         )
         .await;
+        self.release_phone_hint(entry).await;
     }
 
     #[cfg(test)]

@@ -1,5 +1,150 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum NextRead {
+    Yield,
+    Stall,
+}
+
+async fn assign(client: &Client, lid: &str, rank: i64) {
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            lid,
+            PHONE,
+            rank,
+            LearningSource::Usync,
+        ))
+        .await;
+}
+
+fn stale_pair() -> LidPnEntry {
+    LidPnEntry::with_timestamp(FIRST, PHONE, 1, LearningSource::Usync)
+}
+
+#[tokio::test]
+async fn a_partial_confirmation_can_outrank_the_stored_owner() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    let writer = host.open().await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(NEXT, PHONE, 5))
+        .await
+        .unwrap();
+    confirm(&client, PHONE, 3).await;
+    host.store
+        .fail_set_for_keys
+        .lock()
+        .unwrap()
+        .push(PHONE.into());
+    confirm(&writer, PHONE, 7).await;
+    host.store.fail_set_for_keys.lock().unwrap().clear();
+    let cache = &client.lid_pn_cache;
+    cache.evict_contact_hash_for_tests(PHONE).await;
+    {
+        let guard = cache.lock_mutation().await;
+        cache.remember_unresolved_phone(PHONE.into(), &guard).await;
+    }
+    assert!(
+        matches!(client.read_durable_phone_hash_owner(PHONE).await.unwrap(),
+        DurablePhoneMatch::Live(entry) if entry.lid.as_ref() == FIRST && entry.created_at == 7)
+    );
+    assert_eq!(
+        client
+            .resolve_device_contact_hash(contact_notification_hash(PHONE))
+            .await
+            .as_deref(),
+        Some(FIRST)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_reassignment_does_not_block_the_moved_phone_or_live_updates() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    confirm(&writer, OTHER, 5).await;
+    assign(&writer, NEXT, 6).await;
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    *host.next_read.lock().unwrap() = Some(NextRead::Stall);
+    tokio::time::timeout(Duration::from_secs(2), cache.warm_up([stale_pair()]))
+        .await
+        .unwrap();
+    assert_eq!(
+        cache
+            .lid_for_contact_hash(contact_notification_hash(OTHER))
+            .await
+            .as_deref(),
+        Some(FIRST)
+    );
+    assert_eq!(
+        cache
+            .unresolved_phone_for_hash(contact_notification_hash(PHONE))
+            .await
+            .as_deref(),
+        Some(PHONE)
+    );
+    *host.next_read.lock().unwrap() = None;
+    assign(&client, NEXT, 7).await;
+    assert_eq!(
+        cache
+            .lid_for_contact_hash(contact_notification_hash(PHONE))
+            .await
+            .as_deref(),
+        Some(NEXT)
+    );
+}
+
+#[tokio::test]
+async fn startup_rechecks_a_reassignment_after_reading_its_reverse() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    confirm(&writer, OTHER, 5).await;
+    assign(&writer, NEXT, 6).await;
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    *host.next_read.lock().unwrap() = Some(NextRead::Yield);
+    let mut startup = std::pin::pin!(cache.warm_up([stale_pair()]));
+    assert!(futures::poll!(startup.as_mut()).is_pending());
+    *host.next_read.lock().unwrap() = None;
+    let third = "100000000000103";
+    assign(&writer, third, 7).await;
+    startup.await;
+    let hash = contact_notification_hash(PHONE);
+    assert_ne!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(NEXT)
+    );
+    assert_eq!(
+        client.resolve_device_contact_hash(hash).await.as_deref(),
+        Some(third)
+    );
+}
+
+#[tokio::test]
+async fn live_confirmation_releases_the_masked_startup_hint() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    confirm(&writer, OTHER, 5).await;
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    cache.warm_up([stale_pair()]).await;
+    let hash = contact_notification_hash(PHONE);
+    assert_eq!(
+        cache.unresolved_phone_for_hash(hash).await.as_deref(),
+        Some(PHONE)
+    );
+    assign(&client, NEXT, 6).await;
+    assert_eq!(
+        cache.lid_for_contact_hash(hash).await.as_deref(),
+        Some(NEXT)
+    );
+    cache.evict_contact_hash_for_tests(PHONE).await;
+    assert!(cache.unresolved_phone_for_hash(hash).await.is_none());
+}
+
 async fn confirm(client: &Client, number: &str, rank: i64) {
     client
         .lid_pn_cache

@@ -212,6 +212,10 @@ impl LidPnCache {
         let key = mapping.phone_hash_key();
         self.remember_device_route(key, DeviceRoute::Phone(Arc::clone(mapping)))
             .await;
+        self.release_phone_hint(mapping).await;
+    }
+
+    pub(super) async fn release_phone_hint(&self, mapping: &CachedMapping) {
         // Only an evictable route needs a fallback. A hash collision must
         // not consume a different phone's hint.
         if !mapping.is_retired_phone_observation()
@@ -219,7 +223,9 @@ impl LidPnCache {
             && let Some(phones) = self.unresolved_device_phones()
         {
             phones
-                .remove_if(&key, &|phone| *phone == mapping.phone_number)
+                .remove_if(&mapping.phone_hash_key(), &|phone| {
+                    *phone == mapping.phone_number
+                })
                 .await;
         }
     }
@@ -263,6 +269,7 @@ impl LidPnCache {
             _ => ContactHashEntry::Device(route),
         };
         self.contact_hash_to_lid.insert(key, entry).await;
+        self.release_phone_hint(mapping).await;
     }
 
     pub(in super::super) async fn restore_warm_hashes(
