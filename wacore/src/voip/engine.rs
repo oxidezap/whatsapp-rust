@@ -4408,7 +4408,7 @@ impl CallEngine {
             return;
         };
         let mut release = pcm.order.begin(now, wake, &mut self.media_stats);
-        release.check_priming(pcm, media.active_format, media.foreign_audio.is_some());
+        release.check_priming(media, self.media_stats.codec_switches);
         for _ in 0..playout::RELEASE_BUDGET {
             let Some(media) = self.media.as_mut() else {
                 return;
@@ -4473,63 +4473,54 @@ impl CallEngine {
             probe_verdict = observe_codec_content(m, &encoded, span);
         }
         if m.audio.io == AudioIo::Pcm && codec == AudioCodec::Opus {
-            // The peer speaks a codec the core does not implement. With a platform decoder the
-            // samples join the SAME jitter buffer the MLow path feeds, so there is one playout
-            // schedule regardless of which grammar produced the audio.
-            if let Some(foreign) = m.foreign_audio.as_mut() {
-                m.foreign_pcm.clear();
-                // Two different things reach here and only one of them is an RFC 6716 packet.
-                //
-                // Inside the MLOW profile, `(b & 0xC0) == 0xC0` is MLOW's in-profile escape, and its
-                // first byte is NOT an Opus TOC: this crate writes it as
-                // `0xC0 | mode << 2 | stereo << 1 | multi` (see `packetize_opus_for_mlow`). Handing
-                // it to a stock decoder reads the duration, the stereo flag and the frame count out
-                // of the wrong bits. Restore the RFC header first, exactly as the consumer-side
-                // `decode_mlow_escape` used to before the engine took this over.
-                let mut encoded = encoded;
-                if m.active_format.payload_is_mlow_escape(&encoded)
-                    && let Err(e) = depacketize_opus_from_mlow(&mut encoded)
-                {
-                    log::debug!("voip: malformed MLOW Opus escape: {e}");
-                    self.media_stats.audio_frames_concealed =
-                        self.media_stats.audio_frames_concealed.saturating_add(1);
-                    return;
-                }
-                let samples = super::opus_packet_shape(&encoded)
-                    .and_then(|shape| shape.total_samples(m.active_format.rtp_clock_rate))
-                    .unwrap_or(m.active_format.samples_per_frame)
-                    as usize;
-                if let Err(e) = foreign.decode(&encoded, &mut m.foreign_pcm) {
-                    log::debug!("voip: foreign audio decode failed: {e}");
-                    m.conceal_opus(samples, &mut self.media_stats);
-                } else {
-                    // A decoder can accept ciphertext. Crediting it would hide sustained tag failures.
-                    if !unauthenticated {
-                        self.media_stats.foreign_frames_decoded =
-                            self.media_stats.foreign_frames_decoded.saturating_add(1);
-                        self.health.on_audio_produced();
-                    }
-                    if let Some(pcm) = m.pcm.as_mut() {
-                        pcm.packet_samps = samples.max(1);
-                        pcm.last_decoded_codec = Some(AudioCodec::Opus);
-                        pcm.jitter.extend(m.foreign_pcm.iter().copied());
-                        pcm.trim_playout(&mut self.media_stats);
-                    }
-                }
-                // This branch returns before the tail that normally applies it, and a verdict
-                // dropped here is the outbound half of the call staying on the wrong codec.
+            let Some((foreign, pcm)) = m.foreign_audio.as_mut().zip(m.pcm.as_mut()) else {
+                // A shell can still play the packet without a core decoder.
+                self.media_stats.audio_frames_without_decoder = self
+                    .media_stats
+                    .audio_frames_without_decoder
+                    .saturating_add(1);
+                self.outbox
+                    .push_back(Output::Event(CallEvent::ForeignAudio(Bytes::from(encoded))));
                 self.apply_codec_verdict(probe_verdict);
                 return;
+            };
+            m.foreign_pcm.clear();
+            // Two different things reach here and only one of them is an RFC 6716 packet.
+            //
+            // Inside the MLOW profile, `(b & 0xC0) == 0xC0` is MLOW's in-profile escape, and its
+            // first byte is NOT an Opus TOC: this crate writes it as
+            // `0xC0 | mode << 2 | stereo << 1 | multi` (see `packetize_opus_for_mlow`). Handing
+            // it to a stock decoder reads the duration, the stereo flag and the frame count out
+            // of the wrong bits. Restore the RFC header first, exactly as the consumer-side
+            // `decode_mlow_escape` used to before the engine took this over.
+            let mut encoded = encoded;
+            if m.active_format.payload_is_mlow_escape(&encoded)
+                && let Err(e) = depacketize_opus_from_mlow(&mut encoded)
+            {
+                log::debug!("voip: malformed MLOW Opus escape: {e}");
+                self.media_stats.audio_frames_concealed =
+                    self.media_stats.audio_frames_concealed.saturating_add(1);
+                return;
             }
-            // No decoder for it. Surface the payload so a shell that has one can play it, and let
-            // the health watchdog report the call as silent rather than have it look like a peer
-            // who is not speaking.
-            self.media_stats.audio_frames_without_decoder = self
-                .media_stats
-                .audio_frames_without_decoder
-                .saturating_add(1);
-            self.outbox
-                .push_back(Output::Event(CallEvent::ForeignAudio(Bytes::from(encoded))));
+            let samples = super::opus_packet_shape(&encoded)
+                .and_then(|shape| shape.total_samples(m.active_format.rtp_clock_rate))
+                .unwrap_or(m.active_format.samples_per_frame) as usize;
+            if let Err(e) = foreign.decode(&encoded, &mut m.foreign_pcm) {
+                log::debug!("voip: foreign audio decode failed: {e}");
+                m.conceal_opus(samples, &mut self.media_stats);
+            } else {
+                // A decoder can accept ciphertext. Crediting it would hide sustained tag failures.
+                if !unauthenticated {
+                    self.media_stats.foreign_frames_decoded =
+                        self.media_stats.foreign_frames_decoded.saturating_add(1);
+                    self.health.on_audio_produced();
+                }
+
+                pcm.packet_samps = samples.max(1);
+                pcm.last_decoded_codec = Some(AudioCodec::Opus);
+                pcm.jitter.extend(m.foreign_pcm.iter().copied());
+                pcm.trim_playout(&mut self.media_stats);
+            }
             self.apply_codec_verdict(probe_verdict);
             return;
         }

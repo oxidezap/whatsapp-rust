@@ -46,12 +46,8 @@ pub(super) struct Release {
 impl Release {
     // Giving up on a repair early only helps if this tick can actually
     // start playback. A short packet can still leave the queue priming.
-    pub fn check_priming(
-        &mut self,
-        pcm: &super::PcmAudioState,
-        format: super::AudioFormat,
-        foreign: bool,
-    ) {
+    pub fn check_priming(&mut self, media: &super::MediaState, switches: u16) {
+        let Some(pcm) = &media.pcm else { return };
         let (Some(end), Some(cursor)) = (self.before_underrun, &pcm.order.last) else {
             return;
         };
@@ -61,27 +57,36 @@ impl Release {
         {
             return;
         }
+        let mut format = media.active_format;
+        let mut span = cursor.timing.preview(media.audio.format);
+        let mut probe = media.codec_probe.preview(format);
         let mut queued = pcm.jitter.len();
+        let mut retained = queued - pcm.concealment.iter().map(|r| r.len()).sum::<usize>();
         let mut samples = pcm.packet_samps;
         let mut mlow_cadence = pcm.decoder.last_packet_samps();
         let mut next = cursor.timing.sequence.wrapping_add(1);
-        for packet in &pcm.order.held {
+        'held: for packet in &pcm.order.held {
             let seq = packet.header.sequence_number;
-            if seq.wrapping_sub(end) as i16 > 0 {
-                while next != seq {
-                    if !cursor.timing.is_skipped(next) {
-                        self.before_underrun = None;
-                        return;
+            while next != seq {
+                if !cursor.timing.is_skipped(next) {
+                    if seq.wrapping_sub(end) as i16 > 0
+                        || queued >= super::playout_bounds(samples).0
+                    {
+                        break 'held;
                     }
-                    next = next.wrapping_add(1);
+                    break;
                 }
+                next = next.wrapping_add(1);
             }
             next = seq.wrapping_add(1);
-            queued += match &packet.payload {
+            let output = match &packet.payload {
                 Payload::OpusLoss => samples,
                 Payload::Speech(bytes) => {
+                    let interval = span(packet.header);
                     let pt = packet.header.payload_type;
-                    match format.inbound_codec(pt, bytes) {
+                    let codec = format.inbound_codec(pt, bytes);
+                    let escape = codec == AudioCodec::Opus && format.payload_is_mlow_escape(bytes);
+                    let count = match codec {
                         AudioCodec::Mlow => {
                             let output = super::mlow::MlowDecoder::packet_samples(
                                 bytes,
@@ -91,8 +96,8 @@ impl Release {
                             samples = mlow_cadence;
                             output
                         }
-                        AudioCodec::Opus if foreign => {
-                            let shape = if format.payload_is_mlow_escape(bytes) {
+                        AudioCodec::Opus if media.foreign_audio.is_some() => {
+                            let shape = if escape {
                                 let Ok(toc) = opus_toc_from_mlow(bytes) else {
                                     continue;
                                 };
@@ -104,17 +109,31 @@ impl Release {
                                 .and_then(|s| s.total_samples(format.rtp_clock_rate))
                                 .unwrap_or(format.samples_per_frame)
                                 as usize;
+                            retained += samples;
                             samples
                         }
-                        AudioCodec::Opus => continue,
+                        AudioCodec::Opus => 0,
+                    };
+                    // A content correction drops concealment. Until decode,
+                    // the MLow candidates may all be replacements, including
+                    // the packet that supplies the deciding agreement.
+                    if !escape
+                        && switches < super::CODEC_FLAP_LIMIT
+                        && let Some(to) = probe(bytes, interval)
+                        && let Some(target) = media.audio.format.sibling_for(to)
+                    {
+                        format = target;
+                        queued = retained;
+                        continue;
                     }
+                    count
                 }
             };
-            if queued >= super::playout_bounds(samples).0 {
-                return;
-            }
+            queued += output;
         }
-        self.before_underrun = None;
+        if queued < super::playout_bounds(samples).0 {
+            self.before_underrun = None;
+        }
     }
 }
 

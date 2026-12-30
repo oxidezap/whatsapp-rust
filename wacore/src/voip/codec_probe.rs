@@ -159,10 +159,27 @@ impl SpeechTiming {
         };
         (media as i32 > 0 && span <= format.rtp_clock_rate).then_some(span)
     }
+
+    /// Read the same padding in sequence order without consuming the repair window.
+    #[cfg(feature = "voip-mlow")]
+    pub fn preview(&self, format: AudioFormat) -> impl FnMut(RtpHeader) -> Option<u32> + '_ {
+        let mut timing = Self {
+            skipped: VecDeque::new(),
+            ..*self
+        };
+        let mut skipped = self.skipped.iter();
+        move |header| {
+            let distance = header.sequence_number.wrapping_sub(timing.sequence);
+            for &timestamp in skipped.by_ref().take(usize::from(distance)).flatten() {
+                timing.record(timestamp);
+            }
+            timing.speech(header, format)
+        }
+    }
 }
 
 /// Watches inbound payloads for evidence the peer negotiated one grammar and is sending another.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct InboundCodecProbe {
     /// Consecutive packets whose declared Opus duration matched the observed timestamp step.
     agreeing: u8,
@@ -173,6 +190,29 @@ pub(crate) struct InboundCodecProbe {
 }
 
 impl InboundCodecProbe {
+    /// A successful MLow decode bypasses the probe. While projecting we
+    /// cannot tell which packets will decode, so keep the longest possible
+    /// streak without changing the live decision.
+    #[cfg(feature = "voip-mlow")]
+    pub fn preview(
+        &self,
+        format: AudioFormat,
+    ) -> impl FnMut(&[u8], Option<u32>) -> Option<AudioCodec> {
+        let mut probe = self.clone();
+        move |payload, span| {
+            let before = probe.agreeing;
+            let verdict = probe.observe(
+                payload,
+                format.codec,
+                span,
+                format.rtp_clock_rate,
+                format.rtp_timestamp_step,
+            );
+            probe.agreeing = probe.agreeing.max(before);
+            verdict
+        }
+    }
+
     /// Feed one authenticated inbound payload. Returns the codec to switch to, once.
     ///
     /// `frame_span` is the RTP timestamp difference between the last two packets of this stream, in
