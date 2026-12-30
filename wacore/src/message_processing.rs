@@ -99,8 +99,8 @@ pub struct CategorizedEncNodes<'a> {
 /// Whether the stanza's `<meta>` asks for decrypt failures to be hidden.
 ///
 /// The delivery schema accepts the marker there as well as on an `<enc>`
-/// (`WASmaxInMessageDeliverMetaHideDecryptionPlaceholderMixin`), and on `<meta>`
-/// it speaks for every `<enc>` of the stanza.
+/// (`WASmaxInMessageDeliverMetaHideDecryptionPlaceholderMixin`). It is the
+/// fallback for a stanza whose `<enc>` nodes carry no value of their own.
 pub fn meta_hides_decrypt_failure(stanza: &NodeRef<'_>) -> bool {
     stanza
         .get_optional_child("meta")

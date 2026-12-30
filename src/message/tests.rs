@@ -17480,23 +17480,27 @@ async fn failing_msmsg_with_custom_sibling_does_not_emit_bot_placeholder() {
 /// A bot reply that cannot be opened keeps the hide its `<enc>` or `<meta>` asked for.
 #[tokio::test]
 async fn msmsg_without_stored_secret_keeps_hide_mode() {
-    for (bot_reply_id, hide_on_meta) in [("BOT_HIDE_ENC", false), ("BOT_HIDE_META", true)] {
+    use DecryptFailMode::{Hide, Show};
+    for (bot_reply_id, on_enc, on_meta, expected) in [
+        ("BOT_HIDE_ENC", Some("hide"), None, Hide),
+        ("BOT_HIDE_META", None, Some("hide"), Hide),
+        // An explicit value on the `<enc>` outranks the `<meta>`.
+        ("BOT_SHOW_ENC", Some("show"), Some("hide"), Show),
+    ] {
         let (client, transport) = capturing_client(bot_reply_id).await;
         let collector = Arc::new(crate::test_utils::TestEventCollector::default());
         client.subscribe_handler(collector.clone()).detach();
 
-        let mut meta = NodeBuilder::new("meta")
+        let mark = |mode: Option<&'static str>| mode.map(|mode| ("decrypt-fail", mode));
+        let meta = NodeBuilder::new("meta")
             .attr("target_id", "OUTBOUND_NS_HIDE")
-            .attr("target_sender_jid", "5511000000001@s.whatsapp.net");
-        let mut enc = NodeBuilder::new("enc")
+            .attr("target_sender_jid", "5511000000001@s.whatsapp.net")
+            .attrs(mark(on_meta));
+        let enc = NodeBuilder::new("enc")
             .attr("type", "msmsg")
             .attr("v", "2")
+            .attrs(mark(on_enc))
             .bytes(encode_message_secret_message(&[0u8; 12], &[0u8; 32]));
-        if hide_on_meta {
-            meta = meta.attr("decrypt-fail", "hide");
-        } else {
-            enc = enc.attr("decrypt-fail", "hide");
-        }
         let node = NodeBuilder::new("message")
             .attr("from", "867051314767696@bot")
             .attr("id", bot_reply_id)
@@ -17515,7 +17519,7 @@ async fn msmsg_without_stored_secret_keeps_hide_mode() {
                 bot_reply_id.to_owned(),
                 false,
                 crate::types::events::UnavailableType::Bot,
-                DecryptFailMode::Hide,
+                expected,
             )]
         );
     }

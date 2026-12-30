@@ -940,7 +940,7 @@ impl Client {
         let mut group_payloads = Vec::new();
         let mut bot_payloads = Vec::new();
         let mut max_sender_retry_count = 0;
-        let mut has_hide_fail = wacore::message_processing::meta_hides_decrypt_failure(nr);
+        let mut enc_hide_fail = None;
         let mut had_unknown_enc = false;
         let mut had_custom_handler = false;
 
@@ -952,13 +952,11 @@ impl Client {
         for (enc_index, enc_node) in all_enc_nodes.iter().enumerate() {
             max_sender_retry_count = max_sender_retry_count.max(sender_retry_count(enc_node));
 
-            // Parse decrypt-fail attribute (WA Web: e.maybeAttrString("decrypt-fail") === "hide")
-            if enc_node
-                .get_attr("decrypt-fail")
-                .map(|v| v.as_str())
-                .is_some_and(|s| s == "hide")
-            {
-                has_hide_fail = true;
+            // Parse decrypt-fail attribute (WA Web: e.maybeAttrString("decrypt-fail") === "hide").
+            // Any `<enc>` that hides settles it. The stanza's `<meta>` speaks only
+            // when none of them carries a value, the fallback whatsmeow applies.
+            if let Some(mode) = enc_node.get_attr("decrypt-fail") {
+                enc_hide_fail = Some(enc_hide_fail == Some(true) || *mode == "hide");
             }
 
             let enc_type = match enc_node.attrs().optional_string("type") {
@@ -1107,7 +1105,9 @@ impl Client {
             bot_payloads,
             had_custom_handler,
             max_sender_retry_count,
-            decrypt_fail_mode: if has_hide_fail {
+            decrypt_fail_mode: if enc_hide_fail
+                .unwrap_or_else(|| wacore::message_processing::meta_hides_decrypt_failure(nr))
+            {
                 crate::types::events::DecryptFailMode::Hide
             } else {
                 crate::types::events::DecryptFailMode::Show
