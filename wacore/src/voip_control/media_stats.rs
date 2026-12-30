@@ -370,6 +370,14 @@ fn window_delta(now: &CallMediaStats, then: &CallMediaStats) -> CallMediaStats {
         playout_trimmed_samples: now
             .playout_trimmed_samples
             .saturating_sub(then.playout_trimmed_samples),
+        #[cfg(feature = "voip-mlow")]
+        playout_concealed_samples: now
+            .playout_concealed_samples
+            .saturating_sub(then.playout_concealed_samples),
+        #[cfg(feature = "voip-mlow")]
+        audio_reorder_dropped: now
+            .audio_reorder_dropped
+            .saturating_sub(then.audio_reorder_dropped),
         inbound_pipe_dropped: now
             .inbound_pipe_dropped
             .saturating_sub(then.inbound_pipe_dropped),

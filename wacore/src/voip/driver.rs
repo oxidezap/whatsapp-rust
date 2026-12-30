@@ -826,6 +826,19 @@ async fn run_call_with_clock(
     .await
 }
 
+pub(super) fn drive_timeout(
+    eng: &mut CallEngine,
+    now: engine::Millis,
+    speaker: &async_channel::Sender<Vec<i16>>,
+) {
+    eng.on_timeout(now, || {
+        !speaker.is_closed()
+            && speaker
+                .capacity()
+                .is_none_or(|cap| cap.saturating_sub(speaker.len()) >= 2)
+    });
+}
+
 async fn run_call_with_clock_and_wallclock(
     rt: Arc<dyn Runtime>,
     mut transport: Arc<dyn RelayTransport>,
@@ -1443,7 +1456,7 @@ async fn run_call_with_clock_and_wallclock(
                     && at != engine::NEVER
                     && now >= at
                 {
-                    eng.handle_input(now, Input::Timeout);
+                    drive_timeout(&mut eng, now, &channels.speaker);
                 }
             },
             // State control before orientation and media, so a Disable always purges before a later
@@ -1532,7 +1545,7 @@ async fn run_call_with_clock_and_wallclock(
                     && at != engine::NEVER
                     && now >= at
                 {
-                    eng.handle_input(now, Input::Timeout);
+                    drive_timeout(&mut eng, now, &channels.speaker);
                 }
             },
             ev = relay_events.recv().fuse() => match ev {
@@ -1547,7 +1560,7 @@ async fn run_call_with_clock_and_wallclock(
                         && at != engine::NEVER
                         && now >= at
                     {
-                        eng.handle_input(now, Input::Timeout);
+                        drive_timeout(&mut eng, now, &channels.speaker);
                     }
                 }
                 Ok(RelayTransportEvent::InboundDropped(packets)) => {
@@ -1561,7 +1574,7 @@ async fn run_call_with_clock_and_wallclock(
                         && at != engine::NEVER
                         && now >= at
                     {
-                        eng.handle_input(now, Input::Timeout);
+                        drive_timeout(&mut eng, now, &channels.speaker);
                     }
                 }
                 // The channel is already open by the time we run; Connected is a redundant confirm.
@@ -1584,7 +1597,7 @@ async fn run_call_with_clock_and_wallclock(
                         && at != engine::NEVER
                         && now >= at
                     {
-                        eng.handle_input(now, Input::Timeout);
+                        drive_timeout(&mut eng, now, &channels.speaker);
                     }
                 }
                 // Mic source gone (e.g. muted -> pw-record EOF). Stop polling it but keep the call
@@ -1599,7 +1612,7 @@ async fn run_call_with_clock_and_wallclock(
                         && at != engine::NEVER
                         && now >= at
                     {
-                        eng.handle_input(now, Input::Timeout);
+                        drive_timeout(&mut eng, now, &channels.speaker);
                     }
                 }
                 Err(_) => encoded_audio_open = false,
@@ -1612,7 +1625,7 @@ async fn run_call_with_clock_and_wallclock(
                         && at != engine::NEVER
                         && now >= at
                     {
-                        eng.handle_input(now, Input::Timeout);
+                        drive_timeout(&mut eng, now, &channels.speaker);
                     }
                 }
                 // Video source gone (encoder EOF / downgrade released it): disable the arm but keep
@@ -1643,12 +1656,12 @@ async fn run_call_with_clock_and_wallclock(
                         && at != engine::NEVER
                         && now >= at
                     {
-                        eng.handle_input(now, Input::Timeout);
+                        drive_timeout(&mut eng, now, &channels.speaker);
                     }
                 }
                 Err(_) => timed_video_in_open = false,
             },
-            _ = &mut timer => eng.handle_input(now_ms(), Input::Timeout),
+            _ = &mut timer => drive_timeout(&mut eng, now_ms(), &channels.speaker),
             // The pacer let the next video packet go; the top of the loop sends it.
             () = &mut pace_timer => {},
         }
