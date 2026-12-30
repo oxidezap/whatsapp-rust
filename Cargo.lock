@@ -372,10 +372,21 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "bench-integration"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "async-channel",
  "codspeed-divan-compat",
  "e2e-tests",
  "env_logger",
+ "flate2",
+ "futures",
+ "rand",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "tokio",
+ "ureq",
  "whatsapp-rust",
 ]
 

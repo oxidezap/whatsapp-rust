@@ -23,7 +23,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
 use whatsapp_rust_ureq_http_client::UreqHttpClient;
 
-async fn wait_for_initial_prekeys(
+pub async fn wait_for_initial_prekeys(
     client: &whatsapp_rust::Client,
     timeout: tokio::time::Duration,
 ) -> anyhow::Result<()> {
@@ -59,10 +59,6 @@ fn mock_server_authority() -> String {
         .to_owned()
 }
 
-/// Translate the `MOCK_SERVER_URL` (a `ws[s]://host:port/ws/chat` WebSocket
-/// URL) to the matching admin HTTP URL for the QR-scan endpoint exposed by
-/// bartender. Same host/port, scheme `ws`→`http` / `wss`→`https`, path
-/// `/admin/mock-phone/scan-qr`.
 fn mock_admin_scan_qr_url() -> String {
     let ws = mock_server_url();
     let http_scheme = if ws.starts_with("wss://") {
@@ -79,20 +75,24 @@ pub fn is_last_history_chunk(event: &Event) -> bool {
         if sync.sync_type() == wa::history_sync::HistorySyncType::NON_BLOCKING_DATA as i32)
 }
 
+pub async fn scan_pairing_qr(code: &str) -> anyhow::Result<()> {
+    let req = HttpRequest::post(mock_admin_scan_qr_url()).with_body(code.as_bytes().to_vec());
+    let response = UreqHttpClient::new().execute(req).await?;
+    anyhow::ensure!(
+        (200..300).contains(&response.status_code),
+        "QR scan returned HTTP {}",
+        response.status_code
+    );
+    Ok(())
+}
+
 async fn pair_and_wait_for_history(
     events: async_channel::Receiver<Arc<Event>>,
 ) -> anyhow::Result<()> {
     loop {
         let event = events.recv().await?;
         if let Event::PairingQrCode(qr) = &*event {
-            let req =
-                HttpRequest::post(mock_admin_scan_qr_url()).with_body(qr.code.as_bytes().to_vec());
-            let response = UreqHttpClient::new().execute(req).await?;
-            anyhow::ensure!(
-                (200..300).contains(&response.status_code),
-                "QR scan returned HTTP {}",
-                response.status_code
-            );
+            scan_pairing_qr(&qr.code).await?;
             break;
         }
     }

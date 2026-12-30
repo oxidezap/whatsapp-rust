@@ -153,6 +153,9 @@ jobs:
             packages: -p wacore-binary -p wacore-libsignal -p wacore-appstate -p whatsapp-rust-sqlite-storage
             # Persisted-state import benchmarks are feature-gated.
             features: --features wacore-libsignal/legacy-session-interop,wacore-libsignal/bench-internals
+          # Fixed client work samples run without the integration job's service.
+          - name: workloads
+            packages: -p bench-integration --bench workloads
           # The client crate's own benchmarks. Its fixture needs crate-private
           # internals a bench target cannot otherwise reach, so it builds with
           # the non-default `bench-harness` feature. Keep the full client
@@ -396,7 +399,7 @@ jobs:
       # meaningful end-to-end signal; the deterministic memory signal lives in the
       # single-threaded unit benches (other job), which keep the memory instrument.
       - name: Build the benchmark targets
-        run: cargo codspeed build --locked -m simulation -p bench-integration
+        run: cargo codspeed build --locked -m simulation -p bench-integration --bench integration
 
       # `-p bench-integration` is required: `tests/bench-integration` is not a
       # workspace default-member, so a bare `cargo codspeed run` discovers no
@@ -410,4 +413,4 @@ jobs:
         with:
           mode: simulation
           runner-version: "5.8.0"
-          run: cargo codspeed run -p bench-integration
+          run: cargo codspeed run -p bench-integration --bench integration
