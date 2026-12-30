@@ -623,9 +623,9 @@ async fn sync_hashed_contact(
         return;
     };
     match client.lid_pn_cache.device_hash_target(hash).await {
-        Some(DeviceHashTarget::Lid(lid)) => {
+        Some(DeviceHashTarget::Lid(lid, phone)) => {
             client
-                .queue_hashed_device_update(Jid::lid(lid.as_ref()), scope, binding, is_offline)
+                .queue_hashed_device_update(Jid::lid(&*lid), phone, scope, binding, is_offline)
                 .await
         }
         Some(DeviceHashTarget::PhoneHint(phone)) => {
