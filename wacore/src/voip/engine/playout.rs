@@ -6,6 +6,7 @@ use crate::voip::rtp::RtpHeader;
 const HOLD_MS: Millis = 2 * PLAYOUT_MS;
 pub(super) const MAX_HELD: usize = 4;
 const MAX_HELD_BYTES: usize = 4096;
+const MAX_AGE_MS: Millis = (super::PLAYOUT_CAP / 16) as Millis;
 
 pub(super) struct Packet {
     pub header: RtpHeader,
@@ -13,16 +14,41 @@ pub(super) struct Packet {
     pub arrived: Millis,
 }
 
+pub(super) enum Wake {
+    Arrival(Option<Packet>),
+    Deadline,
+}
+
 #[derive(Default)]
 pub(super) struct Order {
     last: Option<Cursor>,
     held: Vec<Packet>,
+    retired: Vec<Retired>,
+    returning: Option<u32>,
+}
+
+struct Retired {
+    ssrc: u32,
+    sequence: u16,
+    left: Millis,
 }
 
 struct Cursor {
     ssrc: u32,
     sequence: u16,
     timestamp: u32,
+    arrived: Millis,
+    // Bit zero names sequence + 1. Padding and failed SFrames consume
+    // sequence numbers but cannot advance past a still-recoverable gap.
+    skipped: u64,
+}
+
+impl Cursor {
+    fn skip_contiguous(&mut self) {
+        let slots = self.skipped.trailing_ones();
+        self.sequence = self.sequence.wrapping_add(slots as u16);
+        self.skipped = self.skipped.checked_shr(slots).unwrap_or(0);
+    }
 }
 
 impl Order {
@@ -30,23 +56,84 @@ impl Order {
         self.last.is_some()
     }
 
-    pub fn awaiting(&self, header: RtpHeader) -> bool {
-        self.last.as_ref().is_some_and(|last| {
-            last.ssrc == header.ssrc
-                && (header.timestamp.wrapping_sub(last.timestamp) as i32) > 0
-                && self.held.iter().any(|p| {
-                    header.sequence_number.wrapping_sub(last.sequence)
-                        < p.header.sequence_number.wrapping_sub(last.sequence)
-                })
+    pub fn accepts_repair(&self, header: RtpHeader) -> bool {
+        self.last.as_ref().is_none_or(|last| {
+            last.ssrc != header.ssrc
+                || ((header.timestamp.wrapping_sub(last.timestamp) as i32) > 0
+                    && (header.sequence_number.wrapping_sub(last.sequence) as i16) > 0)
         })
     }
 
-    pub fn reset(&mut self, stats: &mut super::CallMediaStats) {
+    pub fn skip(&mut self, header: RtpHeader) {
+        if let Some(last) = &mut self.last
+            && last.ssrc == header.ssrc
+            && let Some(bit) = 1u64.checked_shl(u32::from(
+                header
+                    .sequence_number
+                    .wrapping_sub(last.sequence.wrapping_add(1)),
+            ))
+        {
+            last.skipped |= bit;
+            last.skip_contiguous();
+        }
+    }
+
+    fn discard_held(&mut self, stats: &mut super::CallMediaStats) {
         stats.audio_reorder_dropped = stats
             .audio_reorder_dropped
             .saturating_add(self.held.len() as u32);
         self.held.clear();
         self.last = None;
+        self.returning = None;
+    }
+
+    pub fn reset(&mut self, stats: &mut super::CallMediaStats) {
+        self.discard_held(stats);
+        self.retired.clear();
+    }
+
+    pub fn changes_source(&self, ssrc: u32) -> bool {
+        self.last.as_ref().is_some_and(|last| last.ssrc != ssrc)
+    }
+
+    pub fn switch_source(
+        &mut self,
+        header: RtpHeader,
+        now: Millis,
+        cadence: Millis,
+        stats: &mut super::CallMediaStats,
+    ) -> bool {
+        let Some(last) = &self.last else { return true };
+        self.retired
+            .retain(|old| now.saturating_sub(old.left) < MAX_AGE_MS);
+        if let Some(old) = self.retired.iter_mut().find(|old| old.ssrc == header.ssrc) {
+            let advancing = (header.sequence_number.wrapping_sub(old.sequence) as i16) > 0;
+            if !advancing
+                || self.returning != Some(old.ssrc)
+                || now.saturating_sub(last.arrived) < cadence
+            {
+                if advancing {
+                    old.sequence = header.sequence_number;
+                    self.returning = Some(old.ssrc);
+                }
+                stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
+                return false;
+            }
+            self.retired.retain(|old| old.ssrc != header.ssrc);
+        }
+        if self.retired.len() == crate::voip::session::SRTP_REPLAY_STREAM_CAP - 1 {
+            self.retired.remove(0);
+        }
+        self.retired.push(Retired {
+            ssrc: last.ssrc,
+            sequence: self
+                .held
+                .last()
+                .map_or(last.sequence, |p| p.header.sequence_number),
+            left: now,
+        });
+        self.discard_held(stats);
+        true
     }
 
     pub fn offer(&mut self, packet: Packet, stats: &mut super::CallMediaStats) -> Option<Packet> {
@@ -54,15 +141,13 @@ impl Order {
         let Some(last) = &self.last else {
             return Some(packet);
         };
-        if last.ssrc != h.ssrc {
-            self.reset(stats);
-            return Some(packet);
-        }
+        debug_assert_eq!(last.ssrc, h.ssrc);
         let step = h.sequence_number.wrapping_sub(last.sequence);
         if step as i16 <= 0 {
             stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
             return None;
         }
+        self.returning = None;
         if step == 1 || (usize::from(step) > MAX_HELD + 1 && self.held.is_empty()) {
             return Some(packet);
         }
@@ -79,29 +164,60 @@ impl Order {
         None
     }
 
-    pub fn ready(&mut self, now: Millis) -> Option<Packet> {
+    pub fn ready(
+        &mut self,
+        now: Millis,
+        wake: &mut Wake,
+        stats: &mut super::CallMediaStats,
+    ) -> Option<Packet> {
+        if let Wake::Arrival(slot) = wake
+            && let Some(packet) = slot.take()
+        {
+            return Some(packet);
+        }
+        if self.held.is_empty() {
+            return None;
+        }
+        let before = self.held.len();
+        self.held
+            .retain(|p| now.saturating_sub(p.arrived) <= MAX_AGE_MS);
+        stats.audio_reorder_dropped = stats
+            .audio_reorder_dropped
+            .saturating_add((before - self.held.len()) as u32);
         let first = self.held.first()?;
         let next = self.last.as_ref()?.sequence.wrapping_add(1);
-        if first.header.sequence_number != next
-            && self.held.len() < MAX_HELD
-            && !self
+        // The same timer can release several video repairs. Give them all
+        // a chance to fill gaps before timing out a still-missing sequence.
+        let due = matches!(wake, Wake::Deadline)
+            && self
                 .held
                 .iter()
-                .any(|p| now.saturating_sub(p.arrived) >= HOLD_MS)
-        {
+                .any(|p| now.saturating_sub(p.arrived) >= HOLD_MS);
+        if first.header.sequence_number != next && self.held.len() < MAX_HELD && !due {
             return None;
         }
         Some(self.held.remove(0))
     }
 
-    pub fn commit(&mut self, header: RtpHeader) -> Option<u32> {
-        let previous = self.last.replace(Cursor {
+    pub fn commit(&mut self, packet: &Packet) -> Option<u32> {
+        let header = packet.header;
+        let mut next = Cursor {
             ssrc: header.ssrc,
             sequence: header.sequence_number,
             timestamp: header.timestamp,
-        })?;
-        let span = header.timestamp.wrapping_sub(previous.timestamp);
-        (previous.ssrc == header.ssrc && span > 0 && span <= 16_000).then_some(span)
+            arrived: packet.arrived,
+            skipped: 0,
+        };
+        let previous = self.last.take();
+        if let Some(last) = &previous {
+            let distance = header.sequence_number.wrapping_sub(last.sequence);
+            next.skipped = last.skipped.checked_shr(u32::from(distance)).unwrap_or(0);
+            next.skip_contiguous();
+            next.arrived = next.arrived.max(last.arrived);
+        }
+        self.last = Some(next);
+        let span = header.timestamp.wrapping_sub(previous?.timestamp);
+        (span > 0 && span <= 16_000).then_some(span)
     }
 }
 

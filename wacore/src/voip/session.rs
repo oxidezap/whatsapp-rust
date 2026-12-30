@@ -131,7 +131,7 @@ const SRTP_REPLAY_WINDOW_BITS: u64 = 64;
 ///
 /// One is the norm. A peer that renumbers its SSRC mid-call adds a second, and the bound keeps a
 /// peer that renumbers on every packet from growing this without limit.
-const SRTP_REPLAY_STREAM_CAP: usize = 16;
+pub(super) const SRTP_REPLAY_STREAM_CAP: usize = 16;
 
 /// Per-SSRC inbound RTP state: rollover counter and replay window.
 ///

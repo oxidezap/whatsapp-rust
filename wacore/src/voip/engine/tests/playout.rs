@@ -288,3 +288,225 @@ fn held_packets_are_bounded_and_do_not_cross_sources() {
     assert_eq!(stats.audio_reorder_dropped, 2);
     assert_eq!(stats.audio_frames_decoded, 18);
 }
+
+fn receive(eng: &mut CallEngine, now: Millis, ssrc: u32, seq: u16, data: &[u8]) {
+    let header = crate::voip::rtp::RtpHeader {
+        ssrc,
+        sequence_number: seq,
+        timestamp: u32::from(seq).wrapping_mul(SAMPLES),
+        marker: false,
+        payload_type: 120,
+        extension_word: None,
+        video_extension: None,
+    };
+    eng.on_audio_rtp(now, header, data.to_vec(), data.len());
+}
+
+#[test]
+fn padding_closes_only_its_own_gap() {
+    let frames = mlow_tone_frames(3);
+    for seq in [10u16, u16::MAX] {
+        for late in [false, true] {
+            let mut eng = allocated_engine();
+            receive(&mut eng, 0, 1, seq, &frames[0]);
+            let order = if late { [2, 1] } else { [1, 2] };
+            for (i, step) in order.into_iter().enumerate() {
+                receive(
+                    &mut eng,
+                    1 + i as u64,
+                    1,
+                    seq.wrapping_add(step),
+                    if step == 1 { &[] } else { &frames[1] },
+                );
+            }
+            assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+            assert_eq!(eng.jitter_len(), 1920);
+            assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
+        }
+    }
+}
+
+#[test]
+fn failed_sframe_closes_the_slot_without_feeding_ciphertext_to_the_decoder() {
+    let mut cfg = config(true);
+    cfg.enable_sframe = true;
+    let mut peer = SframeSession::new(&cfg.call_key, PEER_LID, SELF_LID).unwrap();
+    let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
+    let frames = mlow_tone_frames(3);
+    receive(&mut eng, 0, 1, 10, &peer.encrypt(&frames[0]));
+    let mut bad = peer.encrypt(&frames[1]);
+    bad[0] ^= 1;
+    receive(&mut eng, 1, 1, 11, &bad);
+    receive(&mut eng, 2, 1, 12, &peer.encrypt(&frames[2]));
+    assert_eq!(eng.media_stats().sframe_decrypt_failed, 1);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+    assert_eq!(eng.jitter_len(), 1920);
+}
+
+#[test]
+fn repair_behind_padding_still_reaches_the_decoder() {
+    let frames = mlow_tone_frames(3);
+    let mut eng = allocated_engine();
+    receive(&mut eng, 0, peer_audio_ssrc(), 10, &frames[0]);
+    receive(&mut eng, 1, peer_audio_ssrc(), 12, &[]);
+    eng.on_recovered_audio(
+        2,
+        &plain_peer_audio(RTP_PAYLOAD_TYPE_MLOW_SEPARATE, 11, &frames[1]),
+    );
+    assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+    receive(&mut eng, 3, peer_audio_ssrc(), 13, &frames[2]);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+}
+
+#[test]
+fn expired_payload_does_not_commit_a_future_sequence() {
+    let frames = mlow_tone_frames(4);
+    let mut eng = allocated_engine();
+    receive(&mut eng, 0, 1, 10, &frames[0]);
+    receive(&mut eng, 10, 1, 13, &frames[3]);
+    eng.handle_input(500, Input::Timeout);
+    receive(&mut eng, 510, 1, 11, &frames[1]);
+    receive(&mut eng, 520, 1, 12, &frames[2]);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 1);
+}
+
+#[test]
+fn content_switch_decodes_held_speech_using_the_corrected_codec() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+    let mut peer = direct_peer_audio(&config(true).call_key);
+    let packets: Vec<_> = (0..7).map(|_| peer.protect_audio(&[0x58, 1, 2])).collect();
+    for (i, idx) in [0, 1, 2, 4, 5, 3, 6].into_iter().enumerate() {
+        eng.handle_input(i as u64, Input::RelayPacket(&packets[idx]));
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 3);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
+    assert_eq!(eng.jitter_len(), 3 * 960);
+}
+
+#[test]
+fn a_late_source_cannot_clear_the_active_gap() {
+    let frames = mlow_tone_frames(3);
+    let mut eng = allocated_engine();
+    receive(&mut eng, 0, 1, 10, &frames[0]);
+    receive(&mut eng, 10, 2, 20, &frames[0]);
+    receive(&mut eng, 20, 2, 22, &frames[2]);
+    receive(&mut eng, 25, 1, 11, &frames[1]);
+    assert_eq!(eng.media.as_ref().unwrap().audio_reception.ssrc(), Some(2));
+    receive(&mut eng, 30, 2, 21, &frames[1]);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 1);
+}
+
+#[test]
+fn simultaneous_audio_and_video_deadlines_play_the_repair_first() {
+    use crate::voip::e2e_srtp::{crypt_payload_in_place, derive_e2e_keys};
+    use crate::voip::fec::{RTP_PAYLOAD_TYPE_VIDEO_FEC, encode_fec_payload};
+    use crate::voip::rtp::RTP_PAYLOAD_TYPE_H264;
+    let frames = mlow_tone_frames(3);
+    let carrier = |seq, audio: &[u8]| {
+        peer_packet_carrying_audio(
+            RTP_PAYLOAD_TYPE_H264,
+            peer_video_ssrc(),
+            seq,
+            &[0x65, 1, 2, 3],
+            audio,
+        )
+    };
+    let audio =
+        |n: usize| plain_peer_audio(RTP_PAYLOAD_TYPE_MLOW_SEPARATE, 10 + n as u16, &frames[n]);
+    let first = carrier(100, &audio(0));
+    let missing = carrier(102, &audio(1));
+    let later = carrier(103, &[]);
+    let keys = derive_e2e_keys(
+        &config(true).call_key,
+        &ssrc::format_e2e_srtp_participant_id(PEER_LID),
+    )
+    .unwrap();
+    let plain = |packet: &[u8]| {
+        let header = parse_rtp_header(packet).unwrap();
+        let start = crate::voip::rtp::rtp_header_byte_length(packet).unwrap();
+        let mut bytes = packet[..packet.len() - WARP_MI_TAG_LEN].to_vec();
+        crypt_payload_in_place(
+            &keys,
+            header.ssrc,
+            header.sequence_number,
+            0,
+            &mut bytes[start..],
+        );
+        bytes
+    };
+    let repair = encode_fec_payload(&[&plain(&missing), &plain(&later)]).unwrap();
+    let fec = peer_packet_carrying_audio(RTP_PAYLOAD_TYPE_VIDEO_FEC, 0x0bad_f00d, 1, &repair, &[]);
+    let mut eng = allocated_video_engine(CallDirection::Incoming);
+    eng.handle_input(2, Input::RelayPacket(&first));
+    eng.handle_input(10, Input::RelayPacket(&later));
+    eng.handle_input(11, Input::RelayPacket(&fec));
+    assert_eq!(eng.media_stats().video_fec_recovered, 1);
+    eng.on_piggybacked_audio(70, &audio(2));
+    assert_eq!(eng.media_stats().audio_frames_decoded, 3);
+    eng.handle_input(10 + crate::voip::fec_receive::HOLD_MS, Input::Timeout);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+    assert_eq!(eng.jitter_len(), 3 * 960 - PLAYOUT_DRAIN);
+}
+
+#[test]
+fn multiple_repairs_can_fill_the_same_expiring_gap() {
+    let frames = mlow_tone_frames(4);
+    let mut eng = allocated_engine();
+    receive(&mut eng, 0, peer_audio_ssrc(), 10, &frames[0]);
+    receive(&mut eng, 5, peer_audio_ssrc(), 13, &frames[3]);
+    for seq in [11u16, 12] {
+        let packet = plain_peer_audio(
+            RTP_PAYLOAD_TYPE_MLOW_SEPARATE,
+            seq,
+            &frames[usize::from(seq - 10)],
+        );
+        eng.on_recovered_audio(50, &packet);
+    }
+    eng.handle_input(50, Input::Timeout);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
+}
+
+#[test]
+fn a_returning_source_needs_progress_after_the_last_active_packet() {
+    let frame = &mlow_tone_frames(1)[0];
+    let mut eng = allocated_engine();
+    for (now, ssrc, seq) in [
+        (0, 1, 10),
+        (10, 2, 20),
+        (20, 3, 30),
+        (30, 1, 13),
+        (50, 3, 31),
+        (120, 1, 11),
+        (130, 1, 12),
+        (140, 1, 14),
+    ] {
+        receive(&mut eng, now, ssrc, seq, frame);
+    }
+    assert_eq!(eng.media.as_ref().unwrap().audio_reception.ssrc(), Some(3));
+    assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+    receive(&mut eng, 150, 1, 15, frame);
+    assert_eq!(eng.media.as_ref().unwrap().audio_reception.ssrc(), Some(1));
+    assert_eq!(eng.media_stats().audio_frames_decoded, 15);
+    receive(&mut eng, 160, 2, 21, frame);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 15);
+    receive(&mut eng, 500, 2, 22, frame);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 18);
+}
+
+#[test]
+fn skipping_a_full_window_does_not_alias_the_next_sequence() {
+    let frames = mlow_tone_frames(2);
+    let mut eng = allocated_engine();
+    receive(&mut eng, 0, 1, 1, &frames[0]);
+    for seq in (2..=65).rev() {
+        receive(&mut eng, 1, 1, seq, &[]);
+    }
+    receive(&mut eng, 2, 1, 66, &frames[1]);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+    assert_eq!(eng.media_stats().audio_reorder_dropped, 0);
+}
