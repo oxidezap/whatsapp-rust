@@ -7583,29 +7583,52 @@ impl Client {
     async fn dm_signal_addressing(&self, encryption: Vec<Jid>) -> wacore::send::DmSignalAddressing {
         // Stamp the generation before expanding: a mapping learned during
         // the expansion bumps it, and the guard fast path then refuses the
-        // stored expansion instead of trusting a partially fresh one.
+        // stored expansion instead of trusting a partially fresh one. The
+        // pairing revision is stamped alongside it: an own-identity change
+        // does not advance the mapping generation, so anchor reuse must
+        // validate both.
         let generation = self.lid_pn_cache.mutation_generation();
+        let pairing_revision = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision()
+            .1;
         let (keys, anchors) = self
             .selected_lock_keys_and_anchors(encryption.clone())
             .await;
-        wacore::send::DmSignalAddressing::with_lock_anchors(encryption, keys, anchors, generation)
+        wacore::send::DmSignalAddressing::with_lock_anchors(
+            encryption,
+            keys,
+            anchors,
+            generation,
+            pairing_revision,
+        )
     }
 
     /// Guards for memoized DM addressing. Reuses the stored lock expansion
-    /// while the mapping generation is unchanged, since no learned mapping
-    /// can have widened the alias set since; otherwise re-expands live so a
-    /// later-learned mapping fences its PN slot. The reuse is restricted to
-    /// locally stable caches: with a custom store or expiring entries, an
-    /// alias can change without a local write advancing the generation, so
-    /// those keep the live expansion.
+    /// while the mapping generation and the published pairing revision are
+    /// unchanged, since neither a learned mapping nor an own-identity
+    /// change can have widened the alias set since; otherwise re-expands
+    /// live so a later-learned mapping fences its PN slot. The reuse is
+    /// restricted to locally stable caches: with a custom store or expiring
+    /// entries, an alias can change without a local write advancing the
+    /// generation, so those keep the live expansion.
     async fn dm_session_guards(&self, addressing: &wacore::send::DmSignalAddressing) -> DmGuards {
         let stored_generation = addressing.lock_generation();
+        let stored_revision = addressing.pairing_revision();
+        let pairing_current = |this: &Self| {
+            this.persistence_manager
+                .get_device_snapshot_and_account_revision()
+                .1
+                == stored_revision
+        };
         if self.lid_pn_cache.is_unbounded_local()
             && stored_generation.is_multiple_of(2)
             && self.lid_pn_cache.mutation_generation() == stored_generation
+            && pairing_current(self)
         {
             let guards = self.session_guards_for(addressing.lock_keys()).await;
-            if self.lid_pn_cache.mutation_generation() == stored_generation {
+            if self.lid_pn_cache.mutation_generation() == stored_generation && pairing_current(self)
+            {
                 let bound = wacore::client::context::SessionLockGuard::with_anchors(
                     addressing.anchors().to_vec(),
                 );

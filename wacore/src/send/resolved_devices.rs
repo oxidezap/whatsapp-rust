@@ -205,6 +205,11 @@ pub struct DmSignalAddressing {
     /// that fast-path on an unchanged even generation fall back to live
     /// expansion instead.
     lock_generation: u64,
+    /// Caller-supplied published pairing revision (own PN/LID identity) at
+    /// expansion time. Identity changes do not advance the mapping
+    /// generation, so anchor reuse must validate this too.
+    /// `u64::MAX` marks "never reusable", as with `lock_generation`.
+    pairing_revision: u64,
 }
 
 impl DmSignalAddressing {
@@ -217,23 +222,26 @@ impl DmSignalAddressing {
             lock_keys: lock_keys.into_boxed_slice(),
             anchors: Box::new([]),
             lock_generation: u64::MAX,
+            pairing_revision: u64::MAX,
         }
     }
 
-    /// Like [`Self::new`], carrying the anchor bindings and mapping
-    /// generation the lock expansion ran under, so a consumer can reuse
-    /// them while the generation is unchanged.
+    /// Like [`Self::new`], carrying the anchor bindings, mapping
+    /// generation, and pairing revision the lock expansion ran under, so a
+    /// consumer can reuse them while both are unchanged.
     pub fn with_lock_anchors(
         encryption: Vec<Jid>,
         lock_keys: Vec<Jid>,
         anchors: Vec<(Jid, Option<Jid>)>,
         lock_generation: u64,
+        pairing_revision: u64,
     ) -> Self {
         Self {
             encryption: encryption.into_boxed_slice(),
             lock_keys: lock_keys.into_boxed_slice(),
             anchors: anchors.into_boxed_slice(),
             lock_generation,
+            pairing_revision,
         }
     }
 
@@ -253,6 +261,11 @@ impl DmSignalAddressing {
     /// Mapping generation the lock keys and anchors were expanded under.
     pub fn lock_generation(&self) -> u64 {
         self.lock_generation
+    }
+
+    /// Published pairing revision at expansion time.
+    pub fn pairing_revision(&self) -> u64 {
+        self.pairing_revision
     }
 }
 
@@ -395,6 +408,7 @@ mod tests {
         assert!(plain.anchors().is_empty());
         assert_eq!(plain.lock_generation(), u64::MAX);
         assert!(!plain.lock_generation().is_multiple_of(2));
+        assert_eq!(plain.pairing_revision(), u64::MAX);
 
         let account = jid("100000000000001", 0);
         let alias = jid("5511888880000", 0);
@@ -403,8 +417,10 @@ mod tests {
             vec![account.clone(), jid("100000000000001", 2)],
             vec![(account.clone(), Some(alias.clone()))],
             42,
+            7,
         );
         assert_eq!(anchored.lock_generation(), 42);
+        assert_eq!(anchored.pairing_revision(), 7);
         assert_eq!(anchored.anchors(), [(account, Some(alias))].as_slice());
         use crate::stats::HeapSize;
         assert!(anchored.heap_bytes() > plain.heap_bytes());
