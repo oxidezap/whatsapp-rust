@@ -312,6 +312,7 @@ impl LidPnCache {
                 }
                 Some(DeviceRoute::Lid(row.lid.clone()))
             }
+            DeviceUpdate::Bind(DeviceRoute::Lid(_)) if current.is_some() => return,
             DeviceUpdate::Bind(DeviceRoute::Phone(row))
                 if row.is_retired_phone_observation()
                     && current.is_some_and(|known| {
@@ -379,7 +380,10 @@ impl LidPnCache {
                 self.remember_lid_hash(&existing).await;
                 self.remember_phone_hash(&existing).await;
             } else {
-                self.remember_mapped_lid(&existing).await;
+                // A surviving forward row alone cannot replace a recovered
+                // phone under the LID hash.
+                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
+                    .await;
                 self.remember_device_phone(&existing).await;
             }
         }

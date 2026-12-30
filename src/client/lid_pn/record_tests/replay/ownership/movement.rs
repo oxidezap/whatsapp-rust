@@ -164,6 +164,41 @@ async fn a_new_warm_phone_replaces_recovered_invalidation_metadata() {
 }
 
 #[tokio::test]
+async fn an_old_forward_only_row_cannot_discard_the_recovered_number() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    assign(&writer, NEXT, 6).await;
+    host.fail_read(Some(PHONE));
+    writer
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            NEXT,
+            OTHER,
+            7,
+            LearningSource::Usync,
+        ))
+        .await;
+    host.fail_read(None);
+    let reader = host.open().await;
+    let cache = &reader.lid_pn_cache;
+    {
+        let guard = cache.lock_mutation().await;
+        cache
+            .index_device_pair(
+                &LidPnEntry::with_timestamp(NEXT, OTHER, 7, LearningSource::Usync),
+                &guard,
+            )
+            .await;
+    }
+    cache.warm_up([stale_pair()]).await;
+    cache.evict_reverse_for_tests(NEXT).await;
+    assert_eq!(
+        cache.recovered_device_phone(NEXT).await.as_deref(),
+        Some(OTHER)
+    );
+}
+
+#[tokio::test]
 async fn startup_picture_binding_preserves_phone_invalidation_after_reverse_eviction() {
     let host = Arc::new(HostMappings::default());
     let writer = host.open().await;

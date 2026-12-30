@@ -84,29 +84,22 @@ impl LidPnCache {
         lid: &Arc<str>,
         _guard: &LidPnMutationGuard<'_>,
     ) {
-        let key = contact_hash_key(lid);
-        if self
-            .contact_hash_to_lid
-            .get(&key)
-            .await
-            .is_none_or(|entry| entry.device().is_none())
-        {
-            self.remember_device_hash(key, lid).await;
-        }
+        self.remember_device_hash(contact_hash_key(lid), lid).await;
     }
 
     pub(crate) async fn device_hash_target(&self, hash: [u8; 3]) -> Option<DeviceHashTarget> {
         if let Some(lid) = self.lid_for_contact_hash(hash).await {
             return Some(DeviceHashTarget::Lid(lid));
         }
-        if let Some(phone) = self
-            .unresolved_device_phones()?
-            .get(&pack_contact_hash(hash))
-            .await
-        {
+        let hints = self.unresolved_device_phones()?;
+        let key = pack_contact_hash(hash);
+        // The writer publishes each replacement before removing its predecessor.
+        // Pin a permanent hint miss until the route recheck so a second move
+        // cannot remove that route in between. Evictable routes keep their hints.
+        let (hint, _read) = hints.get_with_read_guard(&key).await;
+        if let Some(phone) = hint {
             return Some(DeviceHashTarget::PhoneHint(phone));
         }
-        // A permanent route may have consumed the hint after the first read.
         self.lid_for_contact_hash(hash)
             .await
             .map(DeviceHashTarget::Lid)
@@ -166,6 +159,43 @@ mod tests {
             cache.unresolved_phone_for_hash(hash).await.as_deref(),
             Some(phone)
         );
+    }
+
+    #[tokio::test]
+    async fn a_second_move_cannot_cross_the_final_device_lookup() {
+        let cache = LidPnCache::new();
+        let phone = "12025550104";
+        let hash = contact_notification_hash(phone);
+        let key = pack_contact_hash(hash);
+        let entry = LidPnEntry::with_timestamp(
+            "100000000000104",
+            phone,
+            5,
+            crate::lid_pn_cache::LearningSource::Usync,
+        );
+        let guard = cache.lock_mutation().await;
+        cache.remember_unresolved_phone(phone.into(), &guard).await;
+        let hints = cache.unresolved_device_phones().unwrap();
+        let blocked = hints.hold_write_for_test().await;
+        let mut reader = std::pin::pin!(cache.device_hash_target(hash));
+        assert!(futures::poll!(reader.as_mut()).is_pending());
+        drop(blocked);
+        cache.index_device_pair(&entry, &guard).await;
+        let existing = cache.contact_hash_to_lid.get(&key).await.unwrap();
+        let Some(DeviceRoute::Phone(old)) = existing.device() else {
+            panic!("expected a recovered route")
+        };
+        let blocked = cache.contact_hash_to_lid.hold_write_for_test().await;
+        assert!(futures::poll!(reader.as_mut()).is_pending());
+        drop(blocked);
+        let mut moved = std::pin::pin!(cache.invalidate_moved_phone(old));
+        let done = futures::poll!(moved.as_mut()).is_ready();
+        let selected = reader.await;
+        if !done {
+            moved.await;
+        }
+        assert!(selected.is_some(), "lost both the route and its hint");
+        assert!(hints.get(&key).await.is_some());
     }
 
     #[tokio::test]

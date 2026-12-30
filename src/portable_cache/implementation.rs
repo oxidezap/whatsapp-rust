@@ -1396,10 +1396,7 @@ impl<K, V, S> PortableCache<K, V, S> {
 }
 
 impl<K, V> PortableCache<K, V, RandomState> {
-    /// Start a builder for a cache that draws its hash seed per process.
-    /// Unbounded impl block so existing `Cache::builder()` call sites keep
-    /// inferring the default hasher; pinning a seed is opt-in through
-    /// [`PortableCacheBuilder::hash_builder`].
+    /// Use the default process seed unless [`PortableCacheBuilder::hash_builder`] overrides it.
     pub fn builder() -> PortableCacheBuilder<K, V, RandomState> {
         PortableCacheBuilder::new()
     }
@@ -1426,9 +1423,7 @@ where
         cache
     }
 
-    /// Read the monotonic clock only for caches that can expire entries.
-    /// Non-expiring caches use a stable sentinel because their timestamps are
-    /// never observed, avoiding unnecessary clock reads on every operation.
+    /// Only expiring caches observe timestamps.
     #[inline]
     fn entry_time(&self) -> Instant {
         if self.ttl.is_some() || self.tti.is_some() {
@@ -1450,9 +1445,7 @@ where
                 .is_some_and(|tti| elapsed(now, entry.last_accessed_at, tti))
     }
 
-    /// Whether `entry`'s access stamp has aged past [`TTI_RENEWAL_DIVISOR`]'s
-    /// tolerance and is worth pushing forward under the write lock. A cache
-    /// without TTI never renews.
+    /// Defer the write lock until the idle timestamp needs renewal.
     fn needs_tti_renewal(&self, entry: &Slot<K, V>, now: Instant) -> bool {
         self.tti
             .is_some_and(|tti| renewal_due(now, entry.last_accessed_at, tti))
@@ -1464,6 +1457,20 @@ where
         Q: Hash + Eq + ?Sized,
     {
         self.get_inner(key, None, V::clone)
+    }
+
+    /// Hold a plain table stable while a reader checks a separate index.
+    /// Managed lookups must still process expiration and renewal.
+    pub(crate) async fn get_with_read_guard(&self, key: &K) -> (Option<V>, Option<impl Drop + '_>) {
+        if self.can_evict() {
+            return (self.get(key).await, None);
+        }
+        let guard = self.inner.read().await;
+        if let Storage::Plain(table) = &*guard {
+            return (table.get(key).cloned(), Some(guard));
+        }
+        drop(guard);
+        (self.get(key).await, None)
     }
 
     /// Copy only the needed field under the read lock. The projection must
@@ -1507,29 +1514,21 @@ where
             let entry = inner.get_by_hash(hash, key)?;
             let now = self.entry_time();
             if self.is_expired(entry, now) {
-                (
-                    hash,
-                    None,
-                    Some((
-                        now,
-                        Update::Expire {
-                            seq: entry.seq,
-                            inserted_at: entry.inserted_at,
-                        },
-                    )),
-                )
+                let expiry = Update::Expire {
+                    seq: entry.seq,
+                    inserted_at: entry.inserted_at,
+                };
+                (hash, None, Some((now, expiry)))
             } else {
                 if inner.track_order {
                     entry
                         .referenced
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                (
-                    hash,
-                    Some(project(&entry.value)),
-                    self.needs_tti_renewal(entry, now)
-                        .then_some((now, Update::Renew)),
-                )
+                let renewal = self
+                    .needs_tti_renewal(entry, now)
+                    .then_some((now, Update::Renew));
+                (hash, Some(project(&entry.value)), renewal)
             }
         };
 
