@@ -250,6 +250,17 @@ async fn stamp_version(
     version: (u32, u32, u32),
     runtime: Option<&Arc<dyn wacore::runtime::Runtime>>,
 ) {
+    // Reconnects re-stamp the same version on every connect; skip the device
+    // write when the persisted version already matches.
+    let snapshot = persistence_manager.get_device_snapshot();
+    if (
+        snapshot.app_version_primary,
+        snapshot.app_version_secondary,
+        snapshot.app_version_tertiary,
+    ) == version
+    {
+        return;
+    }
     let command = DeviceCommand::SetAppVersion(version);
     if let Some(runtime) = runtime {
         persistence_manager
@@ -527,6 +538,41 @@ mod tests {
             .await
             .expect("a 200 resolves a version");
         assert!(fallback.is_none(), "got: {fallback:?}");
+    }
+
+    /// Reconnects arrive with the version already persisted; stamping it
+    /// again must not rewrite the device (and must not move the fetch stamp).
+    #[tokio::test]
+    async fn restamping_the_persisted_version_skips_the_device_write() {
+        let persistence_manager = Arc::new(
+            PersistenceManager::new(crate::test_utils::create_test_backend().await)
+                .await
+                .expect("in-memory persistence"),
+        );
+        let http_client: Arc<dyn HttpClient> = Arc::new(StatusOnlyHttpClient(500));
+
+        resolve_and_update_version(&persistence_manager, &http_client, Some((2, 3000, 7)))
+            .await
+            .expect("an override resolves without fetching");
+        let stamped_ms = persistence_manager
+            .get_device_snapshot()
+            .app_version_last_fetched_ms;
+        assert!(stamped_ms > 0, "the first stamp must persist");
+
+        // Wait for the wall clock to tick so a rewrite would be observable.
+        while wacore::time::now_millis() <= stamped_ms {
+            tokio::task::yield_now().await;
+        }
+        resolve_and_update_version(&persistence_manager, &http_client, Some((2, 3000, 7)))
+            .await
+            .expect("an override resolves without fetching");
+        assert_eq!(
+            persistence_manager
+                .get_device_snapshot()
+                .app_version_last_fetched_ms,
+            stamped_ms,
+            "restamping the same version must not rewrite the device"
+        );
     }
 
     /// An override is the caller's own answer, not a fallback.
