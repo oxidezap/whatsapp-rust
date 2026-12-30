@@ -5,7 +5,7 @@ use super::{
 use crate::client::NotificationScope;
 use crate::lid_pn_cache::{ContactMapping, LidPnMutationGuard, PicturePhoneOwner, WarmPending};
 use std::{collections::HashSet, sync::Arc, time::Duration};
-use wacore::store::error::{Result as StoreResult, StoreError};
+use wacore::store::error::Result as StoreResult;
 
 pub(crate) enum DurablePhoneMatch {
     Stored(LidPnMappingEntry),
@@ -35,12 +35,7 @@ impl Client {
     ) -> StoreResult<DurablePhoneMatch> {
         let backend = self.persistence_manager.backend();
         let cache = &self.lid_pn_cache;
-        let owner = cache
-            .picture_phone_owner(phone, mapping.as_ref())
-            .await
-            .map_err(|_| {
-                StoreError::Io(std::io::Error::other("contact alias cache read failed"))
-            })?;
+        let owner = cache.picture_phone_owner(phone, mapping.as_ref()).await?;
         let (cached, prefer_durable) = match owner {
             PicturePhoneOwner::Cached {
                 entry,

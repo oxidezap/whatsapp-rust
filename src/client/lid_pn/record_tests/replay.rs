@@ -110,6 +110,7 @@ impl CacheStore for HostMappings {
 }
 
 mod ordering;
+mod ownership;
 mod restoration;
 mod retirement;
 

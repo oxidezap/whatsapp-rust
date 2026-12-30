@@ -889,11 +889,7 @@ impl LidPnCache {
         }
     }
 
-    /// The write behind [`add_guarded`](Self::add_guarded). `record_topology`
-    /// is `false` only for the startup warm-up, which records the whole batch
-    /// as one scoped change instead of one lock round trip per entry. Scoped,
-    /// not global: the warm-up task runs concurrently with the first live
-    /// refreshes, and a global change would restart every one of them.
+    /// Startup records one scoped topology change for the whole batch.
     async fn add_guarded_impl(
         &self,
         entry: &LidPnEntry,
@@ -938,6 +934,13 @@ impl LidPnCache {
             return;
         }
         let previous_lid = self.lid_to_entry.get(&*entry.lid).await;
+        if !record_topology && durable_owner && self.has_custom_store() {
+            let forward = previous_pn.as_deref();
+            let reverse = previous_lid.as_ref();
+            if !self.warm_pair_allowed(entry, forward, reverse, guard).await {
+                return;
+            }
+        }
         if live
             && self.is_unbounded_local()
             && self.startup_finished()
@@ -1379,11 +1382,7 @@ impl LidPnCache {
             }
             saw_entry = true;
         }
-        // One record for the batch; see `add_guarded_impl`. A batch wider
-        // than the log's bound overflows it, which poisons every memo once,
-        // exactly what per-entry records would have done. An empty batch
-        // changed nothing and records nothing: a generation bump with no
-        // users would still send every memo through a restamp.
+        // Even an empty change would force every memo to restamp.
         if saw_entry && let (Some(topology), Some(touched)) = (topology, touched) {
             topology.record_index(touched.build());
         }
