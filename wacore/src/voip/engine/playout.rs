@@ -5,10 +5,12 @@ use crate::voip::rtp::RtpHeader;
 use std::collections::VecDeque;
 
 const HOLD_MS: Millis = 2 * PLAYOUT_MS;
-pub(super) const MAX_HELD: usize = 4;
+const MAX_HELD_SPEECH: usize = 4;
 const MAX_HELD_BYTES: usize = 4096;
 const MAX_AGE_MS: Millis = (super::PLAYOUT_CAP / 16) as Millis;
 const WINDOW: u16 = crate::voip::session::SRTP_REPLAY_WINDOW_BITS as u16;
+// Every queued entry owns a distinct sequence in the replay window.
+pub(super) const RELEASE_BUDGET: usize = WINDOW as usize + 1;
 
 pub(super) struct Packet {
     pub header: RtpHeader,
@@ -27,15 +29,23 @@ pub(super) struct Arrival {
 }
 
 pub(super) enum Wake {
-    Arrival(Option<Arrival>),
+    Arrival(Arrival),
     Deadline { next_playout: Millis },
     BatchEnd,
 }
 
 #[derive(Default)]
+pub(super) struct Release {
+    arrival: Option<Arrival>,
+    due: Option<u16>,
+    before_underrun: Option<u16>,
+    speech: Option<u16>,
+}
+
+#[derive(Default)]
 pub(super) struct Order {
     last: Option<Cursor>,
-    held: Vec<Packet>,
+    held: VecDeque<Packet>,
     retired: Vec<Retired>,
     returning: Option<u32>,
 }
@@ -70,9 +80,15 @@ impl Cursor {
     }
 
     fn advance(&mut self, sequence: u16) {
-        if !self.skipped.is_empty() {
-            let distance = usize::from(sequence.wrapping_sub(self.sequence));
-            self.skipped.drain(..distance.min(self.skipped.len()));
+        let distance = usize::from(sequence.wrapping_sub(self.sequence));
+        if !self.skipped.is_empty()
+            && let Some(timestamp) = self
+                .skipped
+                .drain(..distance.min(self.skipped.len()))
+                .flatten()
+                .next_back()
+        {
+            self.slot_timestamp = timestamp;
         }
         self.sequence = sequence;
     }
@@ -194,7 +210,7 @@ impl Order {
             ssrc: last.ssrc,
             sequence: self
                 .held
-                .last()
+                .back()
                 .map_or(last.sequence, |p| p.header.sequence_number),
             left: now,
         });
@@ -250,23 +266,17 @@ impl Order {
         if step == 1 {
             return Some(packet);
         }
-        let discard = match &packet.payload {
-            Payload::Speech(bytes) => {
-                if self.held.is_empty()
-                    && (codec == AudioCodec::Opus || usize::from(step) > MAX_HELD + 1)
-                {
-                    return Some(packet);
-                }
-                bytes.capacity() > MAX_HELD_BYTES
+        if let Payload::Speech(bytes) = &packet.payload {
+            if self.held.is_empty()
+                && (codec == AudioCodec::Opus || usize::from(step) > MAX_HELD_SPEECH + 1)
+            {
+                return Some(packet);
             }
-            // A loss cannot justify skipping earlier speech, even by filling
-            // the queue and forcing a release under pressure.
-            Payload::OpusLoss => self.held.len() >= MAX_HELD - 1,
-        };
-        if discard {
-            last.mark_skipped(h);
-            stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
-            return None;
+            if bytes.capacity() > MAX_HELD_BYTES {
+                last.mark_skipped(h);
+                stats.audio_reorder_dropped = stats.audio_reorder_dropped.saturating_add(1);
+                return None;
+            }
         }
         // The SRTP replay window already excluded duplicates. Sort only
         // within a short forward window so both RTP counters may wrap.
@@ -279,19 +289,44 @@ impl Order {
         None
     }
 
-    pub fn ready(
-        &mut self,
-        now: Millis,
-        wake: &mut Wake,
-        codec: AudioCodec,
-        stats: &mut super::CallMediaStats,
-    ) -> Option<Packet> {
+    pub fn begin(&mut self, now: Millis, wake: Wake, stats: &mut super::CallMediaStats) -> Release {
         if !self.held.is_empty() {
             self.discard_matching(stats, |p| now.saturating_sub(p.arrived) > MAX_AGE_MS);
         }
+        let mut release = Release::default();
+        if let Wake::Arrival(arrival) = wake {
+            release.arrival = Some(arrival);
+            return release;
+        }
+        // Arrival times can run backwards in sequence order. Locate the last
+        // slot each trigger can release before draining the queue.
+        for p in &self.held {
+            let seq = p.header.sequence_number;
+            if matches!(p.payload, Payload::Speech(_)) {
+                release.speech = Some(seq);
+            }
+            if let Wake::Deadline { next_playout } = wake {
+                if now.saturating_sub(p.arrived) >= HOLD_MS {
+                    release.due = Some(seq);
+                } else if next_playout.saturating_sub(p.arrived) > HOLD_MS {
+                    release.before_underrun = Some(seq);
+                }
+            }
+        }
+        release
+    }
+
+    pub fn ready(
+        &mut self,
+        now: Millis,
+        release: &mut Release,
+        codec: AudioCodec,
+        queued: usize,
+        stats: &mut super::CallMediaStats,
+    ) -> Option<Packet> {
         // Deliver accepted speech before advancing the window past it.
-        if let Wake::Arrival(Some(arrival)) = wake
-            && let Some(first) = self.held.first()
+        if let Some(arrival) = &release.arrival
+            && let Some(first) = self.held.front()
             && first.header.ssrc == arrival.header.ssrc
             && arrival
                 .header
@@ -299,32 +334,38 @@ impl Order {
                 .wrapping_sub(first.header.sequence_number) as i16
                 >= WINDOW as i16
         {
-            return Some(self.held.remove(0));
+            return self.held.pop_front();
         }
-        if let Wake::Arrival(slot) = wake
-            && let Some(arrival) = slot.take()
-            && let Some(packet) = self.offer(arrival, now, codec, stats)
-        {
-            return Some(packet);
+        if let Some(arrival) = release.arrival.take() {
+            let speech = matches!(arrival.payload, Some(Payload::Speech(_)));
+            if let Some(packet) = self.offer(arrival, now, codec, stats) {
+                return Some(packet);
+            }
+            // Loss markers retain no payload. They must neither displace
+            // speech nor disappear before the decoder accounts for them.
+            if speech && self.held.len() >= MAX_HELD_SPEECH {
+                release.due = self
+                    .held
+                    .iter()
+                    .rev()
+                    .filter(|p| matches!(p.payload, Payload::Speech(_)))
+                    .nth(MAX_HELD_SPEECH - 1)
+                    .map(|p| p.header.sequence_number);
+            }
         }
-        let first = self.held.first()?;
+        let seq = self.held.front()?.header.sequence_number;
         let next = self.last.as_ref()?.sequence.wrapping_add(1);
-        // Release on the last tick within the budget. If the next tick lands
-        // exactly on the deadline, its video repairs still get first chance.
-        let due = matches!(wake, Wake::Deadline { next_playout }
-            if self.held.iter().any(|p| next_playout.saturating_sub(p.arrived) > HOLD_MS));
-        // A codec correction can happen on either a repair or a timer.
-        // Drain through the last real speech, leaving later losses pending.
-        let drain = codec == AudioCodec::Opus
-            && !matches!(wake, Wake::Arrival(_))
-            && self
-                .held
-                .iter()
-                .any(|p| matches!(p.payload, Payload::Speech(_)));
-        if !drain && first.header.sequence_number != next && self.held.len() < MAX_HELD && !due {
-            return None;
+        // Recheck the cushion after each decode. One release can cover this
+        // tick and leave the next gap open for repairs.
+        let covers = |end: Option<u16>| end.is_some_and(|n| n.wrapping_sub(seq) as i16 >= 0);
+        if seq == next
+            || covers(release.due)
+            || (queued < PLAYOUT_DRAIN && covers(release.before_underrun))
+            || (codec == AudioCodec::Opus && covers(release.speech))
+        {
+            return self.held.pop_front();
         }
-        Some(self.held.remove(0))
+        None
     }
 
     pub fn commit(&mut self, packet: &Packet) -> Option<u32> {
@@ -336,6 +377,7 @@ impl Order {
             self.last = Some(Cursor::new(header, arrived));
             return None;
         };
+        last.advance(header.sequence_number);
         // Padding can occupy its own interval or share the next packet's
         // timestamp. Only a slot strictly between speech timestamps divides it.
         let media_span = header.timestamp.wrapping_sub(last.media_timestamp);
@@ -345,7 +387,6 @@ impl Order {
         } else {
             media_span
         };
-        last.advance(header.sequence_number);
         if matches!(packet.payload, Payload::Speech(_)) {
             last.media_timestamp = header.timestamp;
         }

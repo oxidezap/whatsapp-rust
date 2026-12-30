@@ -4298,7 +4298,7 @@ impl CallEngine {
             };
             self.release_audio(
                 now,
-                playout::Wake::Arrival(Some(playout::Arrival { header, payload })),
+                playout::Wake::Arrival(playout::Arrival { header, payload }),
             );
             return;
         }
@@ -4310,8 +4310,12 @@ impl CallEngine {
     }
 
     #[cfg(feature = "voip-mlow")]
-    fn release_audio(&mut self, now: Millis, mut wake: playout::Wake) {
-        for _ in 0..=playout::MAX_HELD {
+    fn release_audio(&mut self, now: Millis, wake: playout::Wake) {
+        let Some(pcm) = self.media.as_mut().and_then(|m| m.pcm.as_mut()) else {
+            return;
+        };
+        let mut release = pcm.order.begin(now, wake, &mut self.media_stats);
+        for _ in 0..playout::RELEASE_BUDGET {
             let Some(media) = self.media.as_mut() else {
                 return;
             };
@@ -4320,8 +4324,9 @@ impl CallEngine {
             };
             let Some(frame) = pcm.order.ready(
                 now,
-                &mut wake,
+                &mut release,
                 media.active_format.codec,
+                pcm.jitter.len(),
                 &mut self.media_stats,
             ) else {
                 return;
