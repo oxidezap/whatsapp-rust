@@ -1918,26 +1918,28 @@ pub fn parse_message_info(
                 .and_then(|s| PollType::try_from(s.as_ref()).ok());
         }
     }
-    if let Some(reporting) = node.get_optional_child("reporting")
-        && let Some(tag) = reporting.get_optional_child("reporting_tag")
-    {
-        let meta_info = meta_info.get_or_insert_with(Default::default);
-        meta_info.reporting_tag = tag.content_bytes().map(ReportingBytes::from_slice);
-    }
-    if let Some(reporting) = node.get_optional_child("reporting")
-        && let Some(token) = reporting.get_optional_child("reporting_token")
-    {
-        let meta_info = meta_info.get_or_insert_with(Default::default);
-        meta_info.reporting_token = token.content_bytes().map(ReportingBytes::from_slice);
-        // WA Web `I()`: `c.maybeAttrInt("v")!=null?_:1`. Missing `v` is
-        // not a parse failure — token format version defaults to 1.
-        meta_info.reporting_token_version = Some(
-            token
-                .attrs()
-                .optional_u64("v")
-                .and_then(|v| i64::try_from(v).ok())
-                .unwrap_or(1),
-        );
+    if let Some(reporting) = node.get_optional_child("reporting") {
+        if let Some(tag) = reporting.get_optional_child("reporting_tag") {
+            let meta_info = meta_info.get_or_insert_with(Default::default);
+            meta_info.reporting_tag = tag.content_bytes().map(ReportingBytes::from_slice);
+        }
+        if let Some(token) = reporting.get_optional_child("reporting_token") {
+            let meta_info = meta_info.get_or_insert_with(Default::default);
+            meta_info.reporting_token = token.content_bytes().map(ReportingBytes::from_slice);
+            // WA Web `I()`: `c.maybeAttrInt("v")!=null?_:1`. Missing `v` is
+            // not a parse failure — token format version defaults to 1.
+            meta_info.reporting_token_version = Some(
+                token
+                    .attrs()
+                    .optional_u64("v")
+                    .and_then(|v| i64::try_from(v).ok())
+                    .unwrap_or(1),
+            );
+        }
+        if let Some(policy) = reporting.attrs().optional_string("validation_policy") {
+            let meta_info = meta_info.get_or_insert_with(Default::default);
+            meta_info.reporting_validation_policy = Some(CompactString::from(policy));
+        }
     }
 
     // <bot edit="..."> child. Mirror WA Web `f()`: read `edit_target_id`
@@ -2758,6 +2760,31 @@ mod parse_message_info_tests {
         assert!(info.meta().reporting_tag.is_some());
         assert!(info.meta().reporting_token.is_none());
         assert!(info.meta().reporting_token_version.is_none());
+        assert!(info.meta().reporting_validation_policy.is_none());
+    }
+
+    /// The policy sits on `<reporting>` itself and arrives with or without a
+    /// token; `reject` is a value the pinned catalog does not list yet.
+    #[test]
+    fn reporting_validation_policy_is_kept_verbatim() {
+        let own_pn = Jid::from_str("559900000000@s.whatsapp.net").unwrap();
+        for policy in ["log_missing_reporting_token", "reject"] {
+            let node = NodeBuilder::new("message")
+                .attr("from", "99000000000001@s.whatsapp.net")
+                .attr("type", "text")
+                .attr("id", "MSG-REP-P")
+                .attr("t", "1777415965")
+                .children([NodeBuilder::new("reporting")
+                    .attr("validation_policy", policy)
+                    .build()])
+                .build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, None).unwrap();
+            assert_eq!(
+                info.meta().reporting_validation_policy.as_deref(),
+                Some(policy)
+            );
+            assert!(info.meta().reporting_token.is_none());
+        }
     }
 
     /// Message with no `<meta>` and no `<reporting>` leaves all the new
