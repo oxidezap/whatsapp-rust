@@ -552,6 +552,7 @@ fn startup_is_reliable_and_never_forces_a_turn() {
         // why a live worker sometimes has to be forced, and why zero used to
         // mean "the workers were already dead".
         let forced = runtime.forced_turns();
+        eprintln!("round {round}: {forced} forced turns");
         assert!(
             forced <= 8,
             "round {round}: forced turns should stay bounded, saw {forced}"
