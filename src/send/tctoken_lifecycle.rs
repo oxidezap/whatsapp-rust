@@ -134,6 +134,28 @@ impl Client {
         should_issue_after_send
     }
 
+    /// Identity forms whose issuance locks dedup one recipient across a
+    /// PN-to-LID mapping learned mid-flight: the addressed form, the
+    /// canonical resolved form, and, for a LID address, its reverse-mapped
+    /// PN form when known.
+    async fn tc_issuance_lock_ids(&self, to: &Jid, token_key: &str) -> Vec<Jid> {
+        let mut ids = vec![to.to_non_ad()];
+        let mut push_unique = |ids: &mut Vec<Jid>, jid: Jid| {
+            if !ids.contains(&jid) {
+                ids.push(jid);
+            }
+        };
+        if token_key != to.user {
+            push_unique(&mut ids, Jid::lid(token_key));
+        }
+        if to.is_lid()
+            && let Some(pn) = self.lid_pn_cache.get_phone_number(&to.user).await
+        {
+            push_unique(&mut ids, Jid::pn(pn));
+        }
+        ids
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.issue_tc_token", level = "debug", skip_all, fields(to = %to.observe())))]
     pub(crate) async fn issue_tc_token_after_send(&self, to: &Jid) {
         use wacore::iq::tctoken::{IssuePrivacyTokensSpec, should_send_new_tc_token_with_at};
@@ -145,23 +167,18 @@ impl Client {
 
         // The sender timestamp that rate-limits issuance is only recorded
         // after the IQ succeeds, so every send in between would otherwise
-        // spawn a duplicate issuance for the same recipient. Dedup on bare
-        // account-user locks covering both identity forms: a send that
-        // starts before the PN-to-LID mapping is known locks the PN user,
-        // a later send locks the LID user, and holding only one key would
-        // let the second issue in parallel. Bare users also keep this
-        // namespace separate from the identity-change reissue lock (keyed
-        // by the full non-AD JID), so a reissue check that exits without
-        // issuing cannot starve a needed post-send issuance, and vice versa.
+        // spawn a duplicate issuance for the same recipient. Dedup locks
+        // are namespaced full-JID forms covering every identity form of
+        // this recipient (see `tc_issuance_lock_ids`): bare users collide
+        // across the PN/LID namespaces, where PN X and LID X are different
+        // accounts, and unprefixed full JIDs collide with the
+        // identity-change reissue lock.
         let token_key = self.resolve_tc_token_key(to).await;
-        let mut lock_keys = vec![to.user.to_string()];
-        if token_key != lock_keys[0] {
-            lock_keys.push(token_key.clone());
-        }
-        lock_keys.sort();
-        let mut in_flight = Vec::with_capacity(lock_keys.len());
-        for key in &lock_keys {
-            let mutex = self.session_lock_for(key).await;
+        let lock_ids = self.tc_issuance_lock_ids(to, &token_key).await;
+        let mut in_flight = Vec::with_capacity(lock_ids.len());
+        for jid in &lock_ids {
+            let key = format!("tc-issue:{}", jid.to_non_ad_string());
+            let mutex = self.session_lock_for(&key).await;
             let Some(guard) = mutex.try_lock_arc() else {
                 return;
             };
@@ -171,15 +188,18 @@ impl Client {
         // Re-check eligibility under the locks: an overlapping send may
         // have recorded a fresh sender timestamp after this send's bucket
         // check ran, and re-issuing would waste an IQ on a token nobody
-        // needs yet. Entries may sit under either identity key (storage
-        // canonicalizes at write time, but a mapping learned mid-flight
-        // splits the two), so take the newest timestamp across both.
-        let mut sender_ts: Option<i64> = None;
-        for key in &lock_keys {
-            if let Ok(Some(entry)) = self.persistence_manager.backend().get_tc_token(key).await {
-                sender_ts = sender_ts.max(entry.sender_timestamp);
-            }
-        }
+        // needs yet. Read only the canonical storage row, exactly like
+        // `maybe_include_tc_token`: the bare PN user is another namespace's
+        // storage key and its timestamp must never rate-limit this account.
+        let sender_ts = match self
+            .persistence_manager
+            .backend()
+            .get_tc_token(&token_key)
+            .await
+        {
+            Ok(entry) => entry.and_then(|entry| entry.sender_timestamp),
+            Err(_) => None,
+        };
         let tc_config = self.tc_token_config().await;
         if !should_send_new_tc_token_with_at(sender_ts, &tc_config, self.runtime.wall_time_secs()) {
             return;
@@ -573,8 +593,13 @@ mod tests {
         crate::test_utils::authenticate_iq_test_client(&client);
         let to = Jid::new("770000006", Server::Lid);
         let token_key = client.resolve_tc_token_key(&to).await;
-        let lock = client.session_lock_for(&token_key).await;
-        let in_flight = lock.lock().await;
+        let lock_ids = client.tc_issuance_lock_ids(&to, &token_key).await;
+        let mut in_flight = Vec::new();
+        for jid in &lock_ids {
+            let key = format!("tc-issue:{}", jid.to_non_ad_string());
+            let mutex = client.session_lock_for(&key).await;
+            in_flight.push(mutex.lock_arc().await);
+        }
 
         // While the dedup lock is held, issuance must not reach the wire.
         let frames_before = transport.sent_count();
