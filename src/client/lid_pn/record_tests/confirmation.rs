@@ -101,7 +101,13 @@ async fn offline_hash_refresh_cannot_cross_an_account_change() {
     let topology = client.device_topology.current();
     let contact = Jid::pn("12025550111");
     client
-        .queue_hashed_device_update(contact.clone(), scope, binding, true)
+        .queue_hashed_device_update(
+            contact.clone(),
+            wacore::crypto::contact_notification_hash(&contact.user),
+            scope,
+            binding,
+            true,
+        )
         .await;
     assert!(!client.pending_device_sync.contains_for_test(&contact));
     assert_eq!(client.device_topology.current(), topology);

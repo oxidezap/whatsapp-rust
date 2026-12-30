@@ -215,7 +215,13 @@ impl Client {
                 Ok(None) | Err(()) => return,
             };
             client
-                .queue_hashed_device_update(jid, scope, binding, is_offline)
+                .queue_hashed_device_update(
+                    jid,
+                    wacore::crypto::contact_notification_hash(&phone),
+                    scope,
+                    binding,
+                    is_offline,
+                )
                 .await;
         }));
     }
@@ -223,6 +229,7 @@ impl Client {
     pub(crate) async fn queue_hashed_device_update(
         self: &Arc<Self>,
         jid: Jid,
+        hash: [u8; 3],
         scope: NotificationScope<'_>,
         binding: (Option<Jid>, u64),
         is_offline: bool,
@@ -248,7 +255,7 @@ impl Client {
                     let alias = self.device_list_identity_alias(&jid).await;
                     let recovered = self
                         .lid_pn_cache
-                        .recovered_device_phone(&jid.user)
+                        .recovered_phone_at(&jid.user, hash)
                         .await
                         .filter(|phone| {
                             alias

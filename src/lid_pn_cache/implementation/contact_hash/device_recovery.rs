@@ -27,12 +27,22 @@ impl LidPnCache {
         self.remember_hydrated_phone(row).await;
     }
 
-    /// Only invalidate in-flight device reads. A hash hit cannot authorize routing.
+    #[cfg(test)]
     pub(crate) async fn recovered_device_phone(&self, lid: &str) -> Option<Arc<str>> {
+        self.recovered_phone_at(lid, wacore::crypto::contact_notification_hash(lid))
+            .await
+    }
+
+    /// The notification's own slot can still name the phone when the
+    /// reverse hash belongs to a different contact. Only use it for invalidation.
+    pub(crate) async fn recovered_phone_at(&self, lid: &str, hash: [u8; 3]) -> Option<Arc<str>> {
         if !self.has_custom_store() {
             return None;
         }
-        let entry = self.contact_hash_to_lid.get(&contact_hash_key(lid)).await?;
+        let entry = self
+            .contact_hash_to_lid
+            .get(&pack_contact_hash(hash))
+            .await?;
         match entry.device()? {
             DeviceRoute::Phone(row)
                 if row.lid.as_ref() == lid && !row.is_retired_phone_observation() =>
@@ -151,6 +161,78 @@ mod tests {
                     matches!(read.await, Some(DeviceHashTarget::Lid(found)) if found.as_ref() == lid)
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovered_lid_cannot_displace_another_phones_route() {
+        let cache = LidPnCache::with_config(
+            &crate::cache_config::CacheConfig::default().lid_pn_cache,
+            Some(Arc::new(crate::test_utils::FailingCacheStore::default())),
+        );
+        let guard = cache.lock_mutation().await;
+        let original = LidPnEntry::with_timestamp(
+            "100000000000102",
+            "12025550102",
+            1,
+            crate::lid_pn_cache::LearningSource::Usync,
+        );
+        cache.index_device_pair(&original, &guard).await;
+        for rank in 2..4 {
+            let recovered = LidPnEntry::with_timestamp(
+                original.phone_number.clone(),
+                "12025550103",
+                rank,
+                crate::lid_pn_cache::LearningSource::Usync,
+            );
+            cache.index_device_pair(&recovered, &guard).await;
+            for row in [&original, &recovered] {
+                let hash = contact_notification_hash(&row.phone_number);
+                assert_eq!(
+                    cache.lid_for_contact_hash(hash).await.as_ref(),
+                    Some(&row.lid)
+                );
+                assert_eq!(
+                    cache.recovered_phone_at(&row.lid, hash).await.as_ref(),
+                    Some(&row.phone_number)
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn removal_refreshes_the_hint_for_the_exact_phone() {
+        use crate::cache_config::CacheEntryConfig;
+        use std::time::Duration;
+        use wacore::time::{Instant, VirtualClock};
+        let idle = Duration::from_secs(30);
+        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let mut cache = LidPnCache::with_config(&CacheEntryConfig::new(Some(idle), u64::MAX), None);
+        cache.contact_hash_to_lid = cache.contact_hash_to_lid.with_clock(Some(clock.clone()));
+        let guard = cache.lock_mutation().await;
+        let phone = "12025550104";
+        let hash = contact_notification_hash(phone);
+        let key = pack_contact_hash(hash);
+        for previous in [phone, "12025550105"] {
+            cache.store_phone_hint(key, previous.into()).await;
+            clock.advance(idle - Duration::from_millis(1)).unwrap();
+            let entry = LidPnEntry::with_timestamp(
+                "100000000000104",
+                phone,
+                5,
+                crate::lid_pn_cache::LearningSource::Usync,
+            );
+            cache.index_device_pair(&entry, &guard).await;
+            let old = cache.device_phone_entry(phone).await.unwrap();
+            cache.invalidate_moved_phone(&old).await;
+            if previous == phone {
+                clock.advance(Duration::from_millis(2)).unwrap();
+            }
+            assert_eq!(
+                cache.unresolved_phone_for_hash(hash).await.as_deref(),
+                Some(phone)
+            );
         }
     }
 

@@ -310,6 +310,7 @@ async fn startup_picture_binding_preserves_phone_invalidation_after_reverse_evic
     reader
         .queue_hashed_device_update(
             Jid::lid(NEXT),
+            contact_notification_hash(NEXT),
             scope,
             reader.device_sync_account_and_revision(),
             true,

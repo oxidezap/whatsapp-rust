@@ -265,29 +265,35 @@ impl LidPnCache {
 
     pub(super) async fn invalidate_moved_phone(&self, old: &CachedMapping) {
         let key = old.phone_hash_key();
+        let superseded = |route: &DeviceRoute| {
+            !matches!(route, DeviceRoute::Phone(row)
+                if row.lid == old.lid && row.phone_number == old.phone_number
+                    && row.created_at <= old.created_at)
+        };
+        if self
+            .contact_hash_to_lid
+            .get(&key)
+            .await
+            .as_ref()
+            .and_then(ContactHashEntry::device)
+            .is_some_and(superseded)
+        {
+            return;
+        }
         let hints = self.phone_hints();
         // Readers need the hint before removal. A sibling can publish a
         // replacement during that wait, so match and edit under one lock.
-        let staged = hints
-            .upsert_with_by_ref(&key, |current| {
-                (
-                    current.is_none().then(|| old.phone_number.clone()),
-                    current.is_none(),
-                )
-            })
-            .await;
+        // The route may have outlived a different or nearly expired hint.
+        hints.insert(key, old.phone_number.clone()).await;
+        let evictable = self.contact_hash_to_lid.can_evict();
         let mut replaced = false;
         self.contact_hash_to_lid
             .take_if(&key, &mut |entry| {
                 let Some(route) = entry.device() else {
                     return false;
                 };
-                let same = matches!(route, DeviceRoute::Phone(row)
-                    if row.lid == old.lid && row.phone_number == old.phone_number
-                        && row.created_at <= old.created_at);
-                if !same {
-                    replaced = !route.names_phone(&old.phone_number)
-                        || !self.contact_hash_to_lid.can_evict();
+                if superseded(route) {
+                    replaced = !route.names_phone(&old.phone_number) || !evictable;
                     return false;
                 }
                 let ContactHashEntry::Picture(details) = entry else {
@@ -299,7 +305,7 @@ impl LidPnCache {
                 details.first.is_none()
             })
             .await;
-        if staged && replaced {
+        if replaced {
             hints
                 .remove_if(&key, &|phone| *phone == old.phone_number)
                 .await;
@@ -333,6 +339,15 @@ impl LidPnCache {
                 DeviceRoute::Lid(row.lid.clone())
             }
             DeviceUpdate::Bind(DeviceRoute::Lid(_)) if current.is_some() => return,
+            // A recovered pair's reverse index is only invalidation metadata.
+            // A phone already routed under its own hash owns that slot.
+            DeviceUpdate::Bind(DeviceRoute::Phone(row))
+                if matches!(current, Some(DeviceRoute::Phone(active))
+                    if !active.is_retired_phone_observation()
+                        && active.phone_hash_key() == key && row.phone_hash_key() != key) =>
+            {
+                return;
+            }
             DeviceUpdate::Bind(DeviceRoute::Phone(row))
                 if row.is_retired_phone_observation()
                     && current.is_some_and(|known| {
@@ -391,7 +406,7 @@ impl LidPnCache {
                 .recheck_colliding_phone(&active.phone_number, Some(active))
                 .await
             {
-                if !Arc::ptr_eq(&owner, active) {
+                if !super::super::same_entry(&owner, active) {
                     self.index_recovered_pair(&owner).await;
                 }
                 return;
