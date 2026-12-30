@@ -44,8 +44,9 @@ fn frame_samples(frame: &[u8], toc: MlowToc) -> Option<usize> {
     } else {
         usize::from(frame.get(1)? & 63)
     };
-    let samples = super::toc::celt_frame_samples(frame[0]) * count;
-    ((1..=48).contains(&count) && samples <= MAX_PACKET_SAMPS).then_some(samples)
+    (1..=48)
+        .contains(&count)
+        .then(|| super::toc::celt_frame_samples(frame[0]) * count)
 }
 
 /// Internal 20 ms frames chained inside one packet, or `None` for a duration this decoder cannot
@@ -237,8 +238,10 @@ impl MlowDecoder {
         if !is_multiframe(payload) {
             let toc = parse_mlow_toc(header);
             return match frame_samples(payload, toc) {
-                Some(samples) => Packet::single(Frames::Single(payload, toc), samples),
-                None => Packet::conceal(),
+                Some(samples) if samples <= MAX_PACKET_SAMPS => {
+                    Packet::single(Frames::Single(payload, toc), samples)
+                }
+                _ => Packet::conceal(),
             };
         }
         let frames = match split_multiframe(payload) {
@@ -261,10 +264,10 @@ impl MlowDecoder {
             {
                 backshift = samples as u32;
             }
-            let Some(count) = frame_samples(frame, parse_mlow_toc(frame[0])) else {
-                return Packet::conceal();
-            };
-            samples += count;
+            // Frame boundaries are known even when a CELT count is corrupt.
+            // Reserve one TOC interval for that slot and keep its siblings.
+            samples += frame_samples(frame, parse_mlow_toc(frame[0]))
+                .unwrap_or_else(|| super::toc::celt_frame_samples(frame[0]));
         }
         if samples == 0 || samples > MAX_PACKET_SAMPS {
             self.malformed += 1;
@@ -296,11 +299,12 @@ impl MlowDecoder {
                 let mut out = Vec::with_capacity(packet.samples);
                 for frame in frames {
                     let toc = parse_mlow_toc(frame[0]);
-                    out.extend_from_slice(&self.decode_frame(
-                        frame,
-                        toc,
-                        frame_samples(frame, toc).expect("validated envelope duration"),
-                    ));
+                    if let Some(count) = frame_samples(frame, toc) {
+                        out.extend_from_slice(&self.decode_frame(frame, toc, count));
+                    } else {
+                        self.report.concealed = self.report.concealed.saturating_add(1);
+                        out.resize(out.len() + super::toc::celt_frame_samples(frame[0]), 0.0);
+                    }
                 }
                 out
             }
@@ -1528,5 +1532,42 @@ mod tests {
             !red_dec.had_error(),
             "RED decode raised the range decoder error flag"
         );
+    }
+    #[test]
+    fn broken_celt_count_does_not_erase_sibling_speech() {
+        let mut encoder = super::super::encode::MlowEncoder::new();
+        let speech = encoder.encode(&[0.05; 960]).unwrap();
+        assert!(speech.len() < 252);
+        for red in [false, true] {
+            for escape_first in [false, true] {
+                let mut decoder = MlowDecoder::new();
+                decoder.set_redundancy(i32::from(red));
+                let mut control = MlowDecoder::new();
+                for escape in [&[0xc1][..], &[0xc1, 0], &[0xc1, 49]] {
+                    let (a, b) = if escape_first {
+                        (escape, speech.as_slice())
+                    } else {
+                        (speech.as_slice(), escape)
+                    };
+                    let mut payload = if red { vec![0] } else { Vec::new() };
+                    payload.extend([0x82, 2, a.len() as u8]);
+                    payload.extend_from_slice(a);
+                    payload.extend_from_slice(b);
+                    let expected = control.decode(&speech);
+                    let pcm = decoder.decode(&payload);
+                    let report = decoder.take_frame_report();
+                    assert_eq!((report.decoded, report.concealed), (3, 1));
+                    assert_eq!(pcm.len(), 1000);
+                    let start = if escape_first { 40 } else { 0 };
+                    assert!(pcm[start..start + 960] == expected);
+                    assert!(
+                        pcm[..start]
+                            .iter()
+                            .chain(&pcm[start + 960..])
+                            .all(|&s| s == 0.0)
+                    );
+                }
+            }
+        }
     }
 }

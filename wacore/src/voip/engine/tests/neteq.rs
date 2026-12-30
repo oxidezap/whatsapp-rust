@@ -420,7 +420,14 @@ fn neteq_short_celt_escape_occupies_exactly_forty_ticks() {
         assert_eq!(decoder.decode_prepared(packet).len(), 1040);
         for count in [0, 49] {
             packed[usize::from(red) + 4] = count;
-            assert!(decoder.prepare(&packed).malformed());
+            let packet = decoder.prepare(&packed);
+            assert_eq!(packet.backshift, 40);
+            assert_eq!(decoder.decode_prepared(packet).len(), 1000);
+            let report = decoder.take_frame_report();
+            assert_eq!((report.concealed, report.inactive_or_sid), (1, 1));
+            let mut single = if red { vec![0] } else { vec![] };
+            single.extend([0xc1, count]);
+            assert!(decoder.prepare(&single).malformed());
         }
     }
 }
@@ -447,4 +454,128 @@ fn neteq_one_delayed_packet_cannot_take_back_playout() {
         assert_eq!(eng.media_stats().neteq_resets, 1);
         assert_eq!(eng.media_stats().audio_frames_decoded, 9);
     }
+}
+
+#[test]
+fn neteq_new_source_can_confirm_native_celt_after_mlow() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+    eng.enable_neteq();
+    neteq_packet(&mut eng, 0, 1, 0, 0, 120, &mlow_tone_frames(1)[0]);
+    let celt = [0x9b, 3, 0xfe, 1, 2, 3, 4, 5];
+    assert_eq!(
+        crate::voip::opus_packet_shape(&celt)
+            .unwrap()
+            .total_samples(16_000),
+        Some(960)
+    );
+    for seq in 0..4u16 {
+        assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
+        neteq_packet(
+            &mut eng,
+            10 + u64::from(seq) * 60,
+            2,
+            seq,
+            u32::from(seq) * 960,
+            120,
+            &celt,
+        );
+        assert_eq!(eng.media_stats().neteq_resets, 0);
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    for seq in 4..7u16 {
+        neteq_packet(
+            &mut eng,
+            10 + u64::from(seq) * 60,
+            2,
+            seq,
+            u32::from(seq) * 960,
+            120,
+            &celt,
+        );
+    }
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 3);
+    assert_eq!(eng.media_stats().codec_switches, 1);
+    assert_eq!(eng.media_stats().neteq_resets, 1);
+}
+
+#[test]
+fn neteq_keepalive_cannot_prime_a_retired_source() {
+    let frame = &mlow_tone_frames(1)[0];
+    let mut eng = allocated_engine();
+    eng.enable_neteq();
+    neteq_packet(&mut eng, 0, 1, 0, 0, 120, frame);
+    neteq_packet(&mut eng, 20, 2, 0, 0, 120, frame);
+    for round in 0..2u16 {
+        let start = 20 + u64::from(round) * 100;
+        neteq_packet(&mut eng, start + 10, 1, round * 2 + 1, 0, 120, &[]);
+        neteq_packet(&mut eng, start + 80, 1, round * 2 + 2, 960, 120, frame);
+        assert_eq!(eng.media_stats().neteq_resets, 1);
+        neteq_packet(
+            &mut eng,
+            start + 100,
+            2,
+            round + 1,
+            u32::from(round + 1) * 960,
+            120,
+            frame,
+        );
+        eng.handle_input(start + 100, Input::Timeout);
+    }
+    assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+}
+
+#[test]
+fn neteq_failed_sframe_cannot_prime_a_retired_source() {
+    let mut cfg = config(true);
+    cfg.enable_sframe = true;
+    let mut peer = SframeSession::new(&cfg.call_key, PEER_LID, SELF_LID).unwrap();
+    let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
+    eng.enable_neteq();
+    let frame = &mlow_tone_frames(1)[0];
+    neteq_packet(&mut eng, 0, 1, 0, 0, 120, &peer.encrypt(frame));
+    neteq_packet(&mut eng, 20, 2, 0, 0, 120, &peer.encrypt(frame));
+    let mut corrupt = peer.encrypt(frame);
+    corrupt[0] ^= 1;
+    neteq_packet(&mut eng, 50, 1, 1, 960, 120, &corrupt);
+    neteq_packet(&mut eng, 100, 1, 2, 1920, 120, &peer.encrypt(frame));
+    assert_eq!(eng.media_stats().neteq_resets, 1);
+    assert_eq!(eng.media_stats().sframe_decrypt_failed, 1);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 6);
+}
+
+#[test]
+fn neteq_invalid_foreign_output_cannot_swallow_a_confirmed_switch() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 0 }));
+    eng.enable_neteq();
+    let celt = [0xdb, 3, 1, 2, 3];
+    for seq in 0..4u16 {
+        assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
+        neteq_packet(
+            &mut eng,
+            u64::from(seq) * 60,
+            1,
+            seq,
+            u32::from(seq) * 960,
+            120,
+            &celt,
+        );
+    }
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.media_stats().foreign_frames_decoded, 0);
+    assert_eq!(eng.media_stats().neteq_errors, 4);
+}
+
+#[test]
+fn neteq_invalid_envelope_cannot_prime_a_retired_source() {
+    let frame = &mlow_tone_frames(1)[0];
+    let mut eng = allocated_engine();
+    eng.enable_neteq();
+    neteq_packet(&mut eng, 0, 1, 0, 0, 120, frame);
+    neteq_packet(&mut eng, 20, 2, 0, 0, 120, frame);
+    neteq_packet(&mut eng, 30, 1, 1, 960, 120, &[0x82, 2, 20]);
+    neteq_packet(&mut eng, 100, 1, 2, 1920, 120, frame);
+    assert_eq!(eng.media_stats().neteq_resets, 1);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 6);
 }
