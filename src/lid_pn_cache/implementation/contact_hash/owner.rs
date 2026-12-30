@@ -12,12 +12,6 @@ enum ReversePhoneEvidence {
     Missing,
 }
 
-#[derive(Clone, Copy)]
-enum SurvivingOwner {
-    Moved,
-    Reassigned,
-}
-
 pub(crate) struct ContactCandidate<'a> {
     cache: &'a LidPnCache,
     lid: &'a str,
@@ -125,105 +119,120 @@ impl LidPnCache {
                 RetirementQuery::Ownership(Some(&entry.lid)),
             )
             .await;
-        if let Ok(retired) = marker {
-            if retired.is_some_and(|row| row.created_at >= rank) {
-                return false;
-            }
-            // A concurrent move can retire the forward row in place without
-            // writing a marker. Both inputs to the repair must still match.
-            if let Ok((lid, phone)) = self.shared_rows(&entry.lid, &entry.phone_number).await
-                && unchanged(reverse, lid.as_deref())
-                && unchanged(forward, phone.as_deref())
-            {
-                return true;
-            }
-        }
-        false
+        // A concurrent move can retire the forward row in place without
+        // writing a marker. Both inputs to the repair must still match.
+        marker.is_ok_and(|retired| retired.is_none_or(|row| row.created_at < rank))
+            && self
+                .shared_rows(&entry.lid, &entry.phone_number)
+                .await
+                .is_ok_and(|(lid, phone)| {
+                    unchanged(reverse, lid.as_deref()) && unchanged(forward, phone.as_deref())
+                })
     }
 
     pub(in super::super) async fn index_surviving_owners(
         &self,
         entry: &LidPnEntry,
+        reverse: Option<&CachedMapping>,
         guard: &LidPnMutationGuard<'_>,
     ) {
-        // Each side can outlive the rejected pair. Publish each independently
-        // so a stalled host read cannot hold the other route behind it.
-        let recover = async |side| {
-            if let Some(Some(row)) = self
-                .host_io(REPAIR_BUDGET, self.surviving_owner(entry, side))
-                .await
-            {
-                match side {
-                    SurvivingOwner::Moved => self.remember_hydrated_phone(&row).await,
-                    SurvivingOwner::Reassigned => {
-                        self.remember_lid_hash(&row).await;
-                        self.remember_phone_hash(&row).await;
+        // A move identifies a phone to look up, not its current owner. Keep
+        // that phone for retry even if its next host read times out.
+        let moved = async {
+            let known =
+                reverse.filter(|row| row.reverse_owner() && row.phone_number != entry.phone_number);
+            let phone = match known {
+                Some(row) => row.phone_number.clone(),
+                None => {
+                    let Some(Ok(Some(row))) = self
+                        .host_io(REPAIR_BUDGET, self.lid_to_entry.get_checked(&*entry.lid))
+                        .await
+                    else {
+                        return;
+                    };
+                    if !row.reverse_owner() || row.phone_number == entry.phone_number {
+                        return;
                     }
+                    row.phone_number.clone()
                 }
-            }
+            };
+            self.index_device_phone(&phone, Some(&entry.lid), guard)
+                .await;
         };
         Box::pin(futures::future::join(
-            recover(SurvivingOwner::Moved),
-            recover(SurvivingOwner::Reassigned),
+            moved,
+            self.index_device_phone(&entry.phone_number, None, guard),
         ))
         .await;
         self.remember_recovered_lid_hash(&entry.lid, guard).await;
-        self.remember_unresolved_phone(entry.phone_number.clone(), guard)
-            .await;
     }
 
-    async fn surviving_owner(
+    async fn index_device_phone(
         &self,
-        entry: &LidPnEntry,
-        side: SurvivingOwner,
+        phone: &Arc<str>,
+        fallback: Option<&str>,
+        guard: &LidPnMutationGuard<'_>,
+    ) {
+        if let Some(Some(row)) = self
+            .host_io(REPAIR_BUDGET, self.shared_device_owner(phone, fallback))
+            .await
+        {
+            self.remember_recovered_lid_hash(&row.lid, guard).await;
+            self.remember_device_phone(&row).await;
+        } else {
+            self.remember_unresolved_phone(phone.clone(), guard).await;
+        }
+    }
+
+    // A durable owner can receive device updates without being a live
+    // correction for pictures or migration. Never infer either from a hint.
+    async fn shared_device_owner(
+        &self,
+        phone: &str,
+        fallback: Option<&str>,
     ) -> Option<Arc<CachedMapping>> {
-        // One retry lets a reassignment observed during validation supply
-        // its own evidence. Both attempts share the same host deadline.
         for _ in 0..2 {
-            let row = match side {
-                SurvivingOwner::Moved => {
-                    self.lid_to_entry.get_checked(&*entry.lid).await.ok()??
-                }
-                SurvivingOwner::Reassigned => self
-                    .pn_to_entry
-                    .get_checked(&*entry.phone_number)
+            let forward = self.pn_to_entry.get_checked(phone).await.ok()?;
+            let lid = forward.as_ref().map(|row| row.lid.as_ref()).or(fallback)?;
+            let reverse = self.lid_to_entry.get_checked(lid).await.ok()?;
+            let owner = forward.as_ref().or(reverse.as_ref())?;
+            if !owner.reverse_owner()
+                || owner.is_retired_phone_observation()
+                || owner.phone_number.as_ref() != phone
+                || owner.lid.as_ref() != lid
+                || reverse.as_ref().is_some_and(|row| {
+                    row.phone_number.as_ref() != phone || row.lid.as_ref() != lid
+                })
+            {
+                return None;
+            }
+            if !unchanged(forward.as_deref(), reverse.as_deref()) {
+                let retired = self
+                    .retained_retirement(phone, RetirementQuery::Ownership(Some(lid)))
                     .await
-                    .ok()??,
-            };
-            if (row.lid == entry.lid && row.phone_number == entry.phone_number)
-                || row.is_retired_phone_observation()
-                || (matches!(side, SurvivingOwner::Moved) && !row.reverse_owner())
-            {
-                return None;
-            }
-            let Some(pair) = self
-                .contact_candidate(&row.lid, &row.phone_number)
-                .await
-                .ok()?
-            else {
-                continue;
-            };
-            if pair.owner.is_none() || (!pair.reciprocal && !pair.permits_restore().await.ok()?) {
-                return None;
-            }
-            // The previous owner's reverse row can survive reassignment.
-            // Read the phone last, after all reverse and retirement reads.
-            match self
-                .pn_to_entry
-                .get_checked(&*row.phone_number)
-                .await
-                .ok()?
-            {
-                Some(current)
-                    if current.lid == row.lid && !current.is_retired_phone_observation() =>
-                {
-                    return Some(current);
+                    .ok()?;
+                if retired.is_some_and(|row| row.created_at >= owner.created_at) {
+                    return None;
                 }
-                None if matches!(side, SurvivingOwner::Moved) => return Some(row),
-                _ => continue,
+                let current = self.lid_to_entry.get_checked(lid).await.ok()?;
+                if !unchanged(reverse.as_deref(), current.as_deref()) {
+                    continue;
+                }
+            }
+            // Reassignment may leave the old reverse row intact. Validate
+            // the phone last and allow one change within the same deadline.
+            let current = self.pn_to_entry.get_checked(phone).await.ok()?;
+            if unchanged(forward.as_deref(), current.as_deref()) {
+                return forward.or(reverse);
             }
         }
         None
+    }
+
+    pub(crate) async fn shared_device_route(&self, phone: &str) -> Option<LidPnEntry> {
+        self.shared_device_owner(phone, None)
+            .await
+            .map(|row| row.to_entry())
     }
 
     pub(in super::super) fn current_phone_entry<'a>(
@@ -245,15 +254,25 @@ impl LidPnCache {
         if let Some(local) = self.pn_to_entry.as_local() {
             return Ok(local.get(phone).await);
         }
-        Box::pin(self.host_phone_entry(phone)).await
+        Box::pin(self.host_phone_entry(phone, None)).await
     }
 
     #[inline(never)]
-    async fn host_phone_entry(&self, phone: &str) -> CacheResult<Option<Arc<CachedMapping>>> {
+    pub(super) async fn host_phone_entry(
+        &self,
+        phone: &str,
+        durable: Option<&LidPnMappingEntry>,
+    ) -> CacheResult<Option<Arc<CachedMapping>>> {
         let Some(entry) = self.pn_to_entry.get_checked(phone).await? else {
             return Ok(None);
         };
-        if entry.is_retired_phone_observation() {
+        // An older competing owner has already had its chance to supply
+        // a newer reverse revision. Only the stored pair's exclusions remain.
+        if entry.is_retired_phone_observation()
+            || durable.is_some_and(|row| {
+                row.lid != entry.lid.as_ref() && row.updated_at > entry.created_at
+            })
+        {
             return Ok(Some(entry));
         }
         match self
@@ -468,7 +487,7 @@ impl LidPnCache {
         durable: &LidPnMappingEntry,
     ) -> StoreResult<bool> {
         if self
-            .retired_phone_evidence(&durable.phone_number, Some(&durable.lid))
+            .durable_retirement(durable)
             .await?
             .is_some_and(|(lid, rank)| lid.as_ref() == durable.lid && rank >= durable.updated_at)
         {

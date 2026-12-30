@@ -1,9 +1,10 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) enum NextRead {
+pub(super) enum ReadDelay {
     Yield,
     Stall,
+    Slow,
 }
 
 async fn assign(client: &Client, lid: &str, rank: i64) {
@@ -68,7 +69,7 @@ async fn a_stalled_reassignment_does_not_block_the_moved_phone_or_live_updates()
     assign(&writer, NEXT, 6).await;
     let client = host.open().await;
     let cache = &client.lid_pn_cache;
-    *host.next_read.lock().unwrap() = Some(NextRead::Stall);
+    *host.delayed_read.lock().unwrap() = Some((NEXT, ReadDelay::Stall));
     tokio::time::timeout(Duration::from_secs(2), cache.warm_up([stale_pair()]))
         .await
         .unwrap();
@@ -86,7 +87,7 @@ async fn a_stalled_reassignment_does_not_block_the_moved_phone_or_live_updates()
             .as_deref(),
         Some(PHONE)
     );
-    *host.next_read.lock().unwrap() = None;
+    *host.delayed_read.lock().unwrap() = None;
     assign(&client, NEXT, 7).await;
     assert_eq!(
         cache
@@ -105,10 +106,10 @@ async fn startup_rechecks_a_reassignment_after_reading_its_reverse() {
     assign(&writer, NEXT, 6).await;
     let client = host.open().await;
     let cache = &client.lid_pn_cache;
-    *host.next_read.lock().unwrap() = Some(NextRead::Yield);
+    *host.delayed_read.lock().unwrap() = Some((NEXT, ReadDelay::Yield));
     let mut startup = std::pin::pin!(cache.warm_up([stale_pair()]));
     assert!(futures::poll!(startup.as_mut()).is_pending());
-    *host.next_read.lock().unwrap() = None;
+    *host.delayed_read.lock().unwrap() = None;
     let third = "100000000000103";
     assign(&writer, third, 7).await;
     startup.await;
@@ -120,6 +121,133 @@ async fn startup_rechecks_a_reassignment_after_reading_its_reverse() {
     assert_eq!(
         client.resolve_device_contact_hash(hash).await.as_deref(),
         Some(third)
+    );
+}
+
+#[tokio::test]
+async fn startup_recovers_durable_device_routes_without_promoting_picture_authority() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    writer
+        .lid_pn_cache
+        .warm_up([LidPnEntry::with_timestamp(
+            FIRST,
+            OTHER,
+            5,
+            LearningSource::Other,
+        )])
+        .await;
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    cache.warm_up([stale_pair()]).await;
+    assert_eq!(
+        cache
+            .lid_for_contact_hash(contact_notification_hash(OTHER))
+            .await
+            .as_deref(),
+        Some(FIRST)
+    );
+    assert!(
+        client
+            .confirmed_phone_entry(FIRST, OTHER)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn startup_follows_the_new_owner_of_a_moved_number() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    confirm(&writer, OTHER, 5).await;
+    writer
+        .lid_pn_cache
+        .add(&LidPnEntry::with_timestamp(
+            NEXT,
+            OTHER,
+            6,
+            LearningSource::Usync,
+        ))
+        .await;
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    for _ in 0..2 {
+        cache.warm_up([stale_pair()]).await;
+        assert_eq!(
+            cache
+                .lid_for_contact_hash(contact_notification_hash(OTHER))
+                .await
+                .as_deref(),
+            Some(NEXT)
+        );
+        assert_eq!(
+            cache
+                .lid_for_contact_hash(contact_notification_hash(NEXT))
+                .await
+                .as_deref(),
+            Some(NEXT)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moved_phone_retries_after_the_host_recovers() {
+    let host = Arc::new(HostMappings::default());
+    let writer = host.open().await;
+    confirm(&writer, OTHER, 5).await;
+    let client = host.open().await;
+    let cache = &client.lid_pn_cache;
+    *host.delayed_read.lock().unwrap() = Some((OTHER, ReadDelay::Stall));
+    tokio::time::timeout(Duration::from_secs(2), cache.warm_up([stale_pair()]))
+        .await
+        .unwrap();
+    let hash = contact_notification_hash(OTHER);
+    assert_eq!(
+        cache.unresolved_phone_for_hash(hash).await.as_deref(),
+        Some(OTHER)
+    );
+    *host.delayed_read.lock().unwrap() = None;
+    for _ in 0..2 {
+        assert_eq!(
+            client.resolve_device_contact_hash(hash).await.as_deref(),
+            Some(FIRST)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_old_reverse_is_read_once_within_the_notification_deadline() {
+    let host = Arc::new(HostMappings::default());
+    let client = host.open().await;
+    confirm(&client, PHONE, 3).await;
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&row(NEXT, PHONE, 10))
+        .await
+        .unwrap();
+    *host.delayed_read.lock().unwrap() = Some((FIRST, ReadDelay::Slow));
+    let cache = &client.lid_pn_cache;
+    cache.evict_contact_hash_for_tests(PHONE).await;
+    {
+        let guard = cache.lock_mutation().await;
+        cache.remember_unresolved_phone(PHONE.into(), &guard).await;
+    }
+    let selected = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.read_durable_phone_hash_owner(PHONE),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(selected, DurablePhoneMatch::Stored(entry) if entry.lid == NEXT));
+    assert_eq!(
+        client
+            .resolve_device_contact_hash(contact_notification_hash(PHONE))
+            .await
+            .as_deref(),
+        Some(NEXT)
     );
 }
 

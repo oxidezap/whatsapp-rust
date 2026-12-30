@@ -6,6 +6,7 @@ use wacore::store::error::Result as StoreResult;
 enum PhoneLookup<'a> {
     Confirm(&'a str),
     Check(Option<&'a str>),
+    Durable(&'a LidPnMappingEntry),
 }
 
 impl LidPnCache {
@@ -73,7 +74,17 @@ impl LidPnCache {
             .is_some_and(|(owner, _)| owner.as_ref() == lid))
     }
 
-    pub(super) async fn retired_phone_evidence(
+    pub(super) async fn durable_retirement(
+        &self,
+        row: &LidPnMappingEntry,
+    ) -> StoreResult<Option<(Arc<str>, i64)>> {
+        Ok(self
+            .phone_evidence(&row.phone_number, PhoneLookup::Durable(row))
+            .await?
+            .1)
+    }
+
+    async fn retired_phone_evidence(
         &self,
         phone: &str,
         lid: Option<&str>,
@@ -91,9 +102,16 @@ impl LidPnCache {
         let (lid, suppressed) = match lookup {
             PhoneLookup::Confirm(lid) => (Some(lid), self.phone_is_suppressed(phone)),
             PhoneLookup::Check(lid) => (lid, false),
+            PhoneLookup::Durable(row) => (Some(row.lid.as_str()), false),
         };
         let entry = if suppressed {
             None
+        } else if let PhoneLookup::Durable(requested) = lookup
+            && self.has_custom_store()
+        {
+            Box::pin(self.host_phone_entry(phone, Some(requested)))
+                .await
+                .map_err(alias_cache_read_error)?
         } else {
             self.phone_entry_checked(phone)
                 .await

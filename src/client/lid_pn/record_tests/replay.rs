@@ -50,7 +50,7 @@ struct HostMappings {
     slow_retirements: std::sync::atomic::AtomicBool,
     stall_marker_reads: std::sync::atomic::AtomicBool,
     fail_marker_reads: std::sync::atomic::AtomicBool,
-    next_read: std::sync::Mutex<Option<ownership::NextRead>>,
+    delayed_read: std::sync::Mutex<Option<(&'static str, ownership::ReadDelay)>>,
 }
 
 impl HostMappings {
@@ -71,12 +71,14 @@ impl HostMappings {
 impl CacheStore for HostMappings {
     async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        if key == NEXT {
-            let action = *self.next_read.lock().unwrap();
+        let delayed = *self.delayed_read.lock().unwrap();
+        if let Some((target, action)) = delayed
+            && key == target
+        {
             match action {
-                Some(ownership::NextRead::Yield) => tokio::task::yield_now().await,
-                Some(ownership::NextRead::Stall) => std::future::pending::<()>().await,
-                None => {}
+                ownership::ReadDelay::Yield => tokio::task::yield_now().await,
+                ownership::ReadDelay::Stall => std::future::pending::<()>().await,
+                ownership::ReadDelay::Slow => tokio::time::sleep(Duration::from_secs(3)).await,
             }
         }
         if *self.unreadable.lock().unwrap() == Some(key)

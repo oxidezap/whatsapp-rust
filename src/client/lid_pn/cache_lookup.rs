@@ -290,7 +290,7 @@ impl Client {
         let admission = async {
             loop {
                 let snapshot = cache.await_picture_mapping_snapshot().await;
-                let owner = self
+                let mut owner = self
                     .read_durable_phone_hash_owner(phone)
                     .await
                     .map_err(|_| ())?;
@@ -311,6 +311,12 @@ impl Client {
                             .map_err(|_| ())?
                     {
                         return Err(());
+                    }
+                    if matches!(owner, DurablePhoneMatch::Missing)
+                        && cache.has_custom_store()
+                        && let Some(entry) = Box::pin(cache.shared_device_route(phone)).await
+                    {
+                        owner = DurablePhoneMatch::Live(entry);
                     }
                     return Ok::<_, ()>((guard, owner));
                 }
