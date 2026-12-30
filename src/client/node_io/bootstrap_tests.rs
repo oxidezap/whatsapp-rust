@@ -13,14 +13,79 @@ fn start(client: &Arc<Client>) -> tokio::task::JoinHandle<()> {
             client
                 .run_initial_app_state_sync(
                     generation,
-                    true,
-                    false,
+                    client.needs_initial_full_sync.is_armed(),
+                    client
+                        .persistence_manager
+                        .get_device_snapshot()
+                        .push_name
+                        .is_empty(),
                     #[cfg(feature = "bench-harness")]
                     &startup,
                 )
                 .await;
         }
     })
+}
+
+#[tokio::test]
+async fn reconnect_still_owes_regular_collections_after_the_push_name_lands() {
+    use crate::test_utils::{poll_until, spawn_scripted_iq_server, wait_for_notifier_listeners};
+    let (client, transport) =
+        create_iq_test_client_with_backend(Arc::new(wacore::store::InMemoryBackend::new())).await;
+    authenticate_iq_test_client(&client);
+    assert!(!client.needs_initial_full_sync.is_armed());
+    assert!(
+        client
+            .persistence_manager
+            .get_device_snapshot()
+            .push_name
+            .is_empty()
+    );
+    let answers = Arc::new(tokio::sync::Semaphore::new(0));
+    let server = spawn_scripted_iq_server(&client, &transport, vec![], 0, answers.clone());
+    let first = start(&client);
+    assert_eq!(
+        asked_collections(&transport, 0).await,
+        ["critical_block", "critical_unblock_low"]
+    );
+    // A stored key lets setting_pushName publish this command before a new share.
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetPushName("Test profile".into()))
+        .await;
+    answers.add_permits(1);
+    wait_for_notifier_listeners(&client.initial_keys_synced_notifier, 1).await;
+    client.notify_connection_shutdown();
+    first.await.unwrap();
+    assert!(!client.is_session_ready());
+    assert!(
+        !client
+            .persistence_manager
+            .get_device_snapshot()
+            .push_name
+            .is_empty()
+    );
+    assert!(client.needs_initial_full_sync.is_armed());
+
+    let generation = client.connection_generation.load(Ordering::SeqCst);
+    client.set_generation_for_test(generation + 1, Ordering::SeqCst);
+    client.reset_connection_shutdown();
+    authenticate_iq_test_client(&client);
+    client
+        .initial_app_state_keys_received
+        .store(true, Ordering::Release);
+    answers.add_permits(1);
+    start(&client).await.unwrap();
+    let mut asked = asked_collections(&transport, 2).await;
+    asked.sort_unstable();
+    assert_eq!(asked, ["regular", "regular_high", "regular_low"]);
+    assert!(client.needs_initial_full_sync.is_armed());
+    answers.add_permits(1);
+    poll_until("the replacement bootstrap to settle", || {
+        !client.needs_initial_full_sync.is_armed()
+    })
+    .await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -68,7 +133,7 @@ async fn shutdown_during_device_discovery_stops_the_critical_fetch() {
 }
 
 #[tokio::test]
-async fn a_refusal_floors_existing_retries_before_waiting_for_the_share() {
+async fn a_refusal_keeps_one_deadline_across_the_key_share_wait() {
     use crate::test_utils::{ScriptStep, spawn_scripted_iq_server, wait_for_notifier_listeners};
     let (client, transport) =
         create_iq_test_client_with_backend(Arc::new(wacore::store::InMemoryBackend::new())).await;
@@ -94,10 +159,54 @@ async fn a_refusal_floors_existing_retries_before_waiting_for_the_share() {
         Arc::new(tokio::sync::Semaphore::new(0)),
     );
     wait_for_notifier_listeners(&client.initial_keys_synced_notifier, 1).await;
-    assert!(client.collection_retry_floor_pending(name));
+    let deadline = client.collection_retry_floor_deadline(name).unwrap();
+    assert!(deadline > client.runtime.monotonic_time());
     assert!(!client.is_session_ready());
-    client.notify_connection_shutdown();
+    client
+        .initial_app_state_keys_received
+        .store(true, Ordering::Release);
+    client.initial_keys_synced_notifier.notify(usize::MAX);
     task.await.unwrap();
+    for collection in [name, WAPatchName::CriticalUnblockLow] {
+        assert_eq!(
+            client.collection_retry_floor_deadline(collection),
+            Some(deadline)
+        );
+    }
+    client.notify_connection_shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn expired_refusal_still_retries_and_joins_background_settlement() {
+    use crate::test_utils::{poll_until, spawn_scripted_iq_server};
+    let (client, transport) =
+        create_iq_test_client_with_backend(Arc::new(wacore::store::InMemoryBackend::new())).await;
+    authenticate_iq_test_client(&client);
+    let scope = client.sync_scope(None);
+    client.settle_bootstrap(scope, true);
+    let obligation = client
+        .schedule_refused_critical_floor(
+            vec![WAPatchName::CriticalBlock],
+            scope,
+            wacore::time::Instant::ZERO,
+            false,
+        )
+        .expect("the retry and the background sync share settlement");
+    assert_eq!(obligation.report(false, scope.generation()), None);
+    assert!(client.needs_initial_full_sync.is_armed());
+    let server = spawn_scripted_iq_server(
+        &client,
+        &transport,
+        vec![],
+        1,
+        Arc::new(tokio::sync::Semaphore::new(0)),
+    );
+    assert_eq!(asked_collections(&transport, 0).await, ["critical_block"]);
+    poll_until("the retry to settle after the background sync", || {
+        !client.needs_initial_full_sync.is_armed()
+    })
+    .await;
     server.abort();
 }
 

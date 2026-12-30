@@ -2457,9 +2457,6 @@ impl Client {
         needs_pushname_from_sync: bool,
         #[cfg(feature = "bench-harness")] startup_task: &bench_startup::StartupTask,
     ) {
-        // === Fresh pairing path ===
-        // Like WhatsApp Web's syncCriticalData(): await critical collections before
-        // dispatching Connected, so blocklist/privacy settings are applied first.
         debug!(
             target: "Client/AppState",
             "Starting Initial App State Sync (flag_set={flag_set}, needs_pushname={needs_pushname_from_sync})"
@@ -2479,6 +2476,11 @@ impl Client {
             generation: task_generation,
             deadline: Some(self.runtime.monotonic_time() + Self::CRITICAL_SYNC_TIMEOUT),
         };
+        // Stored keys can apply setting_pushName before a new share. Preserve
+        // the regular collections across reconnect before that signal is lost.
+        if !self.update_bootstrap_gate(critical_scope, true) {
+            return;
+        }
         // Claimed by whichever of the sync and the watchdog gets there
         // first, and never by both. A plain "the sync finished" flag is not
         // enough: `reconnect_immediately` sets `expected_disconnect` and
@@ -2486,10 +2488,7 @@ impl Client {
         // socket, so a sync landing in that window would abort the
         // watchdog mid-teardown and leave the connection up, flagged for a
         // disconnect that never comes, with `dispatch_connected` declining
-        // to announce it. The claim is also not a push_name check, which
-        // was never a reliable proxy: a business account gets push_name
-        // set from business_name at pairing (src/pair.rs) while still
-        // needing the full sync.
+        // to announce it. Business accounts can already have a name at pairing.
         let critical_sync_settled = Arc::new(AtomicBool::new(false));
         let timeout_client = self.clone();
         let timeout_generation = task_generation;
@@ -2635,9 +2634,11 @@ impl Client {
             );
             return;
         }
-        if !refused_floored.is_empty() && self.scope_is_current(critical_scope) {
-            self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor);
-        }
+        let retry_at = if !refused_floored.is_empty() && self.scope_is_current(critical_scope) {
+            self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor)
+        } else {
+            None
+        };
 
         // Empty or refused batches can finish without reaching key recovery.
         // Publish any backoff to competing owners before waiting for the share.
@@ -2663,25 +2664,16 @@ impl Client {
         // background slice below. Everything else in the background
         // sync is unrelated first-sync work and goes out immediately
         // instead of waiting out a detached sleep behind it.
-        let mut settlement = None;
-        let mut routed_refused = false;
-        if !critical_retry_floor.is_zero() {
-            // Only the collections sent on the refused page wait out
-            // the floor. An earlier page's retryable sibling stays on
-            // its ordinary background schedule below.
-            let refused = &refused_floored;
-            if !refused.is_empty() {
-                routed_refused = true;
-                settlement = self.schedule_refused_critical_floor(
-                    refused.clone(),
-                    critical_scope,
-                    critical_retry_floor,
-                    critical_refused,
-                );
-                critical_retry.retain(|name| !refused.contains(name));
-            }
-        }
-        let background_refused = critical_refused || routed_refused;
+        let settlement = retry_at.and_then(|deadline| {
+            critical_retry.retain(|name| !refused_floored.contains(name));
+            self.schedule_refused_critical_floor(
+                refused_floored,
+                critical_scope,
+                deadline,
+                critical_refused,
+            )
+        });
+        let background_refused = critical_refused || retry_at.is_some();
 
         // Spawn remaining non-critical collections in background
         let sync_client = self.clone();
