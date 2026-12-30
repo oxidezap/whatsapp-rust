@@ -327,8 +327,8 @@ impl MlowDecoder {
         self.had_error
     }
 
-    /// Samples in the most recent packet as its TOC declared them, independent of what `decode`
-    /// emitted for it. Starts at a 60 ms packet.
+    /// Duration in 16 kHz samples across all declared frames in the last
+    /// packet. Starts at 60 ms.
     pub fn last_packet_samps(&self) -> usize {
         self.last_packet_samps
     }
@@ -381,6 +381,8 @@ impl MlowDecoder {
                 for frame in frames {
                     out.extend_from_slice(&self.decode_frame(frame));
                 }
+                // The next RTP packet arrives a whole envelope later. Sizing
+                // the cushion from the final sub-frame alone risks underrun.
                 self.last_packet_samps = samples;
                 return out;
             }

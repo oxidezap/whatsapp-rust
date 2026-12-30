@@ -19,7 +19,7 @@ fn invalid_multiframe_resets_the_prime_target_after_a_long_packet() {
         assert_eq!(pcm.packet_samps, 960);
         eng.handle_input(20, Input::Timeout);
         assert_eq!(eng.jitter_len(), 2880 - PLAYOUT_DRAIN);
-        assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+        assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout == PlayoutState::Playing);
     }
 }
 
@@ -35,7 +35,7 @@ fn an_opus_verdict_cannot_prime_with_the_concealment_it_will_discard() {
     for tick in 1..=10 {
         eng.handle_input(tick * PLAYOUT_MS, Input::Timeout);
     }
-    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout != PlayoutState::Playing);
     assert_eq!(eng.jitter_len(), 0);
     for (seq, bytes) in [(5u16, ambiguous), (6, celt)] {
         let mut packet = plain_peer_audio(120, seq, bytes);
@@ -117,7 +117,7 @@ fn reprime_with_two_agreements() -> CallEngine {
         eng.handle_input(tick * PLAYOUT_MS, Input::Timeout);
     }
     assert_eq!(eng.jitter_len(), 0);
-    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout != PlayoutState::Playing);
     eng
 }
 
@@ -130,7 +130,7 @@ fn start_at_second_tick(eng: &mut CallEngine, expected: AudioCodec) {
     eng.handle_input(240, Input::Timeout);
     assert_eq!(eng.active_audio_codec(), Some(expected));
     assert_eq!(eng.jitter_len(), 2 * 960 - PLAYOUT_DRAIN);
-    assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout == PlayoutState::Playing);
 }
 
 #[test]
@@ -190,14 +190,14 @@ fn hold_opus_decision(eng: &mut CallEngine, tick: Millis, next: Option<u16>) -> 
     now + PLAYOUT_MS
 }
 
-fn rejecting_engine() -> CallEngine {
+fn rejecting_engine(count: usize) -> CallEngine {
     use crate::voip::audio::ForeignCodecError;
 
     struct RejectFirst(usize);
     impl ForeignAudioCodec for RejectFirst {
         fn decode(&mut self, packet: &[u8], out: &mut Vec<i16>) -> Result<(), ForeignCodecError> {
-            self.0 += 1;
-            if self.0 == 1 {
+            if self.0 > 0 {
+                self.0 -= 1;
                 assert_eq!(packet, CELT);
                 return Err(ForeignCodecError::InvalidPayload);
             }
@@ -214,13 +214,13 @@ fn rejecting_engine() -> CallEngine {
         }
     }
 
-    allocated_engine().with_foreign_audio_codec(Box::new(RejectFirst(0)))
+    allocated_engine().with_foreign_audio_codec(Box::new(RejectFirst(count)))
 }
 
 #[test]
 fn a_codec_correction_keeps_playing_when_another_packet_covers_the_tick() {
     for next in [6, 7] {
-        for (mut eng, decoded) in [(opus_engine(), 2), (rejecting_engine(), 1)] {
+        for (mut eng, decoded) in [(opus_engine(), 2), (rejecting_engine(1), 1)] {
             assert_eq!(hold_opus_decision(&mut eng, 9, Some(next)), 200);
             assert!(
                 drain(&mut eng).0.iter().any(
@@ -237,7 +237,7 @@ fn a_codec_correction_keeps_playing_when_another_packet_covers_the_tick() {
 #[test]
 fn a_rejected_opus_decision_cannot_consume_an_earlier_repair() {
     for (next, tick) in [(None, 9), (Some(7), 11), (Some(6), 11)] {
-        let mut eng = rejecting_engine();
+        let mut eng = rejecting_engine(1);
         let now = hold_opus_decision(&mut eng, tick, next);
         assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
         assert_eq!(eng.media_stats().audio_frames_concealed, 3);
@@ -251,6 +251,69 @@ fn a_rejected_opus_decision_cannot_consume_an_earlier_repair() {
             receive(&mut eng, now + 6, peer_audio_ssrc(), 6, CELT);
         }
         eng.handle_input(now + PLAYOUT_MS, Input::Timeout);
-        assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+        assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout == PlayoutState::Playing);
     }
+}
+
+#[test]
+fn foreign_rejections_cannot_rewind_an_already_played_slot() {
+    let speech = mlow_tone_frames(1);
+    let repair = plain_peer_audio(120, 4, &speech[0]);
+    let mut running = rejecting_engine(2);
+    assert_eq!(hold_opus_decision(&mut running, 9, Some(7)), 200);
+    assert_eq!(running.media_stats().foreign_frames_decoded, 0);
+    assert_eq!(running.media_stats().audio_frames_concealed, 5);
+    assert_eq!(running.jitter_len(), 960 - PLAYOUT_DRAIN);
+    running.on_recovered_audio(205, &repair);
+    assert_eq!(running.jitter_len(), 960 - PLAYOUT_DRAIN);
+    assert_eq!(running.media_stats().audio_frames_decoded, 0);
+
+    let mut buffering = rejecting_engine(2);
+    assert_eq!(hold_opus_decision(&mut buffering, 11, Some(7)), 240);
+    buffering.on_recovered_audio(245, &repair);
+    assert_eq!(buffering.media_stats().audio_frames_decoded, 3);
+    assert_eq!(buffering.media_stats().audio_reorder_dropped, 0);
+}
+
+#[test]
+fn short_opus_after_correction_joins_the_next_packet_without_a_gap() {
+    let mut eng =
+        allocated_engine().with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 160 }));
+    for seq in 1..=3 {
+        receive(&mut eng, 0, 1, seq, AMBIGUOUS);
+    }
+    eng.handle_input(20, Input::Timeout);
+    receive(&mut eng, 21, 1, 4, AMBIGUOUS);
+    assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+    assert_eq!(eng.jitter_len(), 0);
+    let _ = drain(&mut eng);
+    for i in 0..2u16 {
+        let now = 40 + Millis::from(i) * 40;
+        receive(&mut eng, now - 1, 1, 5 + i * 2, &[0x40, 1, 2]);
+        eng.handle_input(now, Input::Timeout);
+        assert_eq!(eng.jitter_len(), 160);
+        assert!(
+            drain(&mut eng)
+                .0
+                .iter()
+                .any(|o| matches!(o, Output::Playout(b) if b == &[0; PLAYOUT_DRAIN]))
+        );
+        receive(&mut eng, now + 9, 1, 6 + i * 2, &[0x40, 1, 2]);
+        eng.handle_input(now + PLAYOUT_MS, Input::Timeout);
+        assert!(
+            drain(&mut eng)
+                .0
+                .iter()
+                .any(|o| matches!(o, Output::Playout(b) if b == &[1234; PLAYOUT_DRAIN]))
+        );
+        assert_eq!(eng.jitter_len(), 0);
+    }
+    receive(&mut eng, 119, 1, 9, &[0x40, 1, 2]);
+    eng.handle_input(120, Input::Timeout);
+    assert_eq!(eng.jitter_len(), 160);
+    eng.handle_input(140, Input::Timeout);
+    assert_eq!(eng.jitter_len(), 0);
+    assert!(drain(&mut eng).0.iter().any(
+        |o| matches!(o, Output::Playout(b) if b[..160] == [1234; 160] && b[160..] == [0; 160])
+    ));
 }

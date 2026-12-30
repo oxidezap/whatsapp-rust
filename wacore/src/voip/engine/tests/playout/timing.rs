@@ -331,7 +331,7 @@ fn a_packet_between_ticks_is_released_before_the_second_drain() {
         let pcm = eng.media.as_mut().unwrap().pcm.as_mut().unwrap();
         pcm.jitter.truncate(PLAYOUT_DRAIN);
         pcm.jitter.make_contiguous().fill(0);
-        pcm.priming = false;
+        pcm.playout = PlayoutState::Playing;
         receive(&mut eng, arrival, 1, 12, &frames[2]);
         eng.handle_input(first_tick, Input::Timeout);
         assert_eq!(eng.media_stats().audio_frames_decoded, 3);
@@ -343,7 +343,7 @@ fn a_packet_between_ticks_is_released_before_the_second_drain() {
             "arrival {arrival}, first tick {first_tick}"
         );
         assert_eq!(eng.jitter_len(), 960 - PLAYOUT_DRAIN);
-        assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+        assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout == PlayoutState::Playing);
     }
 }
 
@@ -354,7 +354,7 @@ fn buffered_pcm_keeps_the_repair_window_open_between_ticks() {
         let mut eng = allocated_engine();
         let source = peer_audio_ssrc();
         receive(&mut eng, 0, source, 10, &frames[0]);
-        eng.media.as_mut().unwrap().pcm.as_mut().unwrap().priming = false;
+        eng.media.as_mut().unwrap().pcm.as_mut().unwrap().playout = PlayoutState::Playing;
         receive(&mut eng, 19, source, 12, &frames[2]);
         eng.handle_input(20, Input::Timeout);
         eng.handle_input(40, Input::Timeout);
@@ -419,7 +419,7 @@ fn one_early_release_can_cover_the_drain_and_preserve_the_next_gap() {
     receive(&mut eng, 0, 1, 10, &frames[0]);
     let pcm = eng.media.as_mut().unwrap().pcm.as_mut().unwrap();
     pcm.jitter.truncate(PLAYOUT_DRAIN);
-    pcm.priming = false;
+    pcm.playout = PlayoutState::Playing;
     receive(&mut eng, 18, 1, 14, &frames[4]);
     receive(&mut eng, 19, 1, 12, &frames[2]);
     eng.handle_input(20, Input::Timeout);
@@ -612,7 +612,7 @@ fn a_held_packet_can_finish_priming_before_the_second_tick() {
     assert_eq!(eng.jitter_len(), 960);
     eng.handle_input(40, Input::Timeout);
     assert_eq!(eng.jitter_len(), 1920 - PLAYOUT_DRAIN);
-    assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout == PlayoutState::Playing);
 }
 
 #[test]
@@ -717,7 +717,7 @@ fn a_timed_out_prime_still_needs_a_full_playout_block() {
     assert_eq!(eng.jitter_len(), 160);
     eng.handle_input(220, Input::Timeout);
     assert_eq!(eng.media_stats().audio_frames_concealed, 1);
-    assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout == PlayoutState::Playing);
 }
 
 #[test]
@@ -750,7 +750,7 @@ fn priming_counts_the_contiguous_speech_after_held_padding() {
     receive(&mut eng, 22, 1, 8, short);
     eng.handle_input(40, Input::Timeout);
     assert_eq!(eng.jitter_len(), 1920 - PLAYOUT_DRAIN);
-    assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+    assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout == PlayoutState::Playing);
 }
 
 #[test]
@@ -793,6 +793,6 @@ fn malformed_packets_count_their_replacement_during_priming() {
         assert_eq!(eng.jitter_len(), 960);
         eng.handle_input(40, Input::Timeout);
         assert_eq!(eng.jitter_len(), 960 + 960 + 320 - PLAYOUT_DRAIN);
-        assert!(!eng.media.as_ref().unwrap().pcm.as_ref().unwrap().priming);
+        assert!(eng.media.as_ref().unwrap().pcm.as_ref().unwrap().playout == PlayoutState::Playing);
     }
 }

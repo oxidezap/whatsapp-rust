@@ -143,12 +143,30 @@ fn playout_bounds(packet_samps: usize) -> (usize, usize) {
     (target, PLAYOUT_CAP.max(target + PLAYOUT_HEADROOM))
 }
 
-#[cfg(feature = "voip-mlow")]
-fn playout_required(priming: bool, ticks: u32, packet_samps: usize) -> usize {
-    if !priming || ticks >= MAX_PRIME_TICKS {
-        PLAYOUT_DRAIN
-    } else {
-        playout_bounds(packet_samps).0
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlayoutState {
+    Buffering { ticks_left: u8 },
+    Playing,
+}
+
+impl PlayoutState {
+    const START: Self = Self::Buffering {
+        ticks_left: MAX_PRIME_TICKS,
+    };
+
+    fn required(self, packet_samps: usize) -> usize {
+        match self {
+            Self::Buffering { ticks_left: 1.. } => playout_bounds(packet_samps).0,
+            Self::Playing | Self::Buffering { ticks_left: 0 } => PLAYOUT_DRAIN,
+        }
+    }
+
+    fn after_purge(&mut self) {
+        // More packets can follow in this batch. Only the speaker tick
+        // can tell whether playback actually ran dry.
+        if *self != Self::Playing {
+            *self = Self::START;
+        }
     }
 }
 
@@ -177,7 +195,7 @@ fn effective_playout_cap(current: usize, packet_samps: usize, queued: usize) -> 
 /// then goes DTX the jitter buffer never reaches `PLAYOUT_TARGET`, so after this many 20ms ticks
 /// (~200ms) drain whatever is queued instead of holding it (silent) forever. Comfortably above the
 /// few ticks a normal jittered second-frame arrival takes, so it never trips in steady operation.
-const MAX_PRIME_TICKS: u32 = 10;
+const MAX_PRIME_TICKS: u8 = 10;
 /// One-byte mlow DTX comfort-noise token sent on a muted (exact-zero) mic frame so the media stream
 /// never gaps; protect_audio frames it with the DTX RTP header and the peer decodes it to silence.
 #[cfg(feature = "voip-mlow")]
@@ -790,15 +808,10 @@ struct PcmAudioState {
     encoded: Vec<u8>,
     jitter: VecDeque<i16>,
     concealment: Vec<std::ops::Range<usize>>,
-    /// Playout emits silence (without draining) while the jitter buffer fills to `PLAYOUT_TARGET`, so
-    /// a late packet costs one re-prime instead of a silence gap every 20ms tick. Re-armed on underrun.
-    priming: bool,
+    playout: PlayoutState,
     /// A negotiated switch keeps queued PCM. Only a tail produced by MLow
     /// can seed its continuation. None denotes concealment or an empty start.
     last_decoded_codec: Option<AudioCodec>,
-    /// Consecutive playout ticks spent priming; bounds the wait so a partial buffer (the peer sent one
-    /// frame then went DTX) is flushed after `MAX_PRIME_TICKS` instead of being held silent forever.
-    priming_ticks: u32,
     /// Samples in the peer's most recent packet, the input to [`playout_bounds`]. Starts at the
     /// 60ms default until the first decode reports otherwise.
     packet_samps: usize,
@@ -903,7 +916,7 @@ impl PcmAudioState {
     fn play(&mut self, _stats: &mut CallMediaStats, _codec: AudioCodec) -> Vec<i16> {
         #[cfg(feature = "voip-mlow")]
         if _codec == AudioCodec::Mlow
-            && !self.priming
+            && self.playout == PlayoutState::Playing
             && self.jitter.is_empty()
             && let Some(frame) = self.continuation.missing()
         {
@@ -917,8 +930,7 @@ impl PcmAudioState {
         // each speaker tick would trim a long packet several times.
         let frame = drain_playout(
             &mut self.jitter,
-            &mut self.priming,
-            &mut self.priming_ticks,
+            &mut self.playout,
             self.packet_samps,
             self.playout_cap,
         );
@@ -928,7 +940,7 @@ impl PcmAudioState {
         #[cfg(feature = "voip-mlow")]
         let frame = {
             let mut frame = frame;
-            if self.priming
+            if self.playout != PlayoutState::Playing
                 || self.last_decoded_codec != Some(AudioCodec::Mlow)
                 || _codec != AudioCodec::Mlow
             {
@@ -1595,9 +1607,8 @@ impl CallEngine {
                     continuation: Default::default(),
                     jitter: VecDeque::new(),
                     concealment: Vec::new(),
-                    priming: true,
+                    playout: PlayoutState::START,
                     last_decoded_codec: None,
-                    priming_ticks: 0,
                     packet_samps: OPUS_FRAME_SAMPS_60MS,
                     playout_cap: playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
                 }),
@@ -2407,8 +2418,7 @@ impl CallEngine {
                 pcm.decoder.reset();
                 pcm.jitter.clear();
                 pcm.concealment.clear();
-                pcm.priming = true;
-                pcm.priming_ticks = 0;
+                pcm.playout = PlayoutState::START;
                 pcm.last_decoded_codec = None;
             }
         }
@@ -3149,7 +3159,7 @@ impl CallEngine {
                     if m.active_format.codec == AudioCodec::Mlow
                         && (PLAYOUT_MS..3 * PLAYOUT_MS)
                             .contains(&now.saturating_sub(m.playout_deadline))
-                        && !pcm.priming
+                        && pcm.playout == PlayoutState::Playing
                         && pcm.jitter.len() >= pcm.packet_samps + 2 * PLAYOUT_DRAIN
                         && room_for_two()
                     {
@@ -3297,9 +3307,7 @@ impl CallEngine {
             if source == CodecDecisionSource::Content && !pcm.concealment.is_empty() {
                 pcm.discard_samples(pcm.concealment.iter().map(|range| range.len()).sum());
                 if pcm.jitter.is_empty() {
-                    // More packets can follow in this batch. Only the speaker
-                    // tick can tell whether playback actually ran dry.
-                    pcm.priming_ticks = 0;
+                    pcm.playout.after_purge();
                 }
             }
         }
@@ -4424,8 +4432,7 @@ impl CallEngine {
                 now,
                 &mut release,
                 media.active_format.codec,
-                pcm.jitter.len()
-                    < playout_required(pcm.priming, pcm.priming_ticks, pcm.packet_samps),
+                pcm.jitter.len() < pcm.playout.required(pcm.packet_samps),
                 &mut self.media_stats,
             ) else {
                 return;
@@ -4522,6 +4529,8 @@ impl CallEngine {
 
                 pcm.packet_samps = samples.max(1);
                 pcm.last_decoded_codec = Some(AudioCodec::Opus);
+                // A codec change keeps the same speaker clock and latency
+                // limit, including bursts between ticks.
                 pcm.jitter.extend(m.foreign_pcm.iter().copied());
                 pcm.trim_playout(&mut self.media_stats);
             }
@@ -5429,51 +5438,44 @@ fn next_tick(deadline: Millis, now: Millis, interval: Millis) -> Millis {
     }
 }
 
-/// Drain one 20ms playout slice. Caps the buffer at the latency ceiling, then while priming holds
-/// silence WITHOUT draining until the cushion reaches `PLAYOUT_TARGET`; once primed it takes up to
-/// `PLAYOUT_DRAIN` samples and re-arms priming on an underrun, so a late packet costs one clean
-/// re-prime rather than a silence pad every tick. Priming also gives up after `MAX_PRIME_TICKS` if
-/// the buffer holds some audio but never reaches the target (the peer sent one frame then went DTX),
-/// flushing it instead of stalling silent forever.
+/// Drain one speaker block. A full underrun restarts the jitter cushion.
 fn drain_playout(
     jitter: &mut VecDeque<i16>,
-    priming: &mut bool,
-    priming_ticks: &mut u32,
+    state: &mut PlayoutState,
     packet_samps: usize,
     cap: usize,
 ) -> Vec<i16> {
     if jitter.len() > cap {
-        let drop_n = jitter.len() - cap;
-        jitter.drain(..drop_n);
+        jitter.drain(..jitter.len() - cap);
     }
-    if *priming {
-        // On timeout a partial block is preferable to waiting for a peer
-        // that went silent. The reorder path still tries to fill the block.
-        if jitter.len() >= playout_bounds(packet_samps).0
-            || (*priming_ticks >= MAX_PRIME_TICKS && !jitter.is_empty())
-        {
-            *priming = false;
-            *priming_ticks = 0;
-        } else {
-            // Age the timeout only while a partial buffer is actually waiting to fill. An empty
-            // buffer (call start, or a DTX gap) doesn't count, so the first real frame still gets the
-            // full prebuffer cushion instead of flushing instantly on a counter left high by silence.
-            *priming_ticks = if jitter.is_empty() {
-                0
-            } else {
-                *priming_ticks + 1
-            };
-            return vec![0; PLAYOUT_DRAIN];
+    if jitter.len() < state.required(packet_samps) {
+        match *state {
+            _ if jitter.is_empty() => {
+                // An empty queue must not spend the next talk spurt's budget.
+                *state = PlayoutState::START;
+            }
+            PlayoutState::Playing => {
+                // Give a short packet one tick to meet its neighbour. Padding
+                // it now would put silence between consecutive syllables.
+                *state = PlayoutState::Buffering { ticks_left: 0 };
+            }
+            PlayoutState::Buffering { ticks_left: 0 } => {
+                // The peer may have gone silent with a partial block queued.
+                *state = PlayoutState::START;
+                let mut tail: Vec<_> = jitter.drain(..).collect();
+                tail.resize(PLAYOUT_DRAIN, 0);
+                return tail;
+            }
+            PlayoutState::Buffering { ticks_left } => {
+                *state = PlayoutState::Buffering {
+                    ticks_left: ticks_left - 1,
+                };
+            }
         }
+        return vec![0; PLAYOUT_DRAIN];
     }
-    let take = jitter.len().min(PLAYOUT_DRAIN);
-    let mut frame: Vec<i16> = jitter.drain(..take).collect();
-    if frame.len() < PLAYOUT_DRAIN {
-        *priming = true;
-        *priming_ticks = 0;
-        frame.resize(PLAYOUT_DRAIN, 0);
-    }
-    frame
+    *state = PlayoutState::Playing;
+    jitter.drain(..PLAYOUT_DRAIN).collect()
 }
 
 #[cfg(test)]
@@ -8043,15 +8045,13 @@ mod tests {
     #[test]
     fn playout_primes_to_target_before_audio() {
         let mut buf: VecDeque<i16> = VecDeque::new();
-        let mut priming = true;
-        let mut priming_ticks = 0u32;
+        let mut playout = PlayoutState::START;
         // One frame is below PLAYOUT_TARGET (two frames): playout holds silence without draining.
         feed_frame(&mut buf);
         assert!(
             drain_playout(
                 &mut buf,
-                &mut priming,
-                &mut priming_ticks,
+                &mut playout,
                 OPUS_FRAME_SAMPS_60MS,
                 playout_bounds(OPUS_FRAME_SAMPS_60MS).1
             )
@@ -8065,8 +8065,7 @@ mod tests {
         assert!(
             drain_playout(
                 &mut buf,
-                &mut priming,
-                &mut priming_ticks,
+                &mut playout,
                 OPUS_FRAME_SAMPS_60MS,
                 playout_bounds(OPUS_FRAME_SAMPS_60MS).1
             )
@@ -8124,9 +8123,9 @@ mod tests {
 
         // One packet must NOT end priming: draining it takes its own 120 ms, so the buffer would be
         // empty again exactly when the next one is due, leaving nothing for a late arrival.
-        let (mut buf, mut priming, mut ticks) = (VecDeque::new(), true, 0u32);
+        let (mut buf, mut playout) = (VecDeque::new(), PlayoutState::START);
         feed_120(&mut buf);
-        let first = drain_playout(&mut buf, &mut priming, &mut ticks, P, playout_bounds(P).1);
+        let first = drain_playout(&mut buf, &mut playout, P, playout_bounds(P).1);
         assert!(
             first.iter().all(|&s| s == 0),
             "a single 120ms packet is a zero cushion; playout must keep priming"
@@ -8135,13 +8134,17 @@ mod tests {
         // Two in flight must survive: the ceiling has to hold the cushion it just asked for.
         feed_120(&mut buf);
         let before = buf.len();
-        let _ = drain_playout(&mut buf, &mut priming, &mut ticks, P, playout_bounds(P).1);
+        let _ = drain_playout(&mut buf, &mut playout, P, playout_bounds(P).1);
         assert!(
             buf.len() + PLAYOUT_DRAIN >= before,
             "the latency ceiling trimmed the 120ms cushion: {before} -> {} samples",
             buf.len()
         );
-        assert!(!priming, "two packets is the cushion; playout must start");
+        assert_eq!(
+            playout,
+            PlayoutState::Playing,
+            "two packets is the cushion; playout must start"
+        );
     }
 
     // A stream that drops from 120 ms packets to 60 ms leaves a backlog above the new ceiling, and
@@ -8224,15 +8227,13 @@ mod tests {
         );
 
         let mut buf = VecDeque::new();
-        let mut priming = true;
-        let mut priming_ticks = 0u32;
+        let mut playout = PlayoutState::START;
         let real: Vec<bool> = (0..ticks)
             .map(|t| {
                 feed(&mut buf, t);
                 drain_playout(
                     &mut buf,
-                    &mut priming,
-                    &mut priming_ticks,
+                    &mut playout,
                     OPUS_FRAME_SAMPS_60MS,
                     playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
                 )
@@ -13256,8 +13257,7 @@ mod tests {
     #[test]
     fn playout_under_harsh_jitter_stays_bounded_and_recovers() {
         let mut buf: VecDeque<i16> = VecDeque::new();
-        let mut priming = true;
-        let mut priming_ticks = 0u32;
+        let mut playout = PlayoutState::START;
         let mut max_occupancy = 0usize;
         // Phase 1: sparse arrivals with gaps up to ~6 ticks (well beyond the cushion) -> underruns.
         let arrivals = [0usize, 6, 13, 20, 27];
@@ -13267,8 +13267,7 @@ mod tests {
             }
             let _ = drain_playout(
                 &mut buf,
-                &mut priming,
-                &mut priming_ticks,
+                &mut playout,
                 OPUS_FRAME_SAMPS_60MS,
                 playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
             );
@@ -13286,8 +13285,7 @@ mod tests {
             }
             if drain_playout(
                 &mut buf,
-                &mut priming,
-                &mut priming_ticks,
+                &mut playout,
                 OPUS_FRAME_SAMPS_60MS,
                 playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
             )
@@ -13309,15 +13307,13 @@ mod tests {
     #[test]
     fn priming_flushes_partial_buffer_after_bounded_wait() {
         let mut buf: VecDeque<i16> = VecDeque::new();
-        let mut priming = true;
-        let mut priming_ticks = 0u32;
+        let mut playout = PlayoutState::START;
         feed_frame(&mut buf); // one 60ms frame (960) < PLAYOUT_TARGET (1920), then nothing (DTX)
         // Up to MAX_PRIME_TICKS the partial buffer is held: silence, no drain.
         for _ in 0..MAX_PRIME_TICKS {
             let f = drain_playout(
                 &mut buf,
-                &mut priming,
-                &mut priming_ticks,
+                &mut playout,
                 OPUS_FRAME_SAMPS_60MS,
                 playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
             );
@@ -13331,8 +13327,7 @@ mod tests {
         // The next tick hits the bound and flushes the held frame as real audio.
         let flushed = drain_playout(
             &mut buf,
-            &mut priming,
-            &mut priming_ticks,
+            &mut playout,
             OPUS_FRAME_SAMPS_60MS,
             playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
         );
@@ -13352,13 +13347,11 @@ mod tests {
     #[test]
     fn priming_timeout_does_not_age_on_an_empty_buffer() {
         let mut buf: VecDeque<i16> = VecDeque::new();
-        let mut priming = true;
-        let mut priming_ticks = 0u32;
+        let mut playout = PlayoutState::START;
         for _ in 0..(MAX_PRIME_TICKS * 2) {
             let f = drain_playout(
                 &mut buf,
-                &mut priming,
-                &mut priming_ticks,
+                &mut playout,
                 OPUS_FRAME_SAMPS_60MS,
                 playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
             );
@@ -13368,8 +13361,7 @@ mod tests {
         feed_frame(&mut buf);
         let f = drain_playout(
             &mut buf,
-            &mut priming,
-            &mut priming_ticks,
+            &mut playout,
             OPUS_FRAME_SAMPS_60MS,
             playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
         );
@@ -13382,8 +13374,7 @@ mod tests {
         feed_frame(&mut buf);
         let f = drain_playout(
             &mut buf,
-            &mut priming,
-            &mut priming_ticks,
+            &mut playout,
             OPUS_FRAME_SAMPS_60MS,
             playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
         );

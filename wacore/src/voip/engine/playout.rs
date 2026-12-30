@@ -59,11 +59,10 @@ impl Release {
         let (Some(_), Some(cursor)) = (self.before_underrun, &pcm.order.last) else {
             return;
         };
-        let priming = pcm.priming;
-        let mut ticks = pcm.priming_ticks;
+        let mut playout = pcm.playout;
         let mut samples = pcm.packet_samps;
         let mut queued = pcm.jitter.len();
-        if queued >= super::playout_required(priming, ticks, samples) {
+        if queued >= playout.required(samples) {
             return;
         }
         let mut format = media.active_format;
@@ -77,9 +76,6 @@ impl Release {
             });
         let inspect =
             switches < super::CODEC_FLAP_LIMIT && media.codec_probe.can_decide(candidates, format);
-        if !inspect && (!priming || ticks >= super::MAX_PRIME_TICKS) {
-            return;
-        }
         let mut span = cursor.timing.preview(media.audio.format);
         let mut probe = media.codec_probe.clone();
         let mut retained = queued - pcm.concealment.iter().map(|r| r.len()).sum::<usize>();
@@ -90,12 +86,7 @@ impl Release {
             while next != seq && cursor.timing.is_skipped(next) {
                 next = next.wrapping_add(1);
             }
-            if !self.allows(
-                seq,
-                next,
-                format.codec,
-                queued < super::playout_required(priming, ticks, samples),
-            ) {
+            if !self.allows(seq, next, format.codec, queued < playout.required(samples)) {
                 break;
             }
             next = seq.wrapping_add(1);
@@ -161,7 +152,7 @@ impl Release {
                         format = target;
                         queued = retained;
                         if queued == 0 {
-                            ticks = 0;
+                            playout.after_purge();
                         }
                         continue;
                     }
@@ -170,7 +161,7 @@ impl Release {
             };
             queued += output;
         }
-        if queued < super::playout_required(priming, ticks, samples) {
+        if queued < playout.required(samples) {
             self.before_underrun = None;
         }
     }
