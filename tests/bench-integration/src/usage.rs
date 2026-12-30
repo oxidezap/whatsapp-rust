@@ -1,5 +1,8 @@
 //! Process CPU and private resident pages for the paced runner on Linux.
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use tokio::time::{Instant, sleep_until};
 
 #[cfg(target_os = "linux")]
@@ -48,9 +51,16 @@ pub(crate) struct Stamp {
     cpu: Option<Duration>,
 }
 
+#[derive(Clone, Copy)]
+enum MemoryEnd {
+    FixedWindow,
+    Drained,
+}
+
 pub(crate) struct Sampler {
     start: std::sync::mpsc::Sender<()>,
     worker: tokio::task::JoinHandle<Option<u64>>,
+    memory_end: Arc<Mutex<Option<MemoryEnd>>>,
     #[cfg(target_os = "linux")]
     clock: nix::time::ClockId,
 }
@@ -66,6 +76,8 @@ impl Sampler {
         use std::sync::mpsc::{RecvTimeoutError, channel};
         let (start, rx) = channel();
         let (ready, worker_clock) = tokio::sync::oneshot::channel();
+        let memory_end = Arc::new(Mutex::new(None));
+        let end = Arc::clone(&memory_end);
         let worker = tokio::task::spawn_blocking(move || {
             // Linux make_thread_cpuclock(tid, CPUCLOCK_SCHED). The caller
             // reads this clock while the worker is alive, even during smaps I/O.
@@ -76,12 +88,27 @@ impl Sampler {
             let clock = ();
             ready.send(clock).ok()?;
             rx.recv().ok()?;
-            let mut peak = read();
+            let memory_end = || *end.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut peak = None;
             loop {
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Err(RecvTimeoutError::Disconnected) => return peak.max(read()),
-                    Err(RecvTimeoutError::Timeout) | Ok(()) => peak = peak.max(read()),
+                if memory_end().is_some() {
+                    break;
                 }
+                let sample = read();
+                // Commit only reads that finished before the caller sealed the window.
+                if memory_end().is_none() {
+                    peak = peak.max(sample);
+                }
+                if matches!(
+                    rx.recv_timeout(Duration::from_millis(100)),
+                    Err(RecvTimeoutError::Disconnected)
+                ) {
+                    break;
+                }
+            }
+            match memory_end() {
+                Some(MemoryEnd::Drained) => peak.max(read()),
+                _ => peak,
             }
         });
         #[cfg(target_os = "linux")]
@@ -91,6 +118,7 @@ impl Sampler {
         Ok(Self {
             start,
             worker,
+            memory_end,
             #[cfg(target_os = "linux")]
             clock,
         })
@@ -113,7 +141,19 @@ impl Sampler {
     }
 
     pub async fn finish(self, before: Stamp) -> anyhow::Result<Usage> {
-        let end = self.stamp();
+        self.finish_with(before, MemoryEnd::FixedWindow).await
+    }
+
+    async fn finish_with(self, before: Stamp, mode: MemoryEnd) -> anyhow::Result<Usage> {
+        let end = {
+            let mut memory_end = self
+                .memory_end
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let end = self.stamp();
+            *memory_end = Some(mode);
+            end
+        };
         drop(self.start);
         Ok(Usage {
             cpu: end
@@ -140,8 +180,10 @@ impl Sampler {
         sleep_until(start + window).await;
         if let Some(done) = drain {
             done.await?;
+            self.finish_with(before, MemoryEnd::Drained).await
+        } else {
+            self.finish(before).await
         }
-        self.finish(before).await
     }
 }
 
@@ -155,12 +197,11 @@ mod tests {
         drop(start);
         assert!(worker.await?.is_none());
         for _ in 0..2 {
-            let mut samples = [Some(1), Some(7)].into_iter();
-            let sampler = Sampler::with_reader(move || samples.next().flatten()).await?;
+            let sampler = Sampler::with_reader(|| Some(7)).await?;
             let before = sampler.stamp();
             let at = before.at;
             sampler.start_memory()?;
-            let usage = sampler.finish(before).await?;
+            let usage = sampler.finish_with(before, MemoryEnd::Drained).await?;
             assert_eq!(usage.peak_kib, Some(7));
             assert_eq!(usage.cpu.is_some(), cfg!(target_os = "linux"));
             assert!(usage.contains(at));
@@ -187,7 +228,7 @@ mod tests {
         sampler.start_memory()?;
         reading.await?;
         let before = sampler.stamp();
-        let finish = sampler.finish(before);
+        let finish = sampler.finish_with(before, MemoryEnd::Drained);
         tokio::pin!(finish);
         assert!(futures::poll!(&mut finish).is_pending());
         let after = Instant::now();
@@ -195,6 +236,32 @@ mod tests {
         let usage = finish.await?;
         assert!(!usage.contains(after));
         assert_eq!(usage.peak_kib, Some(9));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fixed_window_ignores_memory_read_that_finishes_after_the_boundary()
+    -> anyhow::Result<()> {
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut first = Some(started);
+        let sampler = Sampler::with_reader(move || {
+            if let Some(started) = first.take() {
+                started.send(()).expect("read started");
+                wait.recv_timeout(Duration::from_secs(5))
+                    .expect("release reader");
+            }
+            Some(99)
+        })
+        .await?;
+        sampler.start_memory()?;
+        reading.await?;
+        let before = sampler.stamp();
+        let finish = sampler.finish(before);
+        tokio::pin!(finish);
+        assert!(futures::poll!(&mut finish).is_pending());
+        release.send(())?;
+        assert_eq!(finish.await?.peak_kib, None);
         Ok(())
     }
 
