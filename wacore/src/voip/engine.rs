@@ -1763,6 +1763,8 @@ impl CallEngine {
         #[cfg(feature = "voip-neteq")]
         if let Some(pcm) = self.media.as_mut().and_then(|media| media.pcm.as_mut()) {
             pcm.adaptive = None;
+            self.media_stats.neteq_buffer_ms = 0;
+            self.media_stats.neteq_target_ms = 0;
         }
         self.group = Some(group);
         self.commit_group_allocate(now, relay_refresh, true)?;
@@ -3146,6 +3148,16 @@ impl CallEngine {
             // built from the other codec's bytes is not a starting point for this one.
             #[cfg(feature = "voip-mlow")]
             pcm.decoder.reset();
+            // The outgoing driver starts before the peer selects a codec. Match
+            // incoming Opus calls without tearing down an active PCM timeline.
+            #[cfg(feature = "voip-neteq")]
+            if source == CodecDecisionSource::Negotiated
+                && to == AudioCodec::Opus
+                && let Some(rx) = &pcm.adaptive
+                && !rx.started()
+            {
+                pcm.adaptive = None;
+            }
             // A switch the CONTENT forced is one the probe only asks for after packets stopped
             // becoming audio, so what is queued is the concealment those packets produced -- up to
             // the playout cap of it, a quarter second of manufactured silence sitting in front of
@@ -4141,6 +4153,14 @@ impl CallEngine {
             return;
         };
         self.media_stats.rtp_received = self.media_stats.rtp_received.saturating_add(1);
+        // A delayed packet from the previous SSRC must not reset the new
+        // stream's reception tracking, codec probe or decoder history.
+        #[cfg(feature = "voip-neteq")]
+        if let Some(rx) = m.pcm.as_mut().and_then(|pcm| pcm.adaptive.as_mut())
+            && rx.reject_retired(now, header.ssrc, &mut self.media_stats)
+        {
+            return;
+        }
         // A renumbered stream restarts the timestamp sequence, so differences across the change are
         // not comparable and the probe's streak has to start over. Its decision does not: a peer
         // must not be able to reopen the codec question by changing its SSRC.
@@ -4366,6 +4386,12 @@ impl CallEngine {
         #[cfg(feature = "voip-mlow")]
         let decode_report = {
             let decoded = pcm.decoder.decode(&encoded);
+            // L16 timestamps the first sample, even when SplitRed carried an envelope.
+            #[cfg(feature = "voip-neteq")]
+            let header = super::rtp::RtpHeader {
+                timestamp: header.timestamp.wrapping_sub(pcm.decoder.rtp_backshift),
+                ..header
+            };
             // Declared, not decoded; see `MlowDecoder::last_packet_samps`.
             pcm.packet_samps = pcm.decoder.last_packet_samps();
             pcm.queue_pcm(
@@ -8064,6 +8090,119 @@ mod tests {
         // allocate + ping.
         assert_eq!(count_transmits(&outs), 2);
         assert_eq!(deadline, 2 * KEEPALIVE_MS);
+    }
+
+    #[cfg(feature = "voip-neteq")]
+    fn neteq_packet(
+        eng: &mut CallEngine,
+        now: Millis,
+        ssrc: u32,
+        seq: u16,
+        ts: u32,
+        pt: u8,
+        data: &[u8],
+    ) {
+        let header = crate::voip::rtp::RtpHeader {
+            marker: false,
+            payload_type: pt,
+            sequence_number: seq,
+            timestamp: ts,
+            ssrc,
+            extension_word: None,
+            video_extension: None,
+        };
+        eng.on_audio_rtp(now, header, data.to_vec(), data.len());
+    }
+
+    #[cfg(feature = "voip-neteq")]
+    #[test]
+    fn neteq_multiframe_and_following_packet_do_not_overlap() {
+        let frames = mlow_tone_frames(3);
+        for red in [false, true] {
+            let mut eng = allocated_engine();
+            eng.enable_neteq();
+            let mut envelope = if red { vec![0xc0, 1, 0, 0x90] } else { vec![] };
+            envelope.extend_from_slice(&[0x82 | (frames[0][0] & 0x39), 2, frames[0].len() as u8]);
+            envelope.extend_from_slice(&frames[0]);
+            envelope.extend_from_slice(&frames[1]);
+            // Timestamp belongs to the second frame. The first starts before wrap.
+            let pt = if red { RTP_PAYLOAD_TYPE_MLOW_RED } else { 120 };
+            neteq_packet(&mut eng, 0, 1, 1, 480, pt, &envelope);
+            neteq_packet(&mut eng, 1, 1, 2, 1440, 120, &frames[2]);
+            eng.handle_input(60, Input::Timeout);
+            let stats = eng.media_stats();
+            assert_eq!(stats.audio_frames_decoded, 9);
+            assert!(
+                stats.neteq_buffer_ms >= 155,
+                "red={red}: {}",
+                stats.neteq_buffer_ms
+            );
+            assert_eq!(stats.neteq_discarded_packets, 0);
+        }
+    }
+
+    #[cfg(feature = "voip-neteq")]
+    #[test]
+    fn neteq_delayed_packet_from_retired_source_cannot_restart_playout() {
+        let frames = mlow_tone_frames(4);
+        // Handover normally, during a device stall, or just after a stalled
+        // speaker has already discarded the previous source's buffer.
+        for (switch, render_first) in [(20, false), (210, false), (210, true)] {
+            let mut eng = allocated_engine();
+            eng.enable_neteq();
+            neteq_packet(&mut eng, 0, 1, 0, 0, 120, &frames[0]);
+            if render_first {
+                eng.handle_input(200, Input::Timeout);
+            }
+            neteq_packet(&mut eng, switch, 2, 0, 0, 120, &frames[1]);
+            neteq_packet(&mut eng, switch + 20, 1, 1, 960, 120, &frames[2]);
+            neteq_packet(&mut eng, switch + 40, 2, 1, 960, 120, &frames[3]);
+            assert_eq!(
+                eng.media_stats().neteq_resets,
+                1,
+                "switch at {switch}, render_first={render_first}"
+            );
+            assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+            eng.handle_input(switch + 60, Input::Timeout);
+            assert_eq!(eng.media_stats().neteq_pulls, 2);
+            neteq_packet(&mut eng, switch + 800, 1, 2, 1920, 120, &frames[0]);
+            assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+        }
+    }
+
+    #[cfg(feature = "voip-neteq")]
+    #[test]
+    fn neteq_group_promotion_clears_only_live_gauges() {
+        let mut eng = engine(true);
+        eng.enable_neteq();
+        let frame = &mlow_tone_frames(1)[0];
+        neteq_packet(&mut eng, 0, 1, 0, 0, 120, frame);
+        let pcm = eng.media.as_mut().unwrap().pcm.as_mut().unwrap();
+        pcm.adaptive
+            .as_mut()
+            .unwrap()
+            .render(60, &mut eng.media_stats);
+        assert!(eng.media_stats().neteq_buffer_ms > 0);
+        eng.apply_group_update(80, &group_update("audio")).unwrap();
+        assert!(eng.is_group());
+        let stats = eng.media_stats();
+        assert_eq!(stats.neteq_pulls, 2);
+        assert_eq!((stats.neteq_buffer_ms, stats.neteq_target_ms), (0, 0));
+    }
+
+    #[cfg(feature = "voip-neteq")]
+    #[test]
+    fn neteq_negotiated_opus_before_media_uses_fifo() {
+        let mut cfg = config(true);
+        cfg.direction = CallDirection::Outgoing;
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential())
+            .unwrap()
+            .with_foreign_audio_codec(Box::new(StubForeignCodec { samples: 960 }));
+        eng.enable_neteq();
+        eng.switch_audio_codec(AudioCodec::Opus, CodecDecisionSource::Negotiated)
+            .unwrap();
+        neteq_packet(&mut eng, 0, 1, 0, 0, 120, &[0x58, 0x11, 0x22]);
+        assert_eq!(eng.jitter_len(), 960);
     }
 
     #[cfg(feature = "voip-neteq")]

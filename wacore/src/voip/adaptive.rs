@@ -15,6 +15,7 @@ const LOCAL_PT: u8 = 96;
 const BLOCK: usize = 160;
 const MAX_DELAY_MS: i32 = 400;
 const START_MS: Millis = 60;
+const IDLE_MS: Millis = 600;
 
 pub(super) struct Receiver {
     eq: NetEq,
@@ -22,7 +23,8 @@ pub(super) struct Receiver {
     frame: AudioFrame,
     bytes: Vec<u8>,
     ssrc: Option<u32>,
-    first_ms: Millis,
+    retired: Option<(u32, Millis)>,
+    first_ms: Option<Millis>,
     last_ms: Millis,
     newest_ts: u32,
     late_drops: u64,
@@ -54,7 +56,8 @@ impl Receiver {
             frame: AudioFrame::new(),
             bytes: Vec::with_capacity(3840),
             ssrc: None,
-            first_ms: 0,
+            retired: None,
+            first_ms: None,
             last_ms: 0,
             newest_ts: 0,
             late_drops: 0,
@@ -64,7 +67,9 @@ impl Receiver {
 
     pub(super) fn flush(&mut self, stats: &mut CallMediaStats) {
         self.eq.flush_buffers();
-        self.ssrc = None;
+        // A stalled speaker invalidates queued PCM, not the identity of the
+        // last source. A delayed packet can arrive after the buffer was flushed.
+        self.first_ms = None;
         self.last_pull = None;
         stats.neteq_buffer_ms = 0;
         stats.neteq_target_ms = 0;
@@ -76,11 +81,46 @@ impl Receiver {
         stats.neteq_resets = stats.neteq_resets.saturating_add(1);
     }
 
-    fn stalled(&self, now: Millis) -> bool {
+    pub(super) fn started(&self) -> bool {
+        self.ssrc.is_some()
+    }
+
+    fn count_drop(&mut self, stats: &mut CallMediaStats) {
+        self.late_drops = self.late_drops.saturating_add(1);
+        stats.neteq_discarded_packets = stats.neteq_discarded_packets.saturating_add(1);
+    }
+
+    pub(super) fn reject_retired(
+        &mut self,
+        now: Millis,
+        ssrc: u32,
+        stats: &mut CallMediaStats,
+    ) -> bool {
+        // Bound the handover guard so a peer may legitimately reuse a source.
+        if let Some((previous, switched)) = self.retired
+            && previous == ssrc
+            && now.saturating_sub(switched) < IDLE_MS
+        {
+            self.count_drop(stats);
+            return true;
+        }
+        false
+    }
+
+    fn depth_ms(&self) -> usize {
+        usize::from(self.eq.current_network_statistics().current_buffer_size_ms)
+    }
+
+    fn publish_depth(&self, stats: &mut CallMediaStats) {
+        stats.neteq_target_ms = self.eq.target_delay_ms().max(0) as u32;
+        stats.neteq_buffer_ms = self.depth_ms() as u32;
+    }
+
+    fn stalled(&self, now: Millis, first: Millis) -> bool {
         // A partial pull must not refresh the age of an entire queued packet.
         // Even a single missed 200 ms stretch is well outside normal jitter
         // in this local driver. Re-prime instead of resuming old audio.
-        now.saturating_sub(self.last_pull.unwrap_or(self.first_ms)) >= 200
+        now.saturating_sub(self.last_pull.unwrap_or(first)) >= 200
     }
 
     pub(super) fn insert(
@@ -94,23 +134,37 @@ impl Receiver {
             stats.neteq_errors = stats.neteq_errors.saturating_add(1);
             return;
         }
-        // The delay manager's maximum is a target, not a bound on pending
-        // audio. Drop a stale backlog on extreme bursts or a stopped consumer.
-        let buffered = self.eq.current_network_statistics().current_buffer_size_ms;
+        self.clock.set_time_us(micros(now));
         let newer = (header.timestamp.wrapping_sub(self.newest_ts) as i32) > 0;
-        if let Some(ssrc) = self.ssrc {
-            let full = usize::from(buffered) + samples.len().div_ceil(16) > MAX_DELAY_MS as usize;
-            if ssrc != header.ssrc || self.stalled(now) || now.saturating_sub(self.last_ms) > 600 {
+        if let Some(first) = self.first_ms {
+            let incoming_ms = samples.len().div_ceil(16);
+            if self.ssrc != Some(header.ssrc)
+                || self.stalled(now, first)
+                || now.saturating_sub(self.last_ms) > IDLE_MS
+            {
                 self.flush(stats);
-            } else if full {
-                // An out-of-order packet cannot evict fresher speech just
-                // because it is the one that crosses the ceiling.
+            } else if self.depth_ms() + incoming_ms > MAX_DELAY_MS as usize {
                 if !newer {
-                    self.late_drops = self.late_drops.saturating_add(1);
-                    stats.neteq_discarded_packets = stats.neteq_discarded_packets.saturating_add(1);
+                    self.count_drop(stats);
                     return;
                 }
-                self.flush(stats);
+                // NetEq exposes no head trim. Consume only the excess in 10 ms
+                // blocks. Bound work to one maximum packet even during loss,
+                // when a pull can produce PLC without draining queued samples.
+                for _ in 0..12 {
+                    if self.depth_ms() + incoming_ms <= MAX_DELAY_MS as usize {
+                        break;
+                    }
+                    if self.eq.get_audio(&mut self.frame, None).is_err() {
+                        stats.neteq_errors = stats.neteq_errors.saturating_add(1);
+                        break;
+                    }
+                    stats.playout_trimmed_samples =
+                        stats.playout_trimmed_samples.saturating_add(BLOCK as u32);
+                }
+                if self.depth_ms() + incoming_ms > MAX_DELAY_MS as usize {
+                    self.flush(stats);
+                }
             }
         }
         let local = neteq::api::RtpHeader {
@@ -124,34 +178,36 @@ impl Receiver {
         for sample in samples {
             self.bytes.extend_from_slice(&sample.to_be_bytes());
         }
-        self.clock.set_time_us(micros(now));
         let info = RtpPacketInfo::new(&local, Some(micros(now)));
         if self.eq.insert_packet(&local, &self.bytes, info).is_err() {
             stats.neteq_errors = stats.neteq_errors.saturating_add(1);
             return;
         }
-        if self.ssrc.is_none() || newer {
+        if self.first_ms.is_none() || newer {
             self.newest_ts = header.timestamp;
         }
-        if self.ssrc.is_none() {
-            self.first_ms = now;
-            self.ssrc = Some(header.ssrc);
+        if let Some(previous) = self.ssrc.replace(header.ssrc)
+            && previous != header.ssrc
+        {
+            self.retired = (now.saturating_sub(self.last_ms) <= IDLE_MS).then_some((previous, now));
         }
+        self.first_ms.get_or_insert(now);
         self.last_ms = now;
+        self.publish_depth(stats);
     }
 
     /// The driver expects a 20 ms slice, NetEq produces 10 ms per pull.
     pub(super) fn render(&mut self, now: Millis, stats: &mut CallMediaStats) -> Vec<i16> {
         let mut out = vec![0; 2 * BLOCK];
-        if self.ssrc.is_none() {
+        let Some(first) = self.first_ms else {
             return out;
-        }
+        };
         // Do not replay stale speech on resume, or generate PLC throughout a long DTX gap.
-        if now.saturating_sub(self.last_ms) > 600 || self.stalled(now) {
+        if now.saturating_sub(self.last_ms) > IDLE_MS || self.stalled(now, first) {
             self.flush(stats);
             return out;
         }
-        if now.saturating_sub(self.first_ms) < START_MS {
+        if now.saturating_sub(first) < START_MS {
             return out;
         }
         self.last_pull = Some(now);
@@ -171,9 +227,7 @@ impl Receiver {
         stats.neteq_accelerated_samples = totals.removed_samples_for_acceleration;
         stats.neteq_expanded_samples = totals.inserted_samples_for_deceleration;
         stats.neteq_discarded_packets = totals.packets_discarded.saturating_add(self.late_drops);
-        stats.neteq_target_ms = self.eq.target_delay_ms().max(0) as u32;
-        stats.neteq_buffer_ms =
-            u32::from(self.eq.current_network_statistics().current_buffer_size_ms);
+        self.publish_depth(stats);
         out
     }
 }
@@ -256,8 +310,7 @@ mod tests {
             rx.insert(0, header(i * 2), [1000; 1920].into_iter(), &mut stats);
             assert!(rx.eq.current_network_statistics().current_buffer_size_ms <= 400);
         }
-        assert!(stats.neteq_resets > 0);
-        assert!(stats.neteq_discarded_packets > 0);
+        assert!(stats.playout_trimmed_samples > 0);
         assert!(rx.render(60, &mut stats).iter().any(|&v| v != 0));
         assert_eq!(stats.neteq_errors, 0);
     }
@@ -305,5 +358,31 @@ mod tests {
             levels[1] > 0 && levels[4] < 0 && levels[7] > 0,
             "{levels:?}"
         );
+    }
+    #[test]
+    fn neteq_publishes_depth_before_the_first_pull() {
+        let mut rx = Receiver::new().unwrap();
+        let mut stats = CallMediaStats::default();
+        rx.insert(0, header(0), [2000; 960].into_iter(), &mut stats);
+        assert!(stats.neteq_buffer_ms >= 60);
+        rx.render(20, &mut stats);
+        assert!(stats.neteq_buffer_ms >= 60);
+        rx.insert(25, header(1), [2000; 960].into_iter(), &mut stats);
+        assert!(stats.neteq_buffer_ms >= 120);
+        rx.flush(&mut stats);
+        assert_eq!((stats.neteq_buffer_ms, stats.neteq_target_ms), (0, 0));
+    }
+
+    #[test]
+    fn neteq_small_overflow_keeps_speech_and_original_start_time() {
+        let mut rx = Receiver::new().unwrap();
+        let mut stats = CallMediaStats::default();
+        for i in 0..7 {
+            rx.insert(i as u64 * 5, header(i), [2400; 960].into_iter(), &mut stats);
+        }
+        assert_eq!(stats.neteq_resets, 0);
+        assert!((360..=400).contains(&stats.neteq_buffer_ms));
+        assert!(rx.render(60, &mut stats).iter().any(|&s| s != 0));
+        assert_eq!(stats.neteq_errors, 0);
     }
 }

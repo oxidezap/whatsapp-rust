@@ -120,6 +120,9 @@ pub struct MlowDecoder {
     /// a SID, a drop or a standard-Opus escape emits a fixed slot regardless of duration. Consumers
     /// sizing a jitter cushion need the declared value, since that is what sets arrival cadence.
     last_packet_samps: usize,
+    /// 16 kHz samples preceding the sub-frame stamped by RTP.
+    #[cfg(feature = "voip-neteq")]
+    pub(in crate::voip) rtp_backshift: u32,
 }
 
 impl Default for MlowDecoder {
@@ -139,6 +142,8 @@ impl MlowDecoder {
             malformed: 0,
             report: MlowFrameReport::default(),
             last_packet_samps: OPUS_FRAME_SAMPS,
+            #[cfg(feature = "voip-neteq")]
+            rtp_backshift: 0,
         }
     }
 
@@ -180,6 +185,10 @@ impl MlowDecoder {
     /// the packet's declared duration; a dropped or silenced frame yields a 60 ms slot.
     pub fn decode(&mut self, payload: &[u8]) -> Vec<f32> {
         self.report = MlowFrameReport::default();
+        #[cfg(feature = "voip-neteq")]
+        {
+            self.rtp_backshift = 0;
+        }
         if payload.is_empty() {
             self.report.concealed = self.report.concealed.saturating_add(1);
             return vec![0.0; OPUS_FRAME_SAMPS];
@@ -266,6 +275,10 @@ impl MlowDecoder {
 
         let mut out = Vec::with_capacity(declared);
         for frame in frames {
+            #[cfg(feature = "voip-neteq")]
+            {
+                self.rtp_backshift = out.len() as u32;
+            }
             out.extend_from_slice(&self.decode_frame(frame));
         }
         // The playout cushion sizes to the whole envelope, not to one sub-frame: the packet is what
