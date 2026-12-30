@@ -143,6 +143,16 @@ impl Client {
             return;
         }
 
+        // The sender timestamp that rate-limits issuance is only recorded
+        // after the IQ succeeds, so every send in between would otherwise
+        // spawn a duplicate issuance for the same recipient. Dedup on the
+        // recipient's session lock, mirroring the identity-change reissue
+        // path: the holder records the timestamp, the rest skip.
+        let mutex = self.session_lock_for(&to.to_non_ad_string()).await;
+        let Some(_in_flight) = mutex.try_lock() else {
+            return;
+        };
+
         let issuance_jid = self.resolve_issuance_jid(to).await;
         // WA Web's sendTcToken ignores the response body — the echoed token, if
         // any, is not the one we attach (that comes from the privacy_token
@@ -518,6 +528,32 @@ mod tests {
         // not us — the case `lid_recipient_without_own_lid_is_not_self_dm`
         // pins for self-DM detection, which follows the same rule.
         assert!(!is_own_identity(Some(&own_pn), None, &peer_lid));
+    }
+
+    #[tokio::test]
+    async fn issuance_skips_while_another_issuance_holds_the_recipient_lock() {
+        let client = create_test_client().await;
+        let to = Jid::new("770000006", Server::Lid);
+        let lock = client.session_lock_for(&to.to_non_ad_string()).await;
+        let _in_flight = lock.lock().await;
+        // A held lock must make concurrent issuance skip outright, not queue
+        // behind the in-flight IQ: the holder records the sender timestamp.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.issue_tc_token_after_send(&to),
+        )
+        .await
+        .expect("concurrent issuance must skip while one is in flight");
+        let entry = client
+            .persistence_manager
+            .backend()
+            .get_tc_token(&to.user)
+            .await
+            .unwrap();
+        assert!(
+            entry.is_none(),
+            "skipped issuance must not record a sender timestamp"
+        );
     }
 
     #[tokio::test]
