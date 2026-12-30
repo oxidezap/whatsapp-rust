@@ -167,15 +167,20 @@ impl LidPnCache {
             let updated = current.as_deref().filter(moved);
             let previous =
                 known.filter(|old| updated.is_some_and(|new| new.phone_number != old.phone_number));
-            if let Some(old) = previous {
-                self.invalidate_moved_phone(old).await;
-                self.remember_unresolved_phone(old.phone_number.clone(), guard)
-                    .await;
-            }
-            for row in [previous, updated.or(known)].into_iter().flatten() {
-                self.index_device_phone(&row.phone_number, Some(&entry.lid), guard)
-                    .await;
-            }
+            let intermediate = async {
+                if let Some(old) = previous {
+                    self.invalidate_moved_phone(old).await;
+                    self.index_device_phone(&old.phone_number, None, guard)
+                        .await;
+                }
+            };
+            let latest = async {
+                if let Some(row) = updated.or(known) {
+                    self.index_device_phone(&row.phone_number, Some(&entry.lid), guard)
+                        .await;
+                }
+            };
+            futures::future::join(intermediate, latest).await;
         };
         Box::pin(futures::future::join(
             moved,

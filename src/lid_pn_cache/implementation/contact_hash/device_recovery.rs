@@ -53,6 +53,10 @@ impl LidPnCache {
         {
             return;
         }
+        self.store_phone_hint(key, phone).await;
+    }
+
+    pub(super) async fn store_phone_hint(&self, key: u32, phone: Arc<str>) {
         let phones = Arc::clone(
             self.mapping_aux
                 .lock()
@@ -95,10 +99,17 @@ impl LidPnCache {
         if let Some(lid) = self.lid_for_contact_hash(hash).await {
             return Some(DeviceHashTarget::Lid(lid));
         }
-        self.unresolved_device_phones()?
+        if let Some(phone) = self
+            .unresolved_device_phones()?
             .get(&pack_contact_hash(hash))
             .await
-            .map(DeviceHashTarget::PhoneHint)
+        {
+            return Some(DeviceHashTarget::PhoneHint(phone));
+        }
+        // A permanent route may have consumed the hint after the first read.
+        self.lid_for_contact_hash(hash)
+            .await
+            .map(DeviceHashTarget::Lid)
     }
 
     #[cfg(test)]
@@ -114,6 +125,48 @@ impl LidPnCache {
 mod tests {
     use super::*;
     use wacore::crypto::contact_notification_hash;
+
+    #[tokio::test]
+    async fn moving_a_phone_never_exposes_a_gap_before_its_hint() {
+        let cache = LidPnCache::new();
+        let phone = "12025550104";
+        let hash = contact_notification_hash(phone);
+        let entry = LidPnEntry::with_timestamp(
+            "100000000000104",
+            phone,
+            5,
+            crate::lid_pn_cache::LearningSource::Usync,
+        );
+        let guard = cache.lock_mutation().await;
+        cache.index_device_pair(&entry, &guard).await;
+        cache
+            .remember_unresolved_phone("12025550105".into(), &guard)
+            .await;
+        let old = cache
+            .contact_hash_to_lid
+            .get(&pack_contact_hash(hash))
+            .await
+            .unwrap();
+        let Some(DeviceRoute::Phone(row)) = old.device() else {
+            panic!("expected phone route")
+        };
+        let hints = cache.unresolved_device_phones().unwrap();
+        let hold = hints.hold_read_for_test().await;
+        let mut replace = std::pin::pin!(cache.invalidate_moved_phone(row));
+        let result = futures::poll!(replace.as_mut());
+        assert!(
+            cache.lid_for_contact_hash(hash).await.is_some()
+                || cache.unresolved_phone_for_hash(hash).await.is_some()
+        );
+        drop(hold);
+        if result.is_pending() {
+            replace.await;
+        }
+        assert_eq!(
+            cache.unresolved_phone_for_hash(hash).await.as_deref(),
+            Some(phone)
+        );
+    }
 
     #[tokio::test]
     async fn finishing_startup_keeps_the_only_pending_phone_hint() {

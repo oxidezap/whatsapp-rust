@@ -90,6 +90,13 @@ async fn check_intermediate_phone(stall: bool) {
         *host.delayed_read.lock().unwrap() = Some((OTHER, ReadDelay::Stall));
         assert!(futures::poll!(startup.as_mut()).is_pending());
         assert_eq!(
+            cache
+                .lid_for_contact_hash(contact_notification_hash(latest))
+                .await
+                .as_deref(),
+            Some(FIRST)
+        );
+        assert_eq!(
             cache.unresolved_phone_for_hash(hash).await.as_deref(),
             Some(OTHER)
         );
@@ -119,6 +126,41 @@ async fn check_intermediate_phone(stall: bool) {
             .as_deref(),
         Some(FIRST)
     );
+}
+
+#[tokio::test]
+async fn a_new_warm_phone_replaces_recovered_invalidation_metadata() {
+    let host = Arc::new(HostMappings::default());
+    let reader = host.open().await;
+    let cache = &reader.lid_pn_cache;
+    for (old, new) in [(PHONE, OTHER), (OTHER, PHONE)] {
+        {
+            let guard = cache.lock_mutation().await;
+            cache
+                .index_device_pair(
+                    &LidPnEntry::with_timestamp(FIRST, old, 3, LearningSource::Usync),
+                    &guard,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.recovered_device_phone(FIRST).await.as_deref(),
+            Some(old)
+        );
+        cache
+            .warm_up([LidPnEntry::with_timestamp(
+                FIRST,
+                new,
+                5,
+                LearningSource::Usync,
+            )])
+            .await;
+        assert_eq!(cache.get_phone_number(FIRST).await.as_deref(), Some(new));
+        assert_ne!(
+            cache.recovered_device_phone(FIRST).await.as_deref(),
+            Some(old)
+        );
+    }
 }
 
 #[tokio::test]

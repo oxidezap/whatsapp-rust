@@ -103,6 +103,12 @@ impl DeviceRoute {
         matches!(self, Self::Phone(mapping) if mapping.phone_number.as_ref() == phone)
     }
 
+    fn retains_pair(&self, mapping: &CachedMapping) -> bool {
+        matches!(self, Self::Phone(row) if row.lid == mapping.lid
+            && row.phone_number == mapping.phone_number
+            && !row.is_retired_phone_observation())
+    }
+
     fn heap_bytes(&self) -> usize {
         use wacore::stats::HeapSize;
         match self {
@@ -550,10 +556,7 @@ impl LidPnCache {
         match (is_lid, picture_alias) {
             (true, true) => self.remember_lid_hash(entry).await,
             (false, true) => self.remember_phone_hash(entry).await,
-            (true, false) => {
-                self.remember_device_hash(entry.lid_hash_key(), &entry.lid)
-                    .await
-            }
+            (true, false) => self.remember_mapped_lid(entry).await,
             (false, false) => self.remember_device_phone(entry).await,
         }
     }
@@ -641,8 +644,10 @@ impl LidPnCache {
         });
         // The direct picture binding must retain the recovered device's
         // phone for invalidation after the host reverse row expires.
-        if !matches!(&entry.device, Some(DeviceRoute::Phone(row))
-            if row.lid == mapping.lid && row.phone_number == mapping.phone_number && !row.is_retired_phone_observation())
+        if !entry
+            .device
+            .as_ref()
+            .is_some_and(|route| route.retains_pair(mapping))
         {
             entry.device = Some(DeviceRoute::Lid(Arc::clone(&mapping.lid)));
         }

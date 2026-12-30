@@ -11,6 +11,7 @@ enum PhoneLookup<'a> {
 
 enum DeviceUpdate<'a> {
     Bind(DeviceRoute),
+    MappedLid(&'a CachedMapping),
     Publish(&'a Arc<CachedMapping>),
     Forget(&'a CachedMapping),
 }
@@ -267,6 +268,10 @@ impl LidPnCache {
         self.update_device_route(old.phone_hash_key(), DeviceUpdate::Forget(old))
     }
 
+    pub(super) fn remember_mapped_lid(&self, row: &CachedMapping) -> impl Future<Output = ()> {
+        self.update_device_route(row.lid_hash_key(), DeviceUpdate::MappedLid(row))
+    }
+
     pub(super) async fn remember_device_phone(&self, mapping: &Arc<CachedMapping>) {
         let update = if mapping.is_retired_phone_observation() {
             DeviceUpdate::Bind(DeviceRoute::Phone(mapping.clone()))
@@ -284,9 +289,16 @@ impl LidPnCache {
         let current = existing.as_ref().and_then(ContactHashEntry::device);
         let route = match update {
             DeviceUpdate::Forget(old) => {
-                if !matches!(current, Some(DeviceRoute::Phone(row))
+                if current.is_some()
+                    && !matches!(current, Some(DeviceRoute::Phone(row))
                     if row.lid == old.lid && row.phone_number == old.phone_number && row.created_at <= old.created_at)
                 {
+                    return;
+                }
+                // Readers don't take the mutation guard. Make the fallback
+                // visible before the last usable route can disappear.
+                self.store_phone_hint(key, old.phone_number.clone()).await;
+                if current.is_none() {
                     return;
                 }
                 if let Some(ContactHashEntry::Picture(details)) = &mut existing {
@@ -294,9 +306,11 @@ impl LidPnCache {
                 }
                 None
             }
-            DeviceUpdate::Bind(DeviceRoute::Lid(lid)) if matches!(current, Some(DeviceRoute::Phone(row)) if row.lid == lid && !row.is_retired_phone_observation()) =>
-            {
-                return;
+            DeviceUpdate::MappedLid(row) => {
+                if current.is_some_and(|route| route.retains_pair(row)) {
+                    return;
+                }
+                Some(DeviceRoute::Lid(row.lid.clone()))
             }
             DeviceUpdate::Bind(DeviceRoute::Phone(row))
                 if row.is_retired_phone_observation()
@@ -339,8 +353,7 @@ impl LidPnCache {
         previous_pn: Option<Arc<CachedMapping>>,
     ) {
         if let Some(existing) = previous_lid {
-            self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
-                .await;
+            self.remember_mapped_lid(&existing).await;
             if let Some(owner) = self.pn_to_entry.get(&*existing.phone_number).await {
                 self.remember_device_phone(&owner).await;
             } else if self
@@ -366,8 +379,7 @@ impl LidPnCache {
                 self.remember_lid_hash(&existing).await;
                 self.remember_phone_hash(&existing).await;
             } else {
-                self.remember_device_hash(existing.lid_hash_key(), &existing.lid)
-                    .await;
+                self.remember_mapped_lid(&existing).await;
                 self.remember_device_phone(&existing).await;
             }
         }
