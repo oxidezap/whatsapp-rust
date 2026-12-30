@@ -1918,13 +1918,14 @@ pub fn parse_message_info(
                 .and_then(|s| PollType::try_from(s.as_ref()).ok());
         }
     }
-    if let Some(reporting) = node.get_optional_child("reporting")
+    let reporting = node.get_optional_child("reporting");
+    if let Some(reporting) = reporting
         && let Some(tag) = reporting.get_optional_child("reporting_tag")
     {
         let meta_info = meta_info.get_or_insert_with(Default::default);
         meta_info.reporting_tag = tag.content_bytes().map(ReportingBytes::from_slice);
     }
-    if let Some(reporting) = node.get_optional_child("reporting")
+    if let Some(reporting) = reporting
         && let Some(token) = reporting.get_optional_child("reporting_token")
     {
         let meta_info = meta_info.get_or_insert_with(Default::default);
@@ -1939,7 +1940,7 @@ pub fn parse_message_info(
                 .unwrap_or(1),
         );
     }
-    if let Some(reporting) = node.get_optional_child("reporting")
+    if let Some(reporting) = reporting
         && let Some(policy) = reporting.attrs().optional_string("validation_policy")
     {
         let meta_info = meta_info.get_or_insert_with(Default::default);
