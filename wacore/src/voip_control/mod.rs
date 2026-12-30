@@ -308,6 +308,10 @@ pub enum MediaSilenceReason {
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct MediaEncodedFrame {
+    /// SSRC for accepted direct voice media with authenticated transport and
+    /// no failed inner tag. Absent for early media, video and group streams.
+    /// Backends must leave this unset unless they enforce the same checks.
+    pub authenticated_voice_ssrc: Option<u32>,
     pub format: MediaAudioFormat,
     pub codec: MediaAudioCodec,
     pub data: Bytes,

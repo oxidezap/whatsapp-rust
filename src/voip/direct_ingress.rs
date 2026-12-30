@@ -356,12 +356,13 @@ pub(crate) async fn apply_answer(
         if let Some((generation, creator, device)) = direct_accept {
             if !client
                 .call_registry()
-                .accept_direct_if_current(
+                .accept_direct_with_capability_if_current(
                     call.action.call_id(),
                     *generation,
                     creator,
                     device.clone(),
                     answer,
+                    peer_mlow_bit,
                 )
                 .await
             {
@@ -1413,6 +1414,31 @@ mod tests {
     fn register(host: &Host) -> u64 {
         host.call_registry()
             .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()))
+    }
+
+    #[test]
+    fn only_omitted_capability_inherits_the_same_devices_preaccept() {
+        let host = Host::new();
+        let id = register(&host);
+        let registry = host.call_registry();
+        let device = peer().with_device(4);
+        registry.note_peer_capability("DIRECT-INGRESS", id, &device, CapabilityBit::Set);
+        let resolve = |bit| registry.resolve_peer_capability("DIRECT-INGRESS", &device, bit);
+        assert_eq!(resolve(announced_mlow_bit(None)), CapabilityBit::Set);
+        for version in [None, Some("invalid"), Some("1")] {
+            let mut node = NodeBuilder::new("capability");
+            if let Some(v) = version {
+                node = node.attr("ver", v);
+            }
+            if version != Some("1") {
+                node = node.bytes(wacore::stanza::call::CAPABILITY_OFFER.to_vec());
+            }
+            let node = node.build();
+            assert_eq!(
+                resolve(announced_mlow_bit(Some(&node.as_node_ref()))),
+                CapabilityBit::Clear
+            );
+        }
     }
 
     #[tokio::test]

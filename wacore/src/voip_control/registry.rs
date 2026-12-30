@@ -248,6 +248,8 @@ struct CallEntry {
     group_invite_peer_device: Option<GroupCallDevice>,
     /// Once an `<accept>` selects a device, delayed sibling preaccepts cannot replace it.
     group_invite_peer_selected: bool,
+    /// The winning direct answer explicitly confirmed the MLow container.
+    accepted_mlow: bool,
     /// What each peer device stated about `use_mlow_codec_v1` in a `<preaccept>`, kept so a later
     /// `<accept>` from the same device that omits the `<capability>` child is still read against
     /// what that device said. A video `<accept>` omits it by construction, and reading that as
@@ -2030,6 +2032,7 @@ impl CallRegistry {
             group_invite_self_device: None,
             group_invite_peer_device: None,
             group_invite_peer_selected: false,
+            accepted_mlow: false,
             peer_announced_capability: Vec::new(),
             on_terminal: None,
             offer_attempts: 0,
@@ -3255,6 +3258,28 @@ impl CallRegistry {
         device: Jid,
         answer: crate::voip_control::control::PeerAnswer,
     ) -> bool {
+        self.accept_direct_with_capability_if_current(
+            call_id,
+            generation,
+            creator,
+            device,
+            answer,
+            crate::stanza::call::CapabilityBit::Unknown,
+        )
+        .await
+    }
+
+    /// As `accept_direct_if_current`, retaining the codec decision from the
+    /// same resolved accept. A later preaccept cannot change this snapshot.
+    pub async fn accept_direct_with_capability_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        creator: &Jid,
+        device: Jid,
+        answer: crate::voip_control::control::PeerAnswer,
+        mlow: crate::stanza::call::CapabilityBit,
+    ) -> bool {
         if answer.answering_lid != device.to_string() {
             return false;
         }
@@ -3293,6 +3318,7 @@ impl CallRegistry {
         let Some(entry) = map.get_mut(call_id).filter(|entry| eligible(entry)) else {
             return false;
         };
+        entry.accepted_mlow = mlow == crate::stanza::call::CapabilityBit::Set;
         entry.session.answering_device = Some(device);
         let _ = entry.session.transition_to(CallPhase::Connecting);
         true
@@ -3380,6 +3406,37 @@ impl CallRegistry {
                 && !entry.session.is_ended()
                 && entry.direct_media_connected
         })
+    }
+
+    /// Explicit MLow v1 advertisement from the selected direct voice peer.
+    /// The advertisement covers the container, not any particular sample rate.
+    pub fn direct_peer_supports_mlow(&self, call_id: &str, generation: u64) -> bool {
+        use crate::stanza::call::{CAPABILITY_INDEX_MLOW_V1, CapabilityBit, capability_bit};
+        let calls = self.active_calls();
+        let Some(entry) = calls.get(call_id) else {
+            return false;
+        };
+        if entry.generation != generation
+            || entry.is_group_call
+            || entry.is_call_link
+            || !entry.direct_media_connected
+            || !entry.session.is_active()
+            || entry.session.is_video()
+        {
+            return false;
+        }
+        if entry.session.direction == crate::voip_control::CallDirection::Outgoing {
+            return entry.accepted_mlow;
+        }
+        // Incoming media retains the peer device from the offer.
+        let Some(peer) = &entry.group_invite_peer_device else {
+            return false;
+        };
+        capability_bit(
+            peer.capability_version,
+            peer.capability(),
+            CAPABILITY_INDEX_MLOW_V1,
+        ) == CapabilityBit::Set
     }
 
     /// A weak, generation-scoped callback for the neutral backend's opening context.
@@ -6395,6 +6452,64 @@ mod tests {
             "a group call terminates through its call address"
         );
         assert_eq!(reg.terminate_targets_if_current("CID", g + 1), None);
+    }
+
+    #[test]
+    fn direct_mlow_requires_ready_generation_and_selected_device() {
+        use crate::stanza::call::{CAPABILITY_OFFER, CAPABILITY_STANDARD_OPUS_OFFER};
+        let reg = CallRegistry::new();
+        let peer = Jid::new("222222222222222", Server::Lid).with_device(1);
+        let capable = GroupCallDevice::new(peer.clone()).with_capability(1, CAPABILITY_OFFER);
+        use crate::stanza::call::CapabilityBit;
+        for bit in [
+            CapabilityBit::Clear,
+            CapabilityBit::Unknown,
+            CapabilityBit::Set,
+        ] {
+            let mut call = session("OUT");
+            let creator = call.call_creator.clone();
+            assert!(call.transition_to(CallPhase::Calling));
+            let id = reg.insert(call);
+            assert!(reg.set_group_invite_peer_device("OUT", id, capable.clone()));
+            let answer = crate::voip_control::control::PeerAnswer::builder()
+                .answering_lid(peer.to_string())
+                .build();
+            assert!(
+                reg.accept_direct_with_capability_if_current(
+                    "OUT",
+                    id,
+                    &creator,
+                    peer.clone(),
+                    answer,
+                    bit
+                )
+                .now_or_never()
+                .unwrap()
+            );
+            assert!(!reg.direct_peer_supports_mlow("OUT", id));
+            assert!(reg.direct_media_connected_if_current("OUT", id));
+            reg.note_peer_capability("OUT", id, &peer.with_device(2), CapabilityBit::Set);
+            reg.note_peer_capability("OUT", id, &peer, CapabilityBit::Clear);
+            assert_eq!(
+                reg.direct_peer_supports_mlow("OUT", id),
+                bit == CapabilityBit::Set
+            );
+            assert!(!reg.direct_peer_supports_mlow("OUT", id + 1));
+            reg.active_calls().get_mut("OUT").unwrap().is_group_call = true;
+            assert!(!reg.direct_peer_supports_mlow("OUT", id));
+        }
+
+        let id = reg.insert(CallSession::new_incoming("IN", peer.clone(), peer.clone()));
+        assert!(reg.direct_media_connected_if_current("IN", id));
+        assert!(!reg.direct_peer_supports_mlow("IN", id));
+        assert!(reg.set_group_invite_peer_device(
+            "IN",
+            id,
+            GroupCallDevice::new(peer).with_capability(1, CAPABILITY_STANDARD_OPUS_OFFER)
+        ));
+        assert!(!reg.direct_peer_supports_mlow("IN", id));
+        assert!(reg.set_group_invite_peer_device("IN", id, capable));
+        assert!(reg.direct_peer_supports_mlow("IN", id));
     }
 
     #[test]

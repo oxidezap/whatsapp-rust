@@ -219,9 +219,11 @@ fn mono_toc(frame: &[u8]) -> Option<MlowToc> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{MlowSwbDuplex, MlowSwbEncoder};
     use super::*;
     use crate::voip::rtp::{RTP_PAYLOAD_TYPE_MLOW, RTP_PAYLOAD_TYPE_MLOW_SEPARATE};
     use crate::voip::{AudioFormat, MlowEncoder};
+    use bytes::Bytes;
 
     // Track which predictor was used, without linking a codec into wacore.
     struct Probe {
@@ -255,7 +257,7 @@ mod tests {
         EncodedAudioFrame::builder()
             .format(AudioFormat::MLOW_16KHZ_60MS)
             .codec(AudioCodec::Mlow)
-            .data(bytes::Bytes::copy_from_slice(data))
+            .data(Bytes::copy_from_slice(data))
             .payload_type(RTP_PAYLOAD_TYPE_MLOW)
             .sequence_number(1)
             .timestamp(80)
@@ -337,7 +339,7 @@ mod tests {
         p.format.rtp_payload_type = RTP_PAYLOAD_TYPE_MLOW_RED;
         p.payload_type = RTP_PAYLOAD_TYPE_MLOW_RED;
         assert!(d.decode(&p).is_none()); // Bare payload cannot bypass SplitRed.
-        p.data = bytes::Bytes::from_static(&[0, 0x60, 7]);
+        p.data = Bytes::from_static(&[0, 0x60, 7]);
         assert_eq!(d.decode(&p).unwrap()[0].samples[0], 0.375);
     }
 
@@ -364,7 +366,7 @@ mod tests {
         let mut p = packet(&[1, 0x60, 7]);
         p.payload_type = RTP_PAYLOAD_TYPE_MLOW_RED;
         assert!(d.decode(&p).is_none());
-        p.data = bytes::Bytes::from_static(&[0, 0x60, 7]);
+        p.data = Bytes::from_static(&[0, 0x60, 7]);
         let frames = d.decode(&p).unwrap();
         assert_eq!(frames[0].timestamp, p.timestamp);
         assert_eq!(frames[0].samples[0], 0.125);
@@ -489,5 +491,102 @@ mod tests {
         }
         d.reset();
         assert_eq!(d.decode(&p).unwrap()[0].samples[0], 0.125);
+    }
+
+    struct Sender;
+    impl MlowSwbEncoder for Sender {
+        fn new() -> Option<Self> {
+            Some(Self)
+        }
+        fn encode(&mut self, pcm: &[i16; 1920]) -> Option<Bytes> {
+            match pcm[0] {
+                0 => Some(Bytes::from_static(&[0x70, 7])),
+                1 => None,
+                2 => Some(Bytes::from_static(&[0x50, 7])),
+                3 => Some(Bytes::from_static(&[0x70])),
+                4 => Some(Bytes::from_static(&[0x71, 7])),
+                _ => Some(Bytes::from_static(&[0xf0, 7])),
+            }
+        }
+    }
+
+    fn direct(seq: u16) -> EncodedAudioFrame {
+        let mut p = packet(&[0x70, 7]);
+        p.authenticated_voice_ssrc = Some(10);
+        p.sequence_number = seq;
+        p.timestamp = u32::from(seq).wrapping_mul(960);
+        p
+    }
+
+    fn ready() -> MlowSwbDuplex<Probe, Sender> {
+        let mut d = MlowSwbDuplex::default();
+        for i in 1..=3 {
+            d.decode(&direct(i), u64::from(i) * 60, true).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn swb_requires_both_capability_and_fresh_media() {
+        let mut d = MlowSwbDuplex::<Probe, Sender>::default();
+        let pcm = [0; 1920];
+        for i in 0..6 {
+            let now = u64::from(i) * 60;
+            d.decode(&direct(i), now, i >= 3).unwrap();
+            assert_eq!(d.encode(&pcm, now, true).is_some(), i == 5);
+        }
+        assert!(d.encode(&pcm, 899, true).is_some());
+        assert!(d.encode(&pcm, 900, true).is_none());
+        assert!(ready().encode(&pcm, 180, false).is_none());
+        assert!(ready().encode(&pcm, 179, true).is_none());
+        let mut d = ready();
+        d.reset_sender();
+        assert!(d.encode(&pcm, 180, true).is_none());
+        for value in 1..=5 {
+            let mut d = ready();
+            assert!(d.encode(&[value; 1920], 180, true).is_none());
+            assert!(d.encode(&pcm, 181, true).is_none());
+        }
+    }
+
+    #[test]
+    fn swb_loses_evidence_on_discontinuities_and_invalid_input() {
+        for case in 0..13 {
+            let mut d = ready();
+            let mut p = direct(4);
+            match case {
+                0 => p.authenticated_voice_ssrc = None,
+                1 => p.authenticated_voice_ssrc = Some(20),
+                2 => p.pid = Some(1),
+                3 => p.sequence_number = 3,
+                4 => p.sequence_number = 5,
+                5 => p.timestamp += 1,
+                6 => p.data = Bytes::from_static(&[0x50, 7]),
+                7 => p.data = Bytes::from_static(&[0x70, 0]),
+                8 => p.data = Bytes::from_static(&[0xb0]),
+                9 => p.data = Bytes::from_static(&[0xc0, 7]),
+                10 => p.data = Bytes::new(),
+                11 => p.codec = AudioCodec::Opus,
+                _ => p.data = Bytes::from_static(&[0xa2, 2, 2, 0x70, 7, 0x50, 7]),
+            }
+            let frames = d.decode(&p, 240, true);
+            if matches!(case, 0 | 2 | 3) {
+                assert!(frames.is_none());
+            }
+            assert!(d.encode(&[0; 1920], 240, true).is_none(), "case {case}");
+        }
+    }
+
+    #[test]
+    fn swb_counts_envelopes_once_across_both_wraps() {
+        let mut d = MlowSwbDuplex::<Probe, Sender>::default();
+        for i in 0..3u16 {
+            let mut p = direct(u16::MAX.wrapping_add(i));
+            p.data = Bytes::from_static(&[0xa2, 2, 2, 0x60, 7, 0x60, 7]);
+            p.timestamp = 0u32.wrapping_sub(160).wrapping_add(u32::from(i) * 320);
+            let now = u64::from(i) * 20;
+            assert_eq!(d.decode(&p, now, true).unwrap().len(), 2);
+            assert_eq!(d.encode(&[0; 1920], now, true).is_some(), i == 2);
+        }
     }
 }
