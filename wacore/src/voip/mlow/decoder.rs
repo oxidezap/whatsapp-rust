@@ -31,7 +31,7 @@ const OUTPUT_SAMPLES_PER_MS: i32 = 16;
 /// it an envelope of eighteen sub-frames turns a few hundred bytes into tens of thousands of
 /// samples, and the jitter buffer on the other side of this function has no way to tell that
 /// expansion from real audio.
-const MAX_PACKET_SAMPS: usize = 1920;
+pub(super) const MAX_PACKET_SAMPS: usize = 1920;
 
 /// Samples a frame that produced no audio should occupy.
 ///
