@@ -117,7 +117,6 @@ impl Receiver {
         now: Millis,
         header: RtpHeader,
         stats: &mut CallMediaStats,
-        has_media: impl FnOnce() -> bool,
     ) -> bool {
         let Some(retired) = self.retired.iter().find(|old| {
             old.source.ssrc == header.ssrc && now.saturating_sub(old.switched) < IDLE_MS
@@ -126,7 +125,7 @@ impl Receiver {
         };
         // A marker can also arrive late. Require two advancing packets
         // without intervening progress from the active source.
-        if retired.source.advances(header.sequence_number) && has_media() {
+        if retired.source.advances(header.sequence_number) {
             if let Some((ssrc, first)) = self.candidate
                 && ssrc == header.ssrc
                 && (header.sequence_number.wrapping_sub(first) as i16) > 0
@@ -379,9 +378,9 @@ mod tests {
             ..header(0)
         };
         let expiry = cap as u64 + 1 + IDLE_MS;
-        assert!(rx.reject_retired(expiry - 1, oldest, &mut stats, || true));
-        assert!(!rx.reject_retired(expiry, oldest, &mut stats, || true));
-        assert!(rx.reject_retired(expiry, next, &mut stats, || true));
+        assert!(rx.reject_retired(expiry - 1, oldest, &mut stats));
+        assert!(!rx.reject_retired(expiry, oldest, &mut stats));
+        assert!(rx.reject_retired(expiry, next, &mut stats));
     }
 
     #[test]
@@ -431,13 +430,13 @@ mod tests {
         };
         rx.insert(20, other(2), [1000; 1920].into_iter(), &mut stats);
         rx.insert(30, other(1), [1000; 320].into_iter(), &mut stats);
-        assert!(rx.reject_retired(139, header(1), &mut stats, || true));
-        assert!(rx.reject_retired(140, header(1), &mut stats, || true));
-        assert!(!rx.reject_retired(140, header(2), &mut stats, || true));
+        assert!(rx.reject_retired(139, header(1), &mut stats));
+        assert!(rx.reject_retired(140, header(1), &mut stats));
+        assert!(!rx.reject_retired(140, header(2), &mut stats));
         rx.insert(140, other(4), [1000; 320].into_iter(), &mut stats);
-        assert!(rx.reject_retired(159, header(1), &mut stats, || true));
-        assert!(!rx.reject_retired(160, header(2), &mut stats, || true));
-        assert!(rx.reject_retired(161, header(0), &mut stats, || true));
+        assert!(rx.reject_retired(159, header(1), &mut stats));
+        assert!(!rx.reject_retired(160, header(2), &mut stats));
+        assert!(rx.reject_retired(161, header(0), &mut stats));
     }
 
     #[test]

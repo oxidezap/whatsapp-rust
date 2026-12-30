@@ -637,3 +637,39 @@ fn neteq_stall_cannot_restart_with_pre_flush_speech() {
         assert_eq!(eng.media_stats().audio_frames_decoded, 12);
     }
 }
+
+#[test]
+fn neteq_other_source_padding_is_still_a_keepalive() {
+    let mut eng = allocated_engine();
+    eng.enable_neteq();
+    neteq_packet(&mut eng, 0, 1, 0, 0, 120, &mlow_tone_frames(1)[0]);
+    for i in 1..100u16 {
+        let now = u64::from(i) * 60;
+        eng.health.on_rtp(now);
+        neteq_packet(&mut eng, now, 2, i, u32::from(i) * 960, 120, &[]);
+        eng.handle_input(now, Input::Timeout);
+        assert!(
+            !drain(&mut eng)
+                .0
+                .iter()
+                .any(|o| matches!(o, Output::Event(CallEvent::AudioSilent { .. })))
+        );
+    }
+    assert_eq!(eng.media.as_ref().unwrap().audio_reception.ssrc(), Some(1));
+}
+
+#[test]
+fn neteq_rejected_handover_preserves_reception_history() {
+    let mut eng = allocated_engine();
+    eng.enable_neteq();
+    let frame = &mlow_tone_frames(1)[0];
+    neteq_packet(&mut eng, 0, 1, 0, 0, 120, frame);
+    neteq_packet(&mut eng, 10, 2, 0, 0, 120, &[0x82, 2, 20]);
+    neteq_packet(&mut eng, 60, 1, 1, 960, 120, frame);
+    let reception = &mut eng.media.as_mut().unwrap().audio_reception;
+    assert_eq!(reception.frame_span(), Some(960));
+    assert_eq!(
+        reception.report(61).unwrap().bytes_received as usize,
+        2 * frame.len()
+    );
+}

@@ -4177,8 +4177,11 @@ impl CallEngine {
             // has authenticated lands here too -- see `sframe_authenticated`.
             Some(SframeIn::AuthFailed | SframeIn::Plaintext) | None => payload,
         };
-        // Only authenticated media can confirm a retired source. A keepalive
-        // from another stream must also leave the active RTP cadence intact.
+        if encoded.is_empty() {
+            self.health.on_padding_only_keepalive();
+        }
+        // Validate a handover before it can replace the active RTCP history.
+        // Native Opus can look like a malformed MLow envelope.
         #[cfg(feature = "voip-neteq")]
         if let Some(pcm) = m.pcm.as_mut()
             && let Some(rx) = pcm.adaptive.as_mut()
@@ -4187,18 +4190,23 @@ impl CallEngine {
             if unauthenticated || encoded.is_empty() {
                 return;
             }
-            if rx.reject_retired(now, header, &mut self.media_stats, || {
-                let red = header.payload_type == RTP_PAYLOAD_TYPE_MLOW_RED;
-                if m.active_format.rtp_profile == AudioRtpProfile::Mlow {
-                    pcm.decoder.set_redundancy(i32::from(red));
-                    if !pcm.decoder.prepare(&encoded).malformed() {
-                        return true;
-                    }
-                }
-                !red && super::opus_packet_shape(&encoded)
-                    .and_then(|shape| shape.total_samples(m.active_format.rtp_clock_rate))
-                    == Some(m.active_format.rtp_timestamp_step)
-            }) {
+            let red = header.payload_type == RTP_PAYLOAD_TYPE_MLOW_RED;
+            let mlow = m.active_format.rtp_profile == AudioRtpProfile::Mlow;
+            let valid_mlow = mlow && {
+                pcm.decoder.set_redundancy(i32::from(red));
+                !pcm.decoder.prepare(&encoded).malformed()
+            };
+            if !valid_mlow
+                && (red
+                    || super::opus_packet_shape(&encoded).is_none_or(|shape| {
+                        mlow && shape.total_samples(m.active_format.rtp_clock_rate)
+                            != Some(m.active_format.rtp_timestamp_step)
+                    }))
+            {
+                rx.count_drop(&mut self.media_stats);
+                return;
+            }
+            if rx.reject_retired(now, header, &mut self.media_stats) {
                 return;
             }
         }
@@ -4218,11 +4226,6 @@ impl CallEngine {
         m.audio_reception
             .count_payload(header.ssrc, payload_len, now);
         if encoded.is_empty() {
-            // An authenticated padding-only keepalive. Reception above already counted the
-            // arrival for RTCP; record the packet here as the benign no-media arrival it
-            // is, so the watchdog neither alarms on it nor credits it as produced audio.
-            // Decoder and sink still see nothing.
-            self.health.on_padding_only_keepalive();
             return;
         }
         #[cfg(feature = "voip-neteq")]
