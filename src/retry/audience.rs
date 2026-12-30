@@ -6,6 +6,43 @@ pub(super) enum RetryDenial {
     MissingRoster,
 }
 
+impl Client {
+    pub(super) async fn repair_cold_group_session(
+        &self,
+        info: &RetryChatInfo,
+        resolved: &Jid,
+        node: &NodeRef<'_>,
+        generation: u64,
+    ) -> bool {
+        let requesters = [info.requester.clone(), resolved.clone()];
+        let Some(forms) = verified_history_retry_addresses(self, &requesters).await else {
+            return false;
+        };
+        if !self
+            .groups()
+            .can_repair_cold_retry(&info.chat, &forms)
+            .await
+            || self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != generation
+        {
+            return false;
+        }
+        if node.get_optional_child("keys").is_some() {
+            return self
+                .install_retry_key_bundle(info, resolved, node, false)
+                .await
+                .is_some();
+        }
+        if node.get_optional_child("registration").is_some() {
+            self.reconcile_retry_session(resolved, None, node, RetrySessionPolicy::Classic)
+                .await;
+        }
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn envelope_authorizes(
     client: &Client,

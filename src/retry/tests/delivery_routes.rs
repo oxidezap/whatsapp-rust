@@ -74,6 +74,60 @@ async fn cold_group_audience_repairs_only_the_listed_device_without_a_resend() {
 }
 
 #[tokio::test]
+async fn cold_group_rotation_follows_install_and_clears_intervening_delivery() {
+    let client = retry_repair_client("cold_rotation").await;
+    let group = Jid::group("120363000000000106");
+    let key = group.to_string();
+    let peer = Jid::pn("12025550126");
+    let id = "ROTATION-ORDER";
+    assert!(
+        client
+            .store_group_audience_record(
+                &group,
+                id,
+                &waproto::codec::message_to_vec(&hello()),
+                std::slice::from_ref(&peer)
+            )
+            .await
+    );
+    let guard = client.group_distribution_lock(&group).await;
+    let receipt = drive_retry(
+        &client,
+        &group,
+        Some(&peer),
+        id,
+        "1",
+        false,
+        retry_key_bundle_children(),
+    );
+    let delivery = async {
+        while !has_session(&client, &peer).await {
+            tokio::task::yield_now().await;
+        }
+        client
+            .persistence_manager
+            .set_sender_key_status(&key, &[(&peer.to_string(), true)])
+            .await
+            .unwrap();
+        drop(guard);
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(receipt, delivery)
+    })
+    .await
+    .expect("bundle install must precede rotation");
+    result.unwrap();
+    assert!(
+        client
+            .persistence_manager
+            .get_sender_key_devices(&key)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn cold_group_repair_checks_the_registration_before_marking_keyless_devices() {
     let client = retry_repair_client("cold_registration").await;
     let group = Jid::group("120363000000000105");

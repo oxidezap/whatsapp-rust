@@ -3532,8 +3532,7 @@ impl Client {
 
         // Missing local metadata for a history notice says nothing about
         // the sender. Its separate history policy resolves membership later.
-        let mut rotated_sender_key = false;
-        if session_repair.rotate_sender_key(info.requester.is_lid(), false)
+        let rotation = if session_repair.rotate_sender_key(info.requester.is_lid(), false)
             && (original_msg.message_history_notice.is_unset() || cached_group_info.is_some())
         {
             let group_jid = info.chat.to_string();
@@ -3591,90 +3590,66 @@ impl Client {
                 None => true,
             };
 
-            if !skip_rotation {
-                log::warn!(
-                    "Unknown device {} in group {} — forcing full sender key rotation \
+            (!skip_rotation).then_some(group_jid)
+        } else {
+            None
+        };
+
+        // Decide rotation from the original tracking rows. Install outside
+        // the distribution lock, then clear any delivery made with the old
+        // session before the repair could take effect.
+        let repaired = matches!(permission, Err(RetryDenial::MissingRoster))
+            && !is_peer
+            && self
+                .repair_cold_group_session(&info, &resolved_jid, nr, generation)
+                .await;
+        let reset = if let Some(group_jid) = rotation {
+            log::warn!(
+                "Unknown device {} in group {} — forcing full sender key rotation \
                      (matches WA Web's rotateKey behavior)",
-                    info.requester.observe(),
-                    info.chat.observe()
-                );
-                let _distribution_guard = self.group_distribution_lock(&info.chat).await;
+                info.requester.observe(),
+                info.chat.observe()
+            );
+            let distribution_guard = self.group_distribution_lock(&info.chat).await;
 
-                // WA Web: deleteGroupSenderKeyInfo(groupWid, ownWid) — delete our own
-                // sender key for forward secrecy. When addressing mode is known,
-                // delete only that namespace; otherwise both.
-                let addressing_mode = cached_group_info.as_ref().map(|g| g.addressing_mode);
-                use wacore::types::message::AddressingMode;
-                let own = match addressing_mode {
-                    Some(AddressingMode::Lid) => [device_snapshot.lid.as_ref(), None],
-                    Some(AddressingMode::Pn) => [device_snapshot.pn.as_ref(), None],
-                    None => [device_snapshot.lid.as_ref(), device_snapshot.pn.as_ref()],
-                };
-                for own_jid in own.into_iter().flatten() {
-                    use wacore::libsignal::store::sender_key_name::SenderKeyName;
-                    let sk_name = SenderKeyName::from_parts(
-                        &group_jid,
-                        own_jid.to_protocol_address().as_str(),
-                    );
-                    self.signal_cache
-                        .delete_sender_key(sk_name.cache_key())
-                        .await;
-                }
-
-                // DB first, then cache invalidate — prevents a concurrent
-                // resolve_skdm_targets from reviving stale cache entries.
-                if let Err(e) = self.reset_sender_key_device_tracking(&group_jid).await {
-                    log::warn!("Failed to clear sender key devices for rotation: {}", e);
-                }
-                rotated_sender_key = true;
+            // WA Web: deleteGroupSenderKeyInfo(groupWid, ownWid) — delete our own
+            // sender key for forward secrecy. When addressing mode is known,
+            // delete only that namespace; otherwise both.
+            let addressing_mode = cached_group_info.as_ref().map(|g| g.addressing_mode);
+            use wacore::types::message::AddressingMode;
+            let own = match addressing_mode {
+                Some(AddressingMode::Lid) => [device_snapshot.lid.as_ref(), None],
+                Some(AddressingMode::Pn) => [device_snapshot.pn.as_ref(), None],
+                None => [device_snapshot.lid.as_ref(), device_snapshot.pn.as_ref()],
+            };
+            for own_jid in own.into_iter().flatten() {
+                use wacore::libsignal::store::sender_key_name::SenderKeyName;
+                let sk_name =
+                    SenderKeyName::from_parts(&group_jid, own_jid.to_protocol_address().as_str());
+                self.signal_cache
+                    .delete_sender_key(sk_name.cache_key())
+                    .await;
             }
-        }
-        if rotated_sender_key {
+
+            // DB first, then cache invalidate — prevents a concurrent
+            // resolve_skdm_targets from reviving stale cache entries.
+            let result = self.reset_sender_key_device_tracking(&group_jid).await;
+            drop(distribution_guard);
             self.flush_signal_cache_batch_safe_logged("unknown-participant rotation", None)
                 .await;
-        }
-        let member = match permission {
-            Ok(member) => member,
-            Err(RetryDenial::Unauthorized) => return Ok(()),
-            Err(RetryDenial::MissingRoster) => {
-                let requesters = [info.requester.clone(), resolved_jid.clone()];
-                // A cold mark creates a tracking row. Validate after rotation
-                // has observed the original state and before installing keys.
-                if !is_peer
-                    && let Some(forms) = verified_history_retry_addresses(self, &requesters).await
-                    && self
-                        .groups()
-                        .can_repair_cold_retry(&info.chat, &forms)
-                        .await
-                    && self
-                        .connection_generation
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        == generation
-                {
-                    if keys_node_present
-                        && self
-                            .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
-                            .await
-                            .is_none()
-                    {
-                        return Ok(());
-                    }
-                    if !keys_node_present && nr.get_optional_child("registration").is_some() {
-                        self.reconcile_retry_session(
-                            &resolved_jid,
-                            None,
-                            nr,
-                            RetrySessionPolicy::Classic,
-                        )
-                        .await;
-                    }
-                    if !rotated_sender_key {
-                        self.mark_requester_for_fresh_skdm(&info, &resolved_jid, None)
-                            .await;
-                    }
-                }
-                return Ok(());
+            if let Err(error) = &result {
+                log::warn!("Failed to clear sender key devices for rotation: {error}");
             }
+            result.is_ok()
+        } else {
+            false
+        };
+        let Ok(member) = permission else {
+            if repaired && !reset {
+                self.mark_requester_for_fresh_skdm(&info, &resolved_jid, None)
+                    .await;
+            }
+            return Ok(());
         };
 
         self.reconcile_retry_session(
