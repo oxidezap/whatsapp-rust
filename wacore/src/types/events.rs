@@ -3622,7 +3622,7 @@ pub struct EncDecryptFailed {
 ///
 /// The header is outside the ciphertext and nothing verified it: on a failure
 /// there was no key to check its signature against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct SenderKeyPosition {
     /// The id the sender drew when it created the chain.
@@ -3635,10 +3635,12 @@ impl SenderKeyPosition {
     /// Read the header of a serialized `SenderKeyMessage`.
     pub fn from_skmsg(ciphertext: Bytes) -> Option<Self> {
         let message = crate::libsignal::protocol::SenderKeyMessage::try_from(ciphertext).ok()?;
-        Some(Self {
-            key_id: message.key_id(),
-            iteration: message.iteration(),
-        })
+        Some(
+            Self::builder()
+                .key_id(message.key_id())
+                .iteration(message.iteration())
+                .build(),
+        )
     }
 }
 
