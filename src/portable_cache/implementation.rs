@@ -20,6 +20,8 @@ use wacore::runtime::BoxFuture;
 use wacore::sync_marker::MaybeSend;
 use wacore::time::Instant;
 
+mod projection;
+
 /// [`PortableCache::get`] takes the write lock to renew a hot key at most
 /// once per `tti / TTI_RENEWAL_DIVISOR` window. A skipped renewal can expire
 /// an entry up to one window early but cannot keep an expired entry alive.
@@ -1409,13 +1411,8 @@ where
     S: BuildHasher,
 {
     pub(crate) fn empty_sibling<U: Clone + Send + Sync + 'static>(&self) -> PortableCache<K, U> {
-        let cache = assemble(
-            self.capacity_limit(),
-            self.ttl,
-            self.tti,
-            None,
-            RandomState::new(),
-        );
+        let capacity = self.capacity_limit();
+        let cache = assemble(capacity, self.ttl, self.tti, None, RandomState::new());
         #[cfg(feature = "instance-clock")]
         if let CachePolicy::Instance(policy) = &self.policy {
             return cache.with_clock(Some(Arc::clone(&policy.clock)));
@@ -1457,30 +1454,6 @@ where
         Q: Hash + Eq + ?Sized,
     {
         self.get_inner(key, None, V::clone)
-    }
-
-    /// Hold a plain table stable while a reader checks a separate index.
-    /// Managed lookups must still process expiration and renewal.
-    pub(crate) async fn get_with_read_guard(&self, key: &K) -> (Option<V>, Option<impl Drop + '_>) {
-        if self.can_evict() {
-            return (self.get(key).await, None);
-        }
-        let guard = self.inner.read().await;
-        if let Storage::Plain(table) = &*guard {
-            return (table.get(key).cloned(), Some(guard));
-        }
-        drop(guard);
-        (self.get(key).await, None)
-    }
-
-    /// Copy only the needed field under the read lock. The projection must
-    /// be synchronous and must not reenter the cache.
-    pub(crate) fn get_projected<R>(
-        &self,
-        key: &K,
-        project: impl FnOnce(&V) -> R,
-    ) -> impl Future<Output = Option<R>> {
-        self.get_inner(key, None, project)
     }
 
     async fn get_inner<Q, R>(
@@ -1728,10 +1701,24 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.take_if(key, &mut |value| matches(value)).await
+    }
+
+    /// Edit a live value under the write lock and remove it if the edit
+    /// returns true. Keeping it leaves its expiry and eviction order intact.
+    pub(crate) async fn take_if<Q>(
+        &self,
+        key: &Q,
+        edit: &mut (dyn FnMut(&mut V) -> bool + Send),
+    ) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let mut guard = self.inner.write().await;
         match &mut *guard {
             Storage::Plain(inner) => {
-                if matches(inner.get(key)?) {
+                if edit(inner.get_mut(key)?) {
                     inner.remove_key(key)
                 } else {
                     None
@@ -1739,10 +1726,9 @@ where
             }
             Storage::Managed(inner) => {
                 let hash = inner.hash_of(key);
-                let occupied = entry_by_hash(&mut inner.table, hash, key)?;
-                let entry = occupied.get();
-                let expired = self.is_expired(entry, self.entry_time());
-                if !expired && !matches(&entry.value) {
+                let mut occupied = entry_by_hash(&mut inner.table, hash, key)?;
+                let expired = self.is_expired(occupied.get(), self.entry_time());
+                if !expired && !edit(&mut occupied.get_mut().value) {
                     return None;
                 }
                 let slot = remove_occupied(occupied, &mut inner.order);

@@ -137,6 +137,10 @@ impl ContactHashEntry {
         }
     }
 
+    fn device_lid(&self) -> Option<Arc<str>> {
+        self.device().map(|route| Arc::clone(route.lid()))
+    }
+
     fn device(&self) -> Option<&DeviceRoute> {
         match self {
             Self::Device(route) => Some(route),
@@ -700,13 +704,16 @@ impl LidPnCache {
         }
     }
 
+    #[inline(always)]
     pub(crate) async fn lid_for_contact_hash(&self, hash: [u8; 3]) -> Option<Arc<str>> {
-        self.contact_hash_to_lid
-            .get_projected(&pack_contact_hash(hash), |entry| {
-                entry.device().map(|route| Arc::clone(route.lid()))
-            })
-            .await
-            .flatten()
+        let key = pack_contact_hash(hash);
+        match self
+            .contact_hash_to_lid
+            .get_projected(&key, ContactHashEntry::device_lid)
+        {
+            std::ops::ControlFlow::Break(value) => value.flatten(),
+            std::ops::ControlFlow::Continue(read) => read.await.flatten(),
+        }
     }
 
     #[cfg(test)]

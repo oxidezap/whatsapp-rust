@@ -2,6 +2,15 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn a_colliding_phone_tracks_shared_moves_during_startup() {
+    check_collision_replacement(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_colliding_phone_can_be_reassigned_without_a_local_confirmation() {
+    check_collision_replacement(false).await;
+}
+
+async fn check_collision_replacement(reconfirm: bool) {
     let host = Arc::new(HostMappings::default());
     let reader = host.open().await;
     let writer = host.open().await;
@@ -40,13 +49,23 @@ async fn a_colliding_phone_tracks_shared_moves_during_startup() {
             Some(PHONE)
         );
     }
-    confirm(&reader, PHONE, 10).await;
+    if reconfirm {
+        confirm(&reader, PHONE, 10).await;
+    }
     let replacement = "100000000000103";
     assign(&writer, replacement, 11).await;
+    writer
+        .lid_pn_cache
+        .evict_reverse_for_tests(replacement)
+        .await;
     cache.warm_up([snapshot]).await;
     assert_eq!(
         reader.resolve_device_contact_hash(hash).await.as_deref(),
         Some(replacement)
+    );
+    assert_eq!(
+        cache.recovered_device_phone(replacement).await.as_deref(),
+        Some(PHONE)
     );
 }
 

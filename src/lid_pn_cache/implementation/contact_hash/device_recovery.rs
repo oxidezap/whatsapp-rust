@@ -18,9 +18,13 @@ impl LidPnCache {
         _guard: &LidPnMutationGuard<'_>,
     ) {
         let row = Arc::new(CachedMapping::new(entry.clone(), 0, None, None));
+        self.index_recovered_pair(&row).await;
+    }
+
+    pub(super) async fn index_recovered_pair(&self, row: &Arc<CachedMapping>) {
         self.remember_device_route(row.lid_hash_key(), DeviceRoute::Phone(row.clone()))
             .await;
-        self.remember_hydrated_phone(&row).await;
+        self.remember_hydrated_phone(row).await;
     }
 
     /// Only invalidate in-flight device reads. A hash hit cannot authorize routing.
@@ -56,16 +60,19 @@ impl LidPnCache {
         self.store_phone_hint(key, phone).await;
     }
 
-    pub(super) async fn store_phone_hint(&self, key: u32, phone: Arc<str>) {
-        let phones = Arc::clone(
+    pub(super) fn phone_hints(&self) -> Arc<super::super::Cache<u32, Arc<str>>> {
+        Arc::clone(
             self.mapping_aux
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .get_or_insert_default()
                 .unresolved_device_phones
                 .get_or_insert_with(|| Arc::new(self.contact_hash_to_lid.empty_sibling())),
-        );
-        phones.insert(key, phone).await;
+        )
+    }
+
+    pub(super) async fn store_phone_hint(&self, key: u32, phone: Arc<str>) {
+        self.phone_hints().insert(key, phone).await;
     }
 
     pub(in super::super) fn unresolved_device_phones(
@@ -118,6 +125,72 @@ impl LidPnCache {
 mod tests {
     use super::*;
     use wacore::crypto::contact_notification_hash;
+
+    #[tokio::test]
+    async fn device_hits_wait_for_a_writer_on_plain_and_bounded_tables() {
+        use crate::cache_config::CacheEntryConfig;
+
+        let phone = "12025550104";
+        let hash = contact_notification_hash(phone);
+        for capacity in [u64::MAX, 8] {
+            let cache = LidPnCache::with_config(&CacheEntryConfig::new(None, capacity), None);
+            for lid in ["100000000000104", "100000000000105"] {
+                let entry = LidPnEntry::with_timestamp(
+                    lid,
+                    phone,
+                    5,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                );
+                let guard = cache.lock_mutation().await;
+                cache.index_device_pair(&entry, &guard).await;
+                let writer = cache.contact_hash_to_lid.hold_write_for_test().await;
+                let mut read = std::pin::pin!(cache.device_hash_target(hash));
+                assert!(futures::poll!(read.as_mut()).is_pending());
+                drop(writer);
+                assert!(
+                    matches!(read.await, Some(DeviceHashTarget::Lid(found)) if found.as_ref() == lid)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_forget_cannot_erase_a_colliding_replacement() {
+        let cache = LidPnCache::new();
+        let old = LidPnEntry::with_timestamp(
+            "100000000000104",
+            "12025550104",
+            5,
+            crate::lid_pn_cache::LearningSource::Usync,
+        );
+        let guard = cache.lock_mutation().await;
+        cache.index_device_pair(&old, &guard).await;
+        cache
+            .remember_unresolved_phone("12025550105".into(), &guard)
+            .await;
+        let hash = contact_notification_hash(&old.phone_number);
+        let key = pack_contact_hash(hash);
+        let existing = cache.contact_hash_to_lid.get(&key).await.unwrap();
+        let Some(DeviceRoute::Phone(row)) = existing.device() else {
+            panic!("expected phone")
+        };
+        let hints = cache.unresolved_device_phones().unwrap();
+        let held = hints.hold_read_for_test().await;
+        let mut forget = std::pin::pin!(cache.invalidate_moved_phone(row));
+        assert!(futures::poll!(forget.as_mut()).is_pending());
+        let replacement: Arc<str> = "100000000000105".into();
+        cache.remember_contact_hash(key, &replacement, None).await;
+        drop(held);
+        forget.await;
+        assert_eq!(
+            cache.lid_for_contact_hash(hash).await.as_ref(),
+            Some(&replacement)
+        );
+        assert!(
+            matches!(cache.picture_hash_match(hash).await, PictureHashMatch::Candidate(binding) if binding.lid == replacement)
+        );
+        assert!(hints.get(&key).await.is_none());
+    }
 
     #[tokio::test]
     async fn moving_a_phone_never_exposes_a_gap_before_its_hint() {
@@ -259,6 +332,32 @@ mod tests {
             bytes.push(stats.bytes);
         }
         assert_eq!(bytes[1] - bytes[0], 5);
+    }
+
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn device_hits_renew_idle_routes_and_reject_expired_entries() {
+        use crate::cache_config::CacheEntryConfig;
+        use std::time::Duration;
+        use wacore::time::{Instant, VirtualClock};
+
+        let idle = Duration::from_secs(30);
+        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let mut cache = LidPnCache::with_config(&CacheEntryConfig::new(Some(idle), u64::MAX), None);
+        cache.contact_hash_to_lid = cache.contact_hash_to_lid.with_clock(Some(clock.clone()));
+        let lid: Arc<str> = "100000000000104".into();
+        let hash = contact_notification_hash(&lid);
+        cache
+            .remember_device_hash(pack_contact_hash(hash), &lid)
+            .await;
+        for _ in 0..3 {
+            clock.advance(idle / 2).unwrap();
+            assert!(
+                matches!(cache.device_hash_target(hash).await, Some(DeviceHashTarget::Lid(found)) if found == lid)
+            );
+        }
+        clock.advance(idle).unwrap();
+        assert!(cache.device_hash_target(hash).await.is_none());
     }
 
     #[cfg(feature = "instance-clock")]
