@@ -219,6 +219,42 @@ device_upsert! {
     server_client_expiration: Option<&'a str> => Nullable<Text>,
 }
 
+// Diesel scans column names from the start for each named field. Keep the
+// positional decoder, SQL types and SELECT list in the same order by construction.
+macro_rules! device_projection {
+    ($($field:ident: $rust:ty => $sql:ty,)+) => {
+        pub(crate) struct DeviceRow {
+            $(pub $field: $rust,)+
+            pub mobile_session_binding: crate::bounded_mobile_binding::GuardedMobileBinding,
+        }
+
+        impl diesel::QueryableByName<Sqlite> for DeviceRow {
+            fn build<'a>(row: &impl diesel::row::NamedRow<'a, Sqlite>) -> diesel::deserialize::Result<Self> {
+                let mut index = 0usize;
+                $(
+                    let $field = row.get_value::<$sql, $rust, _>(index)?;
+                    index += 1;
+                )+
+                Ok(Self {
+                    $($field,)+
+                    mobile_session_binding: row.get_value::<Nullable<Binary>, _, _>(index)?,
+                })
+            }
+        }
+
+        impl QueryFragment<Sqlite> for LoadDevice {
+            fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+                out.push_sql(concat!("SELECT ", $(stringify!($field), ", ",)+));
+                crate::bounded_mobile_binding::GuardedMobileBindingExpression.walk_ast(out.reborrow())?;
+                out.push_sql(" FROM device WHERE id = ");
+                out.push_bind_param::<Integer, _>(&self.id)?;
+                out.push_sql(" LIMIT 1");
+                Ok(())
+            }
+        }
+    };
+}
+
 #[derive(QueryId)]
 pub(crate) struct LoadDevice {
     pub id: i32,
@@ -230,22 +266,35 @@ impl Query for LoadDevice {
 
 impl<Conn> RunQueryDsl<Conn> for LoadDevice {}
 
-impl QueryFragment<Sqlite> for LoadDevice {
-    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
-        out.push_sql(concat!(
-            "SELECT id, lid, pn, registration_id, noise_key, ",
-            "identity_key, signed_pre_key, signed_pre_key_id, signed_pre_key_signature, adv_secret_key, ",
-            "account, push_name, app_version_primary, app_version_secondary, app_version_tertiary, ",
-            "app_version_last_fetched_ms, edge_routing_info, props_hash, next_pre_key_id, nct_salt, ",
-            "server_has_prekeys, server_cert_chain, login_counter, first_unupload_pre_key_id, lid_migrated, ",
-            "last_signed_pre_key_rotation_ms, read_receipts_disabled, server_client_expiration, status_privacy, ",
-        ));
-        crate::bounded_mobile_binding::GuardedMobileBindingExpression.walk_ast(out.reborrow())?;
-        out.push_sql(" AS mobile_session_binding FROM device WHERE id = ");
-        out.push_bind_param::<Integer, _>(&self.id)?;
-        out.push_sql(" LIMIT 1");
-        Ok(())
-    }
+device_projection! {
+    lid: String => Text,
+    pn: String => Text,
+    registration_id: i32 => Integer,
+    noise_key: Vec<u8> => Binary,
+    identity_key: Vec<u8> => Binary,
+    signed_pre_key: Vec<u8> => Binary,
+    signed_pre_key_id: i32 => Integer,
+    signed_pre_key_signature: Vec<u8> => Binary,
+    adv_secret_key: Vec<u8> => Binary,
+    account: Option<Vec<u8>> => Nullable<Binary>,
+    push_name: String => Text,
+    app_version_primary: i32 => Integer,
+    app_version_secondary: i32 => Integer,
+    app_version_tertiary: i64 => BigInt,
+    app_version_last_fetched_ms: i64 => BigInt,
+    edge_routing_info: Option<Vec<u8>> => Nullable<Binary>,
+    props_hash: Option<String> => Nullable<Text>,
+    next_pre_key_id: i32 => Integer,
+    nct_salt: Option<Vec<u8>> => Nullable<Binary>,
+    server_has_prekeys: bool => Bool,
+    server_cert_chain: Option<Vec<u8>> => Nullable<Binary>,
+    login_counter: i32 => Integer,
+    first_unupload_pre_key_id: i32 => Integer,
+    lid_migrated: bool => Bool,
+    last_signed_pre_key_rotation_ms: i64 => BigInt,
+    read_receipts_disabled: bool => Bool,
+    server_client_expiration: Option<String> => Nullable<Text>,
+    status_privacy: Option<Vec<u8>> => Nullable<Binary>,
 }
 
 pub(crate) struct InsertMissingPendingId<const TIMED: bool>;
