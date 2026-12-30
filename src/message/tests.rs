@@ -17477,48 +17477,48 @@ async fn failing_msmsg_with_custom_sibling_does_not_emit_bot_placeholder() {
     assert!(bot_placeholders(&collector).is_empty());
 }
 
-/// A bot reply that cannot be opened keeps the hide its `<enc>` asked for.
+/// A bot reply that cannot be opened keeps the hide its `<enc>` or `<meta>` asked for.
 #[tokio::test]
 async fn msmsg_without_stored_secret_keeps_hide_mode() {
-    let (client, transport) = capturing_client("msmsg_nosecret_hide").await;
-    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
-    client.subscribe_handler(collector.clone()).detach();
+    for (bot_reply_id, hide_on_meta) in [("BOT_HIDE_ENC", false), ("BOT_HIDE_META", true)] {
+        let (client, transport) = capturing_client(bot_reply_id).await;
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
 
-    let bot_reply_id = "BOT_REPLY_NS_HIDE";
-    let our_pn = "5511000000001@s.whatsapp.net";
-    let ms_msg_proto = encode_message_secret_message(&[0u8; 12], &[0u8; 32]);
-    let node = NodeBuilder::new("message")
-        .attr("from", "867051314767696@bot")
-        .attr("id", bot_reply_id)
-        .attr("type", "text")
-        .children([
-            NodeBuilder::new("meta")
-                .attr("target_id", "OUTBOUND_NS_HIDE")
-                .attr("target_sender_jid", our_pn)
-                .build(),
-            NodeBuilder::new("enc")
-                .attr("type", "msmsg")
-                .attr("v", "2")
-                .attr("decrypt-fail", "hide")
-                .bytes(ms_msg_proto)
-                .build(),
-        ])
-        .build();
-    client
-        .clone()
-        .handle_incoming_message(node_to_arc(node))
-        .await;
+        let mut meta = NodeBuilder::new("meta")
+            .attr("target_id", "OUTBOUND_NS_HIDE")
+            .attr("target_sender_jid", "5511000000001@s.whatsapp.net");
+        let mut enc = NodeBuilder::new("enc")
+            .attr("type", "msmsg")
+            .attr("v", "2")
+            .bytes(encode_message_secret_message(&[0u8; 12], &[0u8; 32]));
+        if hide_on_meta {
+            meta = meta.attr("decrypt-fail", "hide");
+        } else {
+            enc = enc.attr("decrypt-fail", "hide");
+        }
+        let node = NodeBuilder::new("message")
+            .attr("from", "867051314767696@bot")
+            .attr("id", bot_reply_id)
+            .attr("type", "text")
+            .children([meta.build(), enc.build()])
+            .build();
+        client
+            .clone()
+            .handle_incoming_message(node_to_arc(node))
+            .await;
 
-    assert_eq!(message_nack_code(&transport, bot_reply_id).await, Some(495));
-    assert_eq!(
-        bot_placeholders(&collector),
-        [(
-            bot_reply_id.to_owned(),
-            false,
-            crate::types::events::UnavailableType::Bot,
-            DecryptFailMode::Hide,
-        )]
-    );
+        assert_eq!(message_nack_code(&transport, bot_reply_id).await, Some(495));
+        assert_eq!(
+            bot_placeholders(&collector),
+            [(
+                bot_reply_id.to_owned(),
+                false,
+                crate::types::events::UnavailableType::Bot,
+                DecryptFailMode::Hide,
+            )]
+        );
+    }
 }
 
 /// Tampered ciphertext → GCM tag fails → nack 495.

@@ -940,7 +940,7 @@ impl Client {
         let mut group_payloads = Vec::new();
         let mut bot_payloads = Vec::new();
         let mut max_sender_retry_count = 0;
-        let mut has_hide_fail = false;
+        let mut has_hide_fail = wacore::message_processing::meta_hides_decrypt_failure(nr);
         let mut had_unknown_enc = false;
         let mut had_custom_handler = false;
 

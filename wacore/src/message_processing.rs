@@ -5,7 +5,7 @@
 //! runtime (Tokio, bridge, etc.) without side effects.
 
 use crate::types::events::DecryptFailMode;
-use wacore_binary::Node;
+use wacore_binary::{Node, NodeRef};
 use waproto::whatsapp as wa;
 
 // ---------------------------------------------------------------------------
@@ -94,6 +94,18 @@ pub struct CategorizedEncNodes<'a> {
     /// True if skmsg appeared before pkmsg/msg in a multi-enc message
     /// (protocol violation — SKDM won't have been processed yet).
     pub has_ordering_violation: bool,
+}
+
+/// Whether the stanza's `<meta>` asks for decrypt failures to be hidden.
+///
+/// The delivery schema accepts the marker there as well as on an `<enc>`
+/// (`WASmaxInMessageDeliverMetaHideDecryptionPlaceholderMixin`), and on `<meta>`
+/// it speaks for every `<enc>` of the stanza.
+pub fn meta_hides_decrypt_failure(stanza: &NodeRef<'_>) -> bool {
+    stanza
+        .get_optional_child("meta")
+        .and_then(|meta| meta.get_attr("decrypt-fail"))
+        .is_some_and(|mode| *mode == "hide")
 }
 
 /// Categorize the `<enc>` child nodes of a message stanza into session (1:1)
