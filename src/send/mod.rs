@@ -7581,16 +7581,34 @@ impl Client {
     }
 
     async fn dm_signal_addressing(&self, encryption: Vec<Jid>) -> wacore::send::DmSignalAddressing {
-        let keys = self
+        // Stamp the generation before expanding: a mapping learned during
+        // the expansion bumps it, and the guard fast path then refuses the
+        // stored expansion instead of trusting a partially fresh one.
+        let generation = self.lid_pn_cache.mutation_generation();
+        let (keys, anchors) = self
             .selected_lock_keys_and_anchors(encryption.clone())
-            .await
-            .0;
-        wacore::send::DmSignalAddressing::new(encryption, keys)
+            .await;
+        wacore::send::DmSignalAddressing::with_lock_anchors(encryption, keys, anchors, generation)
     }
 
-    /// Guards for memoized DM addressing, re-expanding alias primaries
-    /// live so a later-learned mapping fences its PN slot.
+    /// Guards for memoized DM addressing. Reuses the stored lock expansion
+    /// while the mapping generation is unchanged, since no learned mapping
+    /// can have widened the alias set since; otherwise re-expands live so a
+    /// later-learned mapping fences its PN slot.
     async fn dm_session_guards(&self, addressing: &wacore::send::DmSignalAddressing) -> DmGuards {
+        let stored_generation = addressing.lock_generation();
+        if stored_generation.is_multiple_of(2)
+            && self.lid_pn_cache.mutation_generation() == stored_generation
+        {
+            let guards = self.session_guards_for(addressing.lock_keys()).await;
+            if self.lid_pn_cache.mutation_generation() == stored_generation {
+                let bound = wacore::client::context::SessionLockGuard::with_anchors(
+                    addressing.anchors().to_vec(),
+                );
+                return (guards, bound);
+            }
+            drop(guards);
+        }
         self.lock_selected_addresses(addressing.encryption(), addressing.lock_keys())
             .await
     }
