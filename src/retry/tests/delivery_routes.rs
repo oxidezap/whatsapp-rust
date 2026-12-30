@@ -74,6 +74,51 @@ async fn cold_group_audience_repairs_only_the_listed_device_without_a_resend() {
 }
 
 #[tokio::test]
+async fn cold_group_repair_checks_the_registration_before_marking_keyless_devices() {
+    let client = retry_repair_client("cold_registration").await;
+    let group = Jid::group("120363000000000105");
+    let peer = Jid::lid("100000000000125");
+    let addr = peer.to_protocol_address();
+    let backend = client.persistence_manager.backend();
+    backend
+        .put_session(
+            addr.as_str(),
+            &valid_serialized_session(4242, vec![0xAA; 32]),
+        )
+        .await
+        .unwrap();
+    for (id, reg, keep) in [("SAME-REG", 4242u32, true), ("NEW-REG", 4243, false)] {
+        assert!(
+            client
+                .store_group_audience_record(
+                    &group,
+                    id,
+                    &waproto::codec::message_to_vec(&hello()),
+                    std::slice::from_ref(&peer),
+                )
+                .await
+        );
+        let registration = NodeBuilder::new("registration")
+            .bytes(reg.to_be_bytes().to_vec())
+            .build();
+        drive_retry(&client, &group, Some(&peer), id, "2", false, [registration])
+            .await
+            .unwrap();
+        assert_eq!(has_session(&client, &peer).await, keep);
+        assert!(
+            !backend
+                .has_same_base_key(addr.as_str(), id, &[0xAA; 32])
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            backend.get_session(addr.as_str()).await.unwrap().is_some(),
+            keep
+        );
+    }
+}
+
+#[tokio::test]
 async fn cold_group_audience_rejects_unlisted_devices_and_bad_bundles() {
     for listed in [false, true] {
         let client = retry_repair_client("cold_unverified_retry").await;

@@ -3650,21 +3650,40 @@ impl Client {
                         .connection_generation
                         .load(std::sync::atomic::Ordering::Acquire)
                         == generation
-                    && self
-                        .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
-                        .await
-                        .is_some()
-                    && !rotated_sender_key
                 {
-                    self.mark_requester_for_fresh_skdm(&info, &resolved_jid, None)
+                    if keys_node_present
+                        && self
+                            .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
+                            .await
+                            .is_none()
+                    {
+                        return Ok(());
+                    }
+                    if !keys_node_present && nr.get_optional_child("registration").is_some() {
+                        self.reconcile_retry_session(
+                            &resolved_jid,
+                            None,
+                            nr,
+                            RetrySessionPolicy::Classic,
+                        )
                         .await;
+                    }
+                    if !rotated_sender_key {
+                        self.mark_requester_for_fresh_skdm(&info, &resolved_jid, None)
+                            .await;
+                    }
                 }
                 return Ok(());
             }
         };
 
-        self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr, session_policy)
-            .await;
+        self.reconcile_retry_session(
+            &resolved_jid,
+            Some((&message_id, retry_count)),
+            nr,
+            session_policy,
+        )
+        .await;
 
         // A keyless retry can also retire a ratchet that silently fell out
         // of sync without a registration mismatch or base-key collision.
@@ -4780,25 +4799,14 @@ impl Client {
     ///   3. retry == 2 → save current base key, return (no delete)
     ///   4. retry > 2 AND same base key → delete session (force re-establish)
     ///
-    /// Steps 2-4 live here. Every one of them either deletes a session or writes
-    /// a row keyed by the message id, and both are only undone by the resend the
-    /// lookup gates: a deleted session is rebuilt by the pairwise
-    /// `ensure_e2e_sessions_resolved` call in `retransmit_message_prepared` (the
-    /// status route rebuilds it inside `prepare_group_stanza` under
-    /// `SenderKeyDistributionPolicy::Required`), and a saved base key is cleared
-    /// only by a later retry for the same id. So this stays behind the lookup for
-    /// every route, and a retry naming a message we no longer hold changes nothing.
-    ///
-    /// Unlike the previous DM-only path, this does NOT unconditionally delete
-    /// the session on every retry — WA Web preserves it on retry==1 and on
-    /// retry>2 when the base key already changed (session was regenerated
-    /// legitimately).
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.retry.reconcile_session", level = "debug", skip_all, fields(peer = %resolved_jid.observe(), retry = retry_count)))]
+    /// A listed device with no current roster can report a new registration.
+    /// Its next ordinary send needs a fresh session, but only an authorized
+    /// resend can save or consume a base key for this message.
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.retry.reconcile_session", level = "debug", skip_all, fields(peer = %resolved_jid.observe(), retry = resend.map(|(_, count)| count))))]
     async fn reconcile_retry_session(
         &self,
         resolved_jid: &Jid,
-        message_id: &str,
-        retry_count: u8,
+        resend: Option<(&str, u8)>,
         node: &NodeRef<'_>,
         policy: RetrySessionPolicy,
     ) {
@@ -4849,8 +4857,7 @@ impl Client {
                 &signal_address,
                 selected_address,
                 pq_address.as_ref(),
-                message_id,
-                retry_count,
+                resend,
                 node,
             )
             .await
@@ -4871,8 +4878,7 @@ impl Client {
         signal_address: &wacore::libsignal::protocol::ProtocolAddress,
         selected_address: &wacore::libsignal::protocol::ProtocolAddress,
         pq_address: Option<&wacore::libsignal::protocol::ProtocolAddress>,
-        message_id: &str,
-        retry_count: u8,
+        resend: Option<(&str, u8)>,
         node: &NodeRef<'_>,
     ) -> Option<&'static str> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
@@ -4911,8 +4917,7 @@ impl Client {
             }
         }
 
-        // 3-4. Base-key collision logic (WA Web L66-80). Applied to ALL chat
-        //      types now — previously only ran in the DM branch.
+        let (message_id, retry_count) = resend?;
         let session = self
             .signal_cache
             .peek_session(selected_address, &*device_snapshot.backend)
@@ -11616,8 +11621,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-RETRY-1",
-                1,
+                Some(("MSG-RETRY-1", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -11668,8 +11672,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-REGID",
-                1,
+                Some(("MSG-REGID", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -11708,8 +11711,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-REGID",
-                1,
+                Some(("MSG-REGID", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -11739,8 +11741,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-NOSESS",
-                1,
+                Some(("MSG-NOSESS", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -11769,8 +11770,7 @@ pub(crate) mod tests {
         client
             .reconcile_retry_session(
                 &resolved_jid,
-                "MSG-GRP-1",
-                1,
+                Some(("MSG-GRP-1", 1)),
                 &node_ref,
                 RetrySessionPolicy::AllowPq,
             )
@@ -14334,8 +14334,7 @@ pub(crate) mod tests {
                 client
                     .reconcile_retry_session(
                         &peer,
-                        "RECONCILELOCK001",
-                        1,
+                        Some(("RECONCILELOCK001", 1)),
                         &node.as_node_ref(),
                         RetrySessionPolicy::AllowPq,
                     )
