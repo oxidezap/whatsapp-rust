@@ -144,19 +144,25 @@ impl Client {
         );
     }
 
-    /// [`Self::report_enc_decrypt_failure`] with the payload at hand, so that an
-    /// `skmsg` names the chain it was encrypted under. The header is parsed only
-    /// past the forwarding gate.
-    pub(crate) fn report_payload_decrypt_failure(
+    pub(super) fn report_payload_decrypt_failure(
         &self,
         info: &Arc<MessageInfo>,
         payload: &EncPayload,
         reason: EncDecryptFailureReason,
-        fails_receipt: bool,
     ) {
-        if fails_receipt && self.inbound_journal_enabled() {
+        if self.inbound_journal_enabled() {
             self.inbound_commit_batch.live_retention.fail_receipt(info);
         }
+        self.emit_payload_decrypt_failure(info, payload, reason);
+    }
+
+    /// Expired status slots still emit diagnostics but leave sibling receipts intact.
+    pub(super) fn emit_payload_decrypt_failure(
+        &self,
+        info: &Arc<MessageInfo>,
+        payload: &EncPayload,
+        reason: EncDecryptFailureReason,
+    ) {
         if !self.enc_decrypt_failed_forwarding_enabled() {
             return;
         }
@@ -174,8 +180,7 @@ impl Client {
         );
     }
 
-    /// Report without failing the shared receipt scope: classification has no
-    /// scope yet, and terminal expired slots must not block durable siblings.
+    /// Classification has no shared receipt scope yet.
     /// The wire type may be unknown or absent. Copy only past the forwarding
     /// gate, so an unheld lease still costs one atomic load.
     pub(crate) fn report_raw_enc_decrypt_failure(

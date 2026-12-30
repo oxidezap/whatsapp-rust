@@ -3608,20 +3608,16 @@ pub struct EncDecryptFailed {
     pub enc_type: Option<Cow<'static, str>>,
     /// Where the client stopped.
     pub reason: EncDecryptFailureReason,
-    /// The chain an `skmsg` was encrypted under, read from its plaintext header.
-    ///
-    /// `None` for every other type and for a body whose header does not parse.
-    /// It tells a sender whose distribution message was lost once (the same
-    /// `key_id` with a growing `iteration`) from one that keeps starting chains
-    /// this device is never given (a `key_id` that keeps changing).
+    /// Unverified chain and counter from a parseable `skmsg` header.
+    /// Other payloads and malformed headers have no position.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sender_key: Option<SenderKeyPosition>,
 }
 
-/// Which sender key, and how far along it, an `skmsg` names for itself.
+/// The sender key and message counter claimed by an `skmsg`.
 ///
-/// The header is outside the ciphertext, and on most failures nothing verified
-/// it: there was no key to check its signature against.
+/// A missing sender key prevents signature verification. Use these values
+/// for diagnostics only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct SenderKeyPosition {

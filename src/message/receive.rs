@@ -1179,7 +1179,7 @@ impl Client {
             } else {
                 EncDecryptFailureReason::NotAttempted
             };
-            self.report_payload_decrypt_failure(info, payload, reason, true);
+            self.report_payload_decrypt_failure(info, payload, reason);
         }
     }
 
@@ -1708,7 +1708,6 @@ impl Client {
                         &info,
                         payload,
                         EncDecryptFailureReason::NotAttempted,
-                        true,
                     );
                 }
                 // Only show warning if session messages actually FAILED (not duplicates)
@@ -3156,7 +3155,6 @@ impl Client {
                     info,
                     payload,
                     EncDecryptFailureReason::NotAttempted,
-                    true,
                 );
             }
             return Ok(GroupBatchOutcome {
@@ -3280,7 +3278,6 @@ impl Client {
                                 info,
                                 payload,
                                 EncDecryptFailureReason::PlaintextUnusable,
-                                true,
                             );
                         }
                     }
@@ -3306,11 +3303,10 @@ impl Client {
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
                         // Expiry deliberately ends recovery for this slot, but
                         // cannot poison a useful sibling's durable receipt.
-                        self.report_payload_decrypt_failure(
+                        self.emit_payload_decrypt_failure(
                             info,
                             payload,
                             EncDecryptFailureReason::NoSenderKey,
-                            false,
                         );
                         log::debug!(
                             "[msg:{}] Skipping retry for expired status from {}",
@@ -3328,7 +3324,6 @@ impl Client {
                         info,
                         payload,
                         EncDecryptFailureReason::NoSenderKey,
-                        true,
                     );
 
                     let sync_binding = self.device_sync_account_and_revision();
@@ -3383,7 +3378,7 @@ impl Client {
                         reason => reason,
                     };
                     if info.is_expired_status_with(|| self.runtime.wall_time_utc()) {
-                        self.report_payload_decrypt_failure(info, payload, reason, false);
+                        self.emit_payload_decrypt_failure(info, payload, reason);
                         log::debug!(
                             "[msg:{}] Ignoring decrypt error for expired status from {}: {:?}",
                             ObservedId::new(info.id.as_str()),
@@ -3394,7 +3389,7 @@ impl Client {
                     }
                     skdm_only = false;
                     expired_only = false;
-                    self.report_payload_decrypt_failure(info, payload, reason, true);
+                    self.report_payload_decrypt_failure(info, payload, reason);
 
                     // Recoverable sender-key desync: retry receipt (prompts an SKDM
                     // resend), not a 500 NACK that would drop the message permanently.

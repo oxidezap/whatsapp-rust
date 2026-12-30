@@ -2281,6 +2281,7 @@ async fn ignored_expired_group_failure_preserves_skdm_only_status_response() {
             for failure_first in [false, true] {
                 for missing_key in [false, true] {
                     let (client, transport) = capturing_client("expired_skdm_group_sibling").await;
+                    let (recorder, _leases) = watch_enc_outcomes(&client);
                     if journal {
                         client
                             .inbound_durability_hook
@@ -2334,6 +2335,12 @@ async fn ignored_expired_group_failure_preserves_skdm_only_status_response() {
                     )
                     .await;
                     crate::test_utils::wait_for_outbound_tasks(&client).await;
+                    {
+                        let failures = recorder.failures.lock().unwrap();
+                        assert_eq!(failures.len(), 1);
+                        assert_eq!(failures[0].enc_index, usize::from(!failure_first));
+                        assert_eq!(failures[0].sender_key.is_some(), missing_key);
+                    }
                     let frames = transport.sent();
                     assert_eq!(
                         frames.len(),
@@ -21106,9 +21113,12 @@ async fn a_skmsg_skipped_after_a_session_failure_reports_not_attempted() {
         ],
         "the skmsg is never decrypted, and saying so is the point",
     );
-    let [session, skipped] = [0, 1].map(|at| recorder.failures.lock().unwrap()[at].sender_key);
-    assert!(session.is_none());
-    assert_eq!(skipped.map(|chain| chain.key_id), Some(7));
+    {
+        let failures = recorder.failures.lock().unwrap();
+        assert!(failures[0].sender_key.is_none());
+        let chain = failures[1].sender_key.unwrap();
+        assert_eq!((chain.key_id, chain.iteration), (7, 2));
+    }
     crate::test_utils::wait_for_outbound_tasks(&client).await;
 }
 
@@ -21584,7 +21594,7 @@ async fn a_stanza_abandoned_by_a_teardown_reports_what_it_never_tried() {
                 info,
                 sender_encryption_jid: sender.clone(),
                 session_payloads: vec![enc_payload_at("msg", vec![1u8; 40], 1)],
-                group_payloads: vec![enc_payload_at("skmsg", vec![2u8; 40], 2)],
+                group_payloads: vec![enc_payload_at("skmsg", skmsg_on_chain_7(), 2)],
                 bot_payloads: vec![],
                 had_custom_handler: false,
                 max_sender_retry_count: 0,
@@ -21611,6 +21621,8 @@ async fn a_stanza_abandoned_by_a_teardown_reports_what_it_never_tried() {
         ],
         "every queued index is reported as never tried, none is decrypted",
     );
+    let position = recorder.failures.lock().unwrap()[1].sender_key.unwrap();
+    assert_eq!((position.key_id, position.iteration), (7, 2));
     assert!(
         recorder.decrypted().is_empty(),
         "the teardown bailed before any decrypt could run",
