@@ -76,6 +76,28 @@ fn neteq_delayed_packet_from_retired_source_cannot_restart_playout() {
 }
 
 #[test]
+fn neteq_handover_follows_the_latest_packet_duration() {
+    let frames = mlow_tone_frames(3);
+    let mut long = vec![0x82 | (frames[0][0] & 0x39), 2, frames[0].len() as u8];
+    long.extend_from_slice(&frames[0]);
+    long.extend_from_slice(&frames[1]);
+    let mut eng = allocated_engine();
+    eng.enable_neteq();
+    neteq_packet(&mut eng, 0, 1, 0, 0, 120, &frames[0]);
+    neteq_packet(&mut eng, 20, 2, 0, 960, 120, &long);
+    neteq_packet(&mut eng, 100, 1, 1, 960, 120, &frames[1]);
+    assert_eq!(eng.media_stats().neteq_resets, 1);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 9);
+    neteq_packet(&mut eng, 140, 2, 1, 1920, 120, &frames[2]);
+    assert_eq!(eng.media_stats().neteq_resets, 1);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 12);
+    eng.handle_input(140, Input::Timeout);
+    neteq_packet(&mut eng, 205, 1, 2, 1920, 120, &frames[2]);
+    assert_eq!(eng.media_stats().neteq_resets, 2);
+    assert_eq!(eng.media_stats().audio_frames_decoded, 15);
+}
+
+#[test]
 fn neteq_resumes_an_advancing_source_across_sequence_wrap() {
     let frame = &mlow_tone_frames(1)[0];
     let mut eng = allocated_engine();

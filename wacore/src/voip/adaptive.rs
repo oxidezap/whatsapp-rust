@@ -35,6 +35,7 @@ pub(super) struct Receiver {
 struct Source {
     ssrc: u32,
     sequence: u16,
+    duration_ms: u8,
 }
 
 impl Source {
@@ -113,8 +114,10 @@ impl Receiver {
         if let Some((previous, switched)) = self.retired
             && previous.ssrc == header.ssrc
             && now.saturating_sub(switched) < IDLE_MS
+            && let Some(active) = self.source
             && (!previous.advances(header.sequence_number)
-                || (!header.marker && now.saturating_sub(self.last_ms) < START_MS))
+                || (!header.marker
+                    && now.saturating_sub(self.last_ms) < u64::from(active.duration_ms)))
         {
             self.count_drop(stats);
             return true;
@@ -159,9 +162,9 @@ impl Receiver {
             return;
         }
         self.clock.set_time_us(micros(now));
+        let incoming_ms = samples.len().div_ceil(16);
         let newer = (header.timestamp.wrapping_sub(self.newest_ts) as i32) > 0;
         if let Some(first) = self.first_ms {
-            let incoming_ms = samples.len().div_ceil(16);
             let before = self.depth_ms();
             if self.changes_source(header.ssrc)
                 || self.stalled(now, first)
@@ -215,21 +218,25 @@ impl Receiver {
         if self.first_ms.is_none() || newer {
             self.newest_ts = header.timestamp;
         }
-        let source = Source {
-            ssrc: header.ssrc,
-            sequence: header.sequence_number,
-        };
-        match self.source {
-            Some(previous) if previous.ssrc != header.ssrc => {
-                self.retired =
-                    (now.saturating_sub(self.last_ms) <= IDLE_MS).then_some((previous, now));
-                self.source = Some(source);
-            }
-            Some(current) if !current.advances(source.sequence) && self.first_ms.is_some() => {}
-            _ => self.source = Some(source),
+        if let Some(previous) = self.source
+            && previous.ssrc != header.ssrc
+        {
+            self.retired = (now.saturating_sub(self.last_ms) <= IDLE_MS).then_some((previous, now));
+        }
+        // A reordered packet can fill a gap but cannot set the next arrival deadline.
+        if self.first_ms.is_none()
+            || self
+                .source
+                .is_none_or(|current| current.advances(header.sequence_number))
+        {
+            self.source = Some(Source {
+                ssrc: header.ssrc,
+                sequence: header.sequence_number,
+                duration_ms: incoming_ms as u8,
+            });
+            self.last_ms = now;
         }
         self.first_ms.get_or_insert(now);
-        self.last_ms = now;
         self.publish(stats);
     }
 
@@ -314,6 +321,25 @@ mod tests {
         assert_eq!(stats.neteq_buffer_ms, 0);
         rx.insert(1220, header(25), [1000; 960].into_iter(), &mut stats);
         assert!(rx.render(1280, &mut stats).iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn reordered_packets_do_not_replace_the_active_source_cadence() {
+        let mut rx = Receiver::new().unwrap();
+        let mut stats = CallMediaStats::default();
+        rx.insert(0, header(0), [1000; 960].into_iter(), &mut stats);
+        let other = |i| RtpHeader {
+            ssrc: 2,
+            ..header(i)
+        };
+        rx.insert(20, other(2), [1000; 1920].into_iter(), &mut stats);
+        rx.insert(30, other(1), [1000; 320].into_iter(), &mut stats);
+        assert!(rx.reject_retired(139, header(1), &mut stats));
+        assert!(!rx.reject_retired(140, header(1), &mut stats));
+        rx.insert(140, other(4), [1000; 320].into_iter(), &mut stats);
+        assert!(rx.reject_retired(159, header(1), &mut stats));
+        assert!(!rx.reject_retired(160, header(1), &mut stats));
+        assert!(rx.reject_retired(161, header(0), &mut stats));
     }
 
     #[test]
