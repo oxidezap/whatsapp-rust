@@ -11,6 +11,7 @@ enum PhoneLookup<'a> {
 
 enum DeviceUpdate<'a> {
     Bind(DeviceRoute),
+    RecoveredLid(&'a Arc<CachedMapping>),
     ReverseLid(&'a CachedMapping),
     Publish(&'a Arc<CachedMapping>),
 }
@@ -327,6 +328,10 @@ impl LidPnCache {
         }
     }
 
+    pub(super) fn index_recovered_lid(&self, row: &Arc<CachedMapping>) -> impl Future<Output = ()> {
+        self.update_device_route(row.lid_hash_key(), DeviceUpdate::RecoveredLid(row))
+    }
+
     pub(super) fn remember_mapped_lid(&self, row: &CachedMapping) -> impl Future<Output = ()> {
         self.update_device_route(row.lid_hash_key(), DeviceUpdate::ReverseLid(row))
     }
@@ -354,14 +359,19 @@ impl LidPnCache {
                 DeviceRoute::Lid(row.lid.clone())
             }
             DeviceUpdate::Bind(DeviceRoute::Lid(_)) if current.is_some() => return,
-            // A recovered pair's reverse index is only invalidation metadata.
-            // A phone already routed under its own hash owns that slot.
-            DeviceUpdate::Bind(DeviceRoute::Phone(row))
-                if matches!(current, Some(DeviceRoute::Phone(active))
-                    if !active.is_retired_phone_observation()
-                        && active.phone_hash_key() == key && row.phone_hash_key() != key) =>
-            {
-                return;
+            DeviceUpdate::RecoveredLid(row) => {
+                // Backfill can enrich the same LID, but cannot redirect another
+                // contact or replace a phone indexed under its own hash.
+                if current.is_some_and(|route| match route {
+                    DeviceRoute::Lid(lid) => *lid != row.lid,
+                    DeviceRoute::Phone(active) => {
+                        !active.is_retired_phone_observation()
+                            && (active.lid != row.lid || active.phone_hash_key() == key)
+                    }
+                }) {
+                    return;
+                }
+                DeviceRoute::Phone(row.clone())
             }
             DeviceUpdate::Bind(DeviceRoute::Phone(row))
                 if row.is_retired_phone_observation()

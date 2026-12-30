@@ -26,11 +26,6 @@ impl LidPnCache {
         self.remember_hydrated_phone(row).await;
     }
 
-    pub(super) async fn index_recovered_lid(&self, row: &Arc<CachedMapping>) {
-        self.remember_device_route(row.lid_hash_key(), DeviceRoute::Phone(row.clone()))
-            .await;
-    }
-
     #[cfg(test)]
     pub(crate) async fn recovered_device_phone(&self, lid: &str) -> Option<Arc<str>> {
         self.recovered_phone_at(lid, wacore::crypto::contact_notification_hash(lid))
@@ -181,6 +176,50 @@ mod tests {
                     matches!(read.await, Some(DeviceHashTarget::Lid(found, _)) if found.as_ref() == lid)
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn backfilling_an_unchanged_owner_preserves_a_colliding_lid() {
+        use crate::lid_pn_cache::LearningSource;
+        let cache = LidPnCache::with_config(
+            &crate::cache_config::CacheConfig::default().lid_pn_cache,
+            Some(Arc::new(crate::test_utils::FailingCacheStore::default())),
+        );
+        let pair =
+            LidPnEntry::with_timestamp("100000000000101", "12025550101", 3, LearningSource::Usync);
+        cache.add(&pair).await;
+        let collision = LidPnEntry::with_timestamp(
+            pair.phone_number.clone(),
+            "12025550102",
+            2,
+            LearningSource::Usync,
+        );
+        cache.add(&collision).await;
+        cache.evict_reverse_for_tests(&collision.lid).await;
+        cache.add(&pair).await;
+        let snapshot = LidPnEntry::with_timestamp(
+            "100000000000102",
+            collision.phone_number,
+            1,
+            LearningSource::Usync,
+        );
+        let lid_hash = contact_notification_hash(&pair.lid);
+        let phone_hash = contact_notification_hash(&pair.phone_number);
+        let other: Arc<str> = "100000000000103".into();
+        cache
+            .remember_contact_hash(pack_contact_hash(lid_hash), &other, None)
+            .await;
+        for _ in 0..2 {
+            cache.warm_up([snapshot.clone()]).await;
+            assert_eq!(
+                cache.lid_for_contact_hash(lid_hash).await.as_ref(),
+                Some(&other)
+            );
+            assert_eq!(
+                cache.lid_for_contact_hash(phone_hash).await.as_ref(),
+                Some(&pair.lid)
+            );
         }
     }
 
