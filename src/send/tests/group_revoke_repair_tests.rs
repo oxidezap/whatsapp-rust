@@ -5,50 +5,62 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
     use wacore::store::traits::{DeviceInfo, DeviceListRecord};
     use wacore::types::message::{MessageInfo, MessageSource};
 
-    // (from_self, admin, wrong_chat, participant, should_cancel)
-    for (from_self, admin, wrong_chat, participant, should_cancel) in [
-        (true, false, false, None, true),
+    // The stamp on the revoke and the `fromMe` of its key.
+    const SENDER: (EditAttribute, bool) = (EditAttribute::SenderRevoke, true);
+    const ADMIN: (EditAttribute, bool) = (EditAttribute::AdminRevoke, false);
+    // (from_self, (edit, key_from_me), wrong_chat, participant, should_cancel)
+    for (from_self, (edit, key_from_me), wrong_chat, participant, should_cancel) in [
+        (true, SENDER, false, None, true),
         // Outside our frame, a key without a participant is our message.
-        (false, true, false, None, true),
-        (false, false, false, None, false),
-        (true, false, true, None, false),
+        (false, ADMIN, false, None, true),
+        (false, SENDER, false, None, false),
+        // The admin stamp is what lets another account's key speak for ours.
+        (
+            false,
+            (EditAttribute::SenderRevoke, false),
+            false,
+            None,
+            false,
+        ),
+        (false, (EditAttribute::Empty, false), false, None, false),
+        (true, SENDER, true, None, false),
         // Own messages can be named by either of our identities or a companion.
         (
             false,
-            true,
+            ADMIN,
             false,
             Some("5511000000001:3@s.whatsapp.net"),
             true,
         ),
-        (false, true, false, Some("100000000000001@lid"), true),
+        (false, ADMIN, false, Some("100000000000001@lid"), true),
         (
             false,
-            true,
+            ADMIN,
             false,
             Some("100000000000001:99@hosted.lid"),
             true,
         ),
-        (true, false, false, Some("100000000000001:3@lid"), true),
+        (true, SENDER, false, Some("100000000000001:3@lid"), true),
         // The same digits in the other namespace identify a different account.
-        (false, true, false, Some("5511000000001@lid"), false),
+        (false, ADMIN, false, Some("5511000000001@lid"), false),
         (
             false,
-            true,
+            ADMIN,
             false,
             Some("100000000000001@s.whatsapp.net"),
             false,
         ),
-        (true, false, false, Some("5511000000001@lid"), false),
+        (true, SENDER, false, Some("5511000000001@lid"), false),
         (
             true,
-            false,
+            SENDER,
             false,
             Some("100000000000001@s.whatsapp.net"),
             false,
         ),
-        (false, true, false, Some("5511000000099@lid"), false),
+        (false, ADMIN, false, Some("5511000000099@lid"), false),
         // Malformed is not the same as absent.
-        (false, true, false, Some("not a jid"), false),
+        (false, ADMIN, false, Some("not a jid"), false),
     ] {
         let fixture = GroupSendFixture::new().await;
         let id = "GROUPREPAIRREVOKED";
@@ -102,7 +114,7 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
                         fixture.group.to_string()
                     });
                     proto.id = Some(id.into());
-                    proto.from_me = Some(!admin);
+                    proto.from_me = Some(key_from_me);
                     proto.participant = participant.map(str::to_owned);
                     proto
                 });
@@ -137,11 +149,7 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
                 is_group: true,
                 ..Default::default()
             },
-            edit: if admin {
-                EditAttribute::AdminRevoke
-            } else {
-                EditAttribute::SenderRevoke
-            },
+            edit: edit.clone(),
             ..Default::default()
         });
         fixture
@@ -178,7 +186,7 @@ async fn inbound_revoke_blocks_pending_group_resend_only_for_our_original() {
         assert_eq!(
             copies,
             if should_cancel { 1 } else { 2 },
-            "from_self={from_self}, admin={admin}, wrong_chat={wrong_chat}, participant={participant:?}"
+            "from_self={from_self}, edit={edit:?}, key_from_me={key_from_me}, wrong_chat={wrong_chat}, participant={participant:?}"
         );
     }
 }
