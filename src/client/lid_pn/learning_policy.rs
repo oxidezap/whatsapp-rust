@@ -56,6 +56,7 @@ pub(super) fn lid_pn_write_policy(
 }
 
 impl Client {
+    #[inline(never)]
     pub(super) async fn record_lid_pn_in_memory_guarded(
         &self,
         lid: &str,

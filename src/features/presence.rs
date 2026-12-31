@@ -44,11 +44,7 @@ pub enum PresencePolicy {
     /// The client announces `available` at those points (default).
     #[default]
     Automatic,
-    /// The host owns every global presence transition. For a companion that
-    /// stays connected around the clock, the automatic announcements would
-    /// show the account online on every reconnect and, because the server
-    /// treats an available device as where the user reads, stop the phone
-    /// from being notified of new messages.
+    /// Host owns global presence; auto-announce would stop phone alerts.
     Manual,
 }
 
@@ -62,10 +58,16 @@ impl<'a> Presence<'a> {
         Self { client }
     }
 
-    /// Build the subscribe stanza and report the addressee it was sent to,
-    /// so tracking records the target actually subscribed rather than
-    /// re-resolving it later under a possibly changed mapping.
-    async fn build_subscription_node(&self, jid: &Jid) -> (Node, Jid) {
+    /// Build subscribe stanza; report actual addressee for tracking.
+    #[inline(never)]
+    fn build_subscription_node<'b>(
+        &'b self,
+        jid: &'b Jid,
+    ) -> wacore::runtime::BoxFuture<'b, (Node, Jid)> {
+        Box::pin(self.build_subscription_node_inner(jid))
+    }
+
+    async fn build_subscription_node_inner(&self, jid: &Jid) -> (Node, Jid) {
         // Resolve first: a server lookup may also learn the mapping that the
         // privacy token is stored under. The token keys come from that same
         // resolution (no t attribute, matching WhatsApp Web).
@@ -267,12 +269,8 @@ impl<'a> Presence<'a> {
         Ok(())
     }
 
-    /// Unsubscribe from a contact's presence updates: sends
-    /// `<presence type="unsubscribe">` to the addressee the matching
-    /// [`subscribe`](Self::subscribe) actually subscribed, even if the
-    /// mapping has changed since. When another tracked alias still holds
-    /// the same server subscription, no stanza is sent and only this
-    /// alias is dropped.
+    /// Unsubscribe: cancel the subscribed addressee; alias-shared
+    /// subscriptions send nothing while another alias remains.
     #[inline(never)]
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
         debug!("presence unsubscribe: unsubscribing from {}", jid.observe());

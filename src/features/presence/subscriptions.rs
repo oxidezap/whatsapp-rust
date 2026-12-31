@@ -238,7 +238,16 @@ impl Presence<'_> {
     /// sender): a stale reverse entry after a remap must not make the
     /// phone hold a retired LID, and a mapping that exists only in
     /// storage must still be found.
-    pub(super) async fn presence_aliases(&self, jid: &Jid, addressee: &Jid) -> Vec<Jid> {
+    #[inline(never)]
+    pub(super) fn presence_aliases<'a>(
+        &'a self,
+        jid: &'a Jid,
+        addressee: &'a Jid,
+    ) -> wacore::runtime::BoxFuture<'a, Vec<Jid>> {
+        Box::pin(self.presence_aliases_inner(jid, addressee))
+    }
+
+    async fn presence_aliases_inner(&self, jid: &Jid, addressee: &Jid) -> Vec<Jid> {
         if !addressee.server.is_lid_family() {
             return Vec::new();
         }
