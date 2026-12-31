@@ -75,7 +75,7 @@ struct PersistedValue {
 }
 
 mod mapping;
-use mapping::{CachedMapping, MappingData, MappingWrite, pending_marker_key, same_entry};
+use mapping::{CachedMapping, MappingData, MappingWrite, same_entry};
 
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
@@ -125,10 +125,6 @@ impl CachedMapping {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
                 Some(if pending { flags | flag } else { flags & !flag })
             });
-    }
-
-    fn set_migration_pending(&self, pending: bool) {
-        self.set_flag(FLAG_MIGRATION_PENDING, pending);
     }
 
     fn is_legacy_token_pending(&self) -> bool {
@@ -1381,6 +1377,7 @@ impl LidPnCache {
 
 #[cfg(test)]
 mod tests {
+    use super::mapping::pending_marker_key;
     use super::*;
     use std::collections::HashMap;
 
