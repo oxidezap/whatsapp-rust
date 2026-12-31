@@ -332,12 +332,16 @@ impl Client {
     /// the claim, which settles tracking from the accepted flag.
     /// Boxed: one allocation per presence stanza, off the message path.
     #[inline(never)]
-    pub(super) fn send_presence_claimed<'a>(
-        &'a self,
+    pub(super) fn send_presence_claimed<'a, 's, 'c>(
+        &'s self,
         node: Node,
-        claim: &'a mut PresenceSendClaim<'a>,
+        claim: &'a mut PresenceSendClaim<'c>,
         target: &'a Jid,
-    ) -> wacore::runtime::BoxFuture<'a, Result<(), ClientError>> {
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), ClientError>>
+    where
+        's: 'a,
+        'c: 'a,
+    {
         Box::pin(self.send_presence_claimed_inner(node, claim, target))
     }
 
