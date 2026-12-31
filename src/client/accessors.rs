@@ -795,11 +795,7 @@ impl Client {
 
         // Each count read into a local so no two guards are ever held at once.
         let response_waiters = self.response_waiters_guard().len();
-        let presence_subscriptions = self
-            .presence_subscriptions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len();
+        let presence_subscriptions = self.presence_subscription_count();
         let app_state_key_requests = self.app_state_key_requests.lock().await.len();
         let app_state_syncing = self.app_state_syncing.len();
         let app_state_pending_dispatch = self.app_state_syncing.pending_dispatch_mutations();

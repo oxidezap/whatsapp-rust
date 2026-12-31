@@ -9,6 +9,7 @@ use wacore_binary::builder::NodeBuilder;
 
 #[path = "presence/subscriptions.rs"]
 mod subscriptions;
+pub(crate) use subscriptions::PresenceState;
 #[path = "presence/target.rs"]
 mod target;
 
@@ -168,7 +169,7 @@ impl<'a> Presence<'a> {
         // Send and track under the op lock: an alias unsubscribe either
         // runs entirely before this (and this subscribe re-establishes the
         // subscription) or sees this alias tracked and leaves it alone.
-        let _op = self.client.presence_ops.lock().await;
+        let _op = self.client.presence_state.ops.lock().await;
         self.client.send_node(node).await?;
         self.client.track_presence_subscription(jid.clone(), target);
         Ok(())
@@ -226,7 +227,7 @@ impl<'a> Presence<'a> {
         // narrows the window rather than closing it — `send_node` awaits too —
         // but the lookups are the wide half and the re-read costs an
         // uncontended lock.
-        let _op = self.client.presence_ops.lock().await;
+        let _op = self.client.presence_state.ops.lock().await;
         if !self.client.is_presence_subscription_tracked(jid) {
             return Ok(());
         }
@@ -250,7 +251,7 @@ impl<'a> Presence<'a> {
     /// ```
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
         debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
-        let _op = self.client.presence_ops.lock().await;
+        let _op = self.client.presence_state.ops.lock().await;
         // Claim the entry atomically: concurrent alias unsubscribes must
         // leave exactly one caller responsible for the stanza, not zero.
         let (target, claimed) = match self.client.claim_presence_unsubscribe(jid) {

@@ -2,17 +2,25 @@ use super::target;
 use super::{Presence, RESUBSCRIBE_WINDOW};
 use crate::client::Client;
 use log::{debug, warn};
+use std::collections::HashMap;
 use wacore_binary::Jid;
+
+/// Tracked presence subscriptions plus the lock ordering alias
+/// subscribe/unsubscribe/retry sends against tracking updates.
+#[derive(Default)]
+pub(crate) struct PresenceState {
+    pub(super) map: std::sync::Mutex<HashMap<Jid, Jid>>,
+    pub(super) ops: async_lock::Mutex<()>,
+}
 
 impl Client {
     /// Caller JID -> addressee actually subscribed. Recording the sent
     /// target is what lets unsubscribe cancel the right address after a
     /// mapping change, and lets PN/LID aliases of one contact share a
     /// single server subscription instead of cancelling each other.
-    fn lock_presence_subscriptions(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<Jid, Jid>> {
-        self.presence_subscriptions
+    fn lock_presence_subscriptions(&self) -> std::sync::MutexGuard<'_, HashMap<Jid, Jid>> {
+        self.presence_state
+            .map
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
@@ -63,6 +71,10 @@ impl Client {
         if let Some(recorded) = self.lock_presence_subscriptions().get_mut(jid) {
             *recorded = target;
         }
+    }
+
+    pub(crate) fn presence_subscription_count(&self) -> usize {
+        self.lock_presence_subscriptions().len()
     }
 
     pub(crate) fn tracked_presence_subscriptions(&self) -> Vec<Jid> {
