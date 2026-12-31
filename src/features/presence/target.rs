@@ -138,7 +138,7 @@ impl Client {
                 if let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await {
                     return Some(lid.to_string());
                 }
-                Some(mapping.lid.clone())
+                Some(mapping.lid.to_string())
             }
             Err(err) => {
                 debug!("Failed to fetch the LID for a presence subscription: {err:?}");
