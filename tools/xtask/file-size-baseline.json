@@ -100,7 +100,7 @@
     "src/retry.rs": 16857,
     "src/send/group_repair.rs": 1276,
     "src/send/mod.rs": 24151,
-    "src/send/tctoken_lifecycle.rs": 840,
+    "src/send/tctoken_lifecycle.rs": 839,
     "src/send/tests/message_reference_tests.rs": 1444,
     "src/send/tests/pn_no_lid_tests.rs": 4491,
     "src/send/tests/request_tests.rs": 893,
