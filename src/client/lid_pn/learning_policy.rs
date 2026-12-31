@@ -698,9 +698,7 @@ impl Client {
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(ScopedLearnError::Learn(error))) => Err(error),
-            Ok(Err(ScopedLearnError::Stale)) | Err(_) => {
-                Err(MappingLearningError::WorkerStopped)
-            }
+            Ok(Err(ScopedLearnError::Stale)) | Err(_) => Err(MappingLearningError::WorkerStopped),
         }
     }
 }

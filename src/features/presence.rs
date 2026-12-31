@@ -239,9 +239,7 @@ impl<'a> Presence<'a> {
         // owns the refresh then. No mapping yet keeps the proven LID.
         if jid.server.is_pn_family() && target.addressee.server.is_lid_family() {
             let current = self.client.presence_target(jid, false).await;
-            if current.addressee.server.is_lid_family()
-                && current.addressee != target.addressee
-            {
+            if current.addressee.server.is_lid_family() && current.addressee != target.addressee {
                 return Ok(());
             }
         }

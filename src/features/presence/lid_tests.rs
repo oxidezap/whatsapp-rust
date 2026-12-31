@@ -724,12 +724,8 @@ async fn walk_recheck_accepts_older_generation_superset() {
         &lid_b,
         generation + 1,
     ));
-    assert!(!client.presence_subscription_unchanged(
-        &phone,
-        &snapshot,
-        generation,
-        &lid_b,
-        generation,
-    ));
+    assert!(
+        !client.presence_subscription_unchanged(&phone, &snapshot, generation, &lid_b, generation,)
+    );
     client.signal_shutdown_sync();
 }
