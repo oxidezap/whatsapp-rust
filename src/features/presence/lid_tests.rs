@@ -1,4 +1,5 @@
 use super::*;
+use crate::lid_pn_cache::LearningSource;
 use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq};
 use std::sync::atomic::Ordering;
 
@@ -35,11 +36,7 @@ async fn known_mapping_addresses_every_presence_subscription_to_lid() {
     let phone = Jid::pn("12025550170");
     let lid = Jid::lid("100000000000270");
     client
-        .add_lid_pn_mapping(
-            &lid.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     let token = wacore::types::byte_roles::TcToken::from_vec(b"synthetic-token".to_vec());
@@ -125,11 +122,7 @@ async fn lid_and_group_presence_subscriptions_are_not_rewritten() {
     let (client, transport) = create_iq_test_client().await;
     // A different namespace with the same digits must not use this mapping.
     client
-        .add_lid_pn_mapping(
-            "100000000000272",
-            "12025550172",
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping("100000000000272", "12025550172", LearningSource::Usync)
         .await
         .unwrap();
     let targets = [Jid::lid("12025550172"), Jid::group("12025550172")];
@@ -167,7 +160,7 @@ async fn put_mapping_backend_only(client: &Client, phone: &Jid, lid: &Jid) {
             phone_number: phone.user.to_string(),
             created_at: 1,
             updated_at: 1,
-            learning_source: crate::lid_pn_cache::LearningSource::Usync.as_str().into(),
+            learning_source: LearningSource::Usync.as_str().into(),
         })
         .await
         .unwrap();
@@ -179,19 +172,14 @@ fn sent_token(node: &wacore_binary::NodeRef<'_>) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
-/// PN and LID aliases share one server subscription: dropping one alias sends nothing while the
-/// other remains, across repeated cycles.
+/// PN/LID aliases share one subscription across repeated cycles.
 #[tokio::test]
 async fn pn_and_lid_aliases_share_one_subscription() {
     let (client, transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550180");
     let lid = Jid::lid("100000000000280");
     client
-        .add_lid_pn_mapping(
-            &lid.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
 
@@ -229,8 +217,7 @@ async fn pn_and_lid_aliases_share_one_subscription() {
     client.signal_shutdown_sync();
 }
 
-/// Unsubscribe cancels the addressee that was actually subscribed, even when the mapping is learned
-/// or changes between subscribe and unsubscribe; the next cycle follows the new mapping.
+/// Unsubscribe cancels the subscribed addressee despite mapping changes.
 #[tokio::test]
 async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     let (client, transport) = create_iq_test_client().await;
@@ -258,11 +245,7 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
 
     // Learning the mapping must not retarget the pending unsubscribe.
     client
-        .add_lid_pn_mapping(
-            &lid.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     client.presence().unsubscribe(&phone).await.unwrap();
@@ -274,11 +257,7 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     let sent = decode_sent_iq(&transport, 3).await;
     assert_presence(sent.get(), "subscribe", &lid);
     client
-        .add_lid_pn_mapping(
-            &remapped.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&remapped.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     client.presence().unsubscribe(&phone).await.unwrap();
@@ -294,8 +273,7 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     client.signal_shutdown_sync();
 }
 
-/// Hosted PN callers resolve like PN callers, hosted-LID callers address the bare LID, and a group
-/// subscription never carries a contact token whose digits happen to match the group id.
+/// Hosted callers resolve like PN; groups never carry a contact token.
 #[tokio::test]
 async fn hosted_callers_resolve_and_group_carries_no_token() {
     let (client, transport) = create_iq_test_client().await;
@@ -304,11 +282,7 @@ async fn hosted_callers_resolve_and_group_carries_no_token() {
     let lid = Jid::lid("100000000000283");
     let hosted_lid = Jid::new(lid.user.as_str(), wacore_binary::Server::HostedLid);
     client
-        .add_lid_pn_mapping(
-            &lid.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     store_token(&client, &lid.user, b"synthetic-lid-token").await;
@@ -347,9 +321,7 @@ async fn hosted_callers_resolve_and_group_carries_no_token() {
     client.signal_shutdown_sync();
 }
 
-/// The token follows the same resolution as the addressee: a mapping that exists only in storage
-/// still yields its LID token on reconnect, a legacy PN-row token is still sent to the resolved
-/// LID, and another LID's token is never paired with this addressee.
+/// Token follows the resolved addressee: storage, legacy row, no cross-LID.
 #[tokio::test]
 async fn token_key_follows_the_resolved_addressee() {
     let (client, transport) = create_iq_test_client().await;
@@ -363,7 +335,7 @@ async fn token_key_follows_the_resolved_addressee() {
             phone_number: phone.user.to_string(),
             created_at: 1,
             updated_at: 1,
-            learning_source: crate::lid_pn_cache::LearningSource::Usync.as_str().into(),
+            learning_source: LearningSource::Usync.as_str().into(),
         })
         .await
         .unwrap();
@@ -417,11 +389,7 @@ async fn token_key_follows_the_resolved_addressee() {
     let bare_phone = Jid::pn("12025550186");
     let bare_lid = Jid::lid("100000000000287");
     client
-        .add_lid_pn_mapping(
-            &bare_lid.user,
-            &bare_phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&bare_lid.user, &bare_phone.user, LearningSource::Usync)
         .await
         .unwrap();
     store_token(&client, &bare_phone.user, b"synthetic-collision-token").await;
@@ -436,21 +404,51 @@ async fn token_key_follows_the_resolved_addressee() {
     assert_eq!(sent_token(sent.get()), None);
     client.presence().unsubscribe(&bare_phone).await.unwrap();
     client.signal_shutdown_sync();
+
+    // Confirmed newer owner retained after forward eviction: the lookup
+    // confirms it without refilling the forward cache, and presence must
+    // still address it (no USync query, its token attached).
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550187");
+    let stale = Jid::lid("100000000000288");
+    let current = Jid::lid("100000000000289");
+    put_mapping_backend_only(&client, &phone, &stale).await;
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+            current.user.as_str(),
+            phone.user.as_str(),
+            2,
+            LearningSource::Usync,
+        ))
+        .await;
+    client
+        .lid_pn_cache
+        .evict_forward_for_tests(&phone.user)
+        .await;
+    store_token(&client, &current.user, b"synthetic-confirmed-token").await;
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    assert_eq!(transport.sent_count(), 1);
+    let sent = decode_sent_iq(&transport, 0).await;
+    assert_presence(sent.get(), "subscribe", &current);
+    assert_eq!(
+        sent_token(sent.get()).as_deref(),
+        Some(&b"synthetic-confirmed-token"[..])
+    );
+    client.presence().unsubscribe(&phone).await.unwrap();
+    let sent = decode_sent_iq(&transport, 1).await;
+    assert_presence(sent.get(), "unsubscribe", &current);
+    client.signal_shutdown_sync();
 }
 
-/// Concurrent alias unsubscribes elect exactly one sender: the shared subscription is cancelled
-/// once, not left active with no local owner.
+/// Concurrent alias unsubscribes elect exactly one sender.
 #[tokio::test]
 async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
     let (client, transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550190");
     let lid = Jid::lid("100000000000290");
     client
-        .add_lid_pn_mapping(
-            &lid.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     client.presence().subscribe(phone.clone()).await.unwrap();
@@ -469,8 +467,7 @@ async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
     client.signal_shutdown_sync();
 }
 
-/// A recorded target alone is not proof after the mapping is retired (the number changed owners):
-/// reconnect follows the mapping, not the last address sent.
+/// Reconnect follows the mapping, not a recorded former-owner LID.
 #[tokio::test]
 async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     let (client, transport) = create_iq_test_client().await;
@@ -502,9 +499,7 @@ async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     client.signal_shutdown_sync();
 }
 
-/// Alias grouping does not depend on window boundaries: with more tracked callers than one
-/// resubscribe window, PN+LID aliases still share one stanza, and it carries the legacy PN-row
-/// token.
+/// Alias grouping spans resubscribe windows, with the legacy token.
 #[tokio::test]
 async fn reconnect_groups_aliases_across_windows() {
     let (client, transport) = create_iq_test_client().await;
@@ -538,8 +533,7 @@ async fn reconnect_groups_aliases_across_windows() {
     client.signal_shutdown_sync();
 }
 
-/// Learning a mapping must not move a token row whose key is already known as a different contact's
-/// LID.
+/// Learning must not move a known digit-LID token row.
 #[tokio::test]
 async fn mapping_learn_does_not_move_a_known_lid_token_row() {
     let (client, _transport) = create_iq_test_client().await;
@@ -549,7 +543,7 @@ async fn mapping_learn_does_not_move_a_known_lid_token_row() {
         .add_lid_pn_mapping(
             &digit_lid.user,
             &digit_lid_phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
+            LearningSource::Usync,
         )
         .await
         .unwrap();
@@ -558,11 +552,7 @@ async fn mapping_learn_does_not_move_a_known_lid_token_row() {
     let phone = Jid::pn("12025550190");
     let lid = Jid::lid("100000000000290");
     client
-        .add_lid_pn_mapping(
-            &lid.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Other,
-        )
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Other)
         .await
         .unwrap();
 
@@ -578,8 +568,7 @@ async fn mapping_learn_does_not_move_a_known_lid_token_row() {
     client.signal_shutdown_sync();
 }
 
-/// Re-subscribing after a remap keeps ownership of the previous addressee: unsubscribe cancels
-/// both.
+/// Resubscribe after remap keeps ownership; unsubscribe cancels both.
 #[tokio::test]
 async fn resubscribe_after_remap_cancels_both_addressees() {
     let (client, transport) = create_iq_test_client().await;
@@ -587,20 +576,12 @@ async fn resubscribe_after_remap_cancels_both_addressees() {
     let lid_a = Jid::lid("100000000000292");
     let lid_b = Jid::lid("100000000000293");
     client
-        .add_lid_pn_mapping(
-            &lid_a.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid_a.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     client.presence().subscribe(phone.clone()).await.unwrap();
     client
-        .add_lid_pn_mapping(
-            &lid_b.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid_b.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     client.presence().subscribe(phone.clone()).await.unwrap();
@@ -620,8 +601,7 @@ async fn resubscribe_after_remap_cancels_both_addressees() {
     client.signal_shutdown_sync();
 }
 
-/// A retry naming a retired LID must not switch the subscription back after a remap, even when it
-/// arrives after the new subscribe.
+/// A retired-LID retry must not switch the subscription back.
 #[tokio::test]
 async fn retry_to_a_retired_lid_is_skipped_after_remap() {
     let (client, transport) = create_iq_test_client().await;
@@ -629,11 +609,7 @@ async fn retry_to_a_retired_lid_is_skipped_after_remap() {
     let lid_a = Jid::lid("100000000000293");
     let lid_b = Jid::lid("100000000000294");
     client
-        .add_lid_pn_mapping(
-            &lid_b.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid_b.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     store_token(&client, &lid_a.user, b"synthetic-retired-token").await;
@@ -652,19 +628,14 @@ async fn retry_to_a_retired_lid_is_skipped_after_remap() {
     client.signal_shutdown_sync();
 }
 
-/// A refresh through one alias records the shared addressee on every active alias, so dropping the
-/// refreshed alias cannot cancel a subscription the other alias still holds.
+/// Alias refresh records the addressee on every active alias.
 #[tokio::test]
 async fn retry_records_the_addressee_on_every_alias() {
     let (client, transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550194");
     let lid = Jid::lid("100000000000295");
     client
-        .add_lid_pn_mapping(
-            &lid.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
         .await
         .unwrap();
     store_token(&client, &lid.user, b"synthetic-alias-token").await;
@@ -692,8 +663,7 @@ async fn retry_records_the_addressee_on_every_alias() {
     client.signal_shutdown_sync();
 }
 
-/// The reconnect recheck accepts an older-generation entry that gained its addressee after the
-/// snapshot, but not a same-generation superset left by a newer direct subscribe.
+/// Walk recheck: older-generation superset ok, same-generation not.
 #[tokio::test]
 async fn walk_recheck_accepts_older_generation_superset() {
     let (client, _transport) = create_iq_test_client().await;
@@ -718,8 +688,7 @@ async fn walk_recheck_accepts_older_generation_superset() {
     client.signal_shutdown_sync();
 }
 
-/// A delayed refresh for a retired LID must not record it on the phone alias that now resolves
-/// elsewhere; a storage-only mapping still does.
+/// Delayed retired-LID refresh must not record on the phone alias.
 #[tokio::test]
 async fn retry_alias_recording_follows_the_current_mapping() {
     let (client, transport) = create_iq_test_client().await;
@@ -728,11 +697,7 @@ async fn retry_alias_recording_follows_the_current_mapping() {
     let lid_b = Jid::lid("100000000000299");
     for lid in [&lid_a, &lid_b] {
         client
-            .add_lid_pn_mapping(
-                &lid.user,
-                &phone.user,
-                crate::lid_pn_cache::LearningSource::Usync,
-            )
+            .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
             .await
             .unwrap();
     }
@@ -774,14 +739,14 @@ async fn retry_alias_recording_follows_the_current_mapping() {
     client.signal_shutdown_sync();
 }
 
-/// Hydrating a storage-only mapping marks the legacy token row, not the full discovery migration a
-/// remap would inherit.
+/// Hydration marks legacy token only; DM-visible pending, repair clears.
 #[tokio::test]
 async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
     let (client, _transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550198");
     let lid = Jid::lid("100000000000301");
     put_mapping_backend_only(&client, &phone, &lid).await;
+    store_token(&client, &phone.user, b"synthetic-hydrated-legacy-token").await;
     let entry = client.get_lid_pn_entry(&phone).await.unwrap().unwrap();
     assert_eq!(&*entry.lid, lid.user.as_str());
     assert!(
@@ -796,5 +761,34 @@ async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
             .has_pending_discovery_migration(&phone.user, &lid.user)
             .await
     );
+    // The DM send path resumes owed work from this pending flag, so the
+    // legacy row must be visible there, not only to presence.
+    let (_, _, pending) = client
+        .lid_pn_cache
+        .get_current_lid_and_persisted(&phone.user)
+        .await
+        .unwrap();
+    assert!(pending);
+    // Relearn repairs the already-persisted pair: token moves to the LID
+    // row and the legacy marker clears, so no stale PN fallback survives.
+    client
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
+        .await
+        .unwrap();
+    let backend = client.persistence_manager.backend();
+    assert!(backend.get_tc_token(&lid.user).await.unwrap().is_some());
+    assert!(backend.get_tc_token(&phone.user).await.unwrap().is_none());
+    assert!(
+        !client
+            .lid_pn_cache
+            .has_pending_legacy_token(&phone.user, &lid.user)
+            .await
+    );
+    let (_, _, pending) = client
+        .lid_pn_cache
+        .get_current_lid_and_persisted(&phone.user)
+        .await
+        .unwrap();
+    assert!(!pending);
     client.signal_shutdown_sync();
 }

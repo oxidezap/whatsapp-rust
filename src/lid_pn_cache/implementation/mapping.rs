@@ -230,6 +230,10 @@ impl LidPnCache {
         self.pending_marker("pending:", phone, lid).await
     }
 
+    pub(super) async fn legacy_token_pending_marker(&self, phone: &str, lid: &str) -> bool {
+        self.pending_marker("legacy-token:", phone, lid).await
+    }
+
     pub(crate) async fn has_pending_discovery_migration(&self, phone: &str, lid: &str) -> bool {
         self.pn_to_entry
             .get(phone)
@@ -244,7 +248,7 @@ impl LidPnCache {
     pub(crate) async fn has_pending_legacy_token(&self, phone: &str, lid: &str) -> bool {
         self.pn_to_entry.get(phone).await.is_some_and(|entry| {
             &*entry.lid == lid && (entry.is_legacy_token_pending() || entry.is_migration_pending())
-        }) || self.pending_marker("legacy-token:", phone, lid).await
+        }) || self.legacy_token_pending_marker(phone, lid).await
             || self.migration_pending_marker(phone, lid).await
     }
 }

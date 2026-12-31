@@ -145,9 +145,20 @@ impl Client {
             return Some(known);
         }
         match self.get_lid_pn_entry(jid).await {
-            // The storage read just warmed the cache (and marked the
-            // legacy row), so the cached read now answers both parts.
-            Ok(Some(entry)) if !entry.lid.is_empty() => self.cached_presence_lid(jid).await,
+            Ok(Some(entry)) if !entry.lid.is_empty() => {
+                // Hydration usually warms the cache (and marks the legacy
+                // row); a confirmed owner may not refill it. Either way the
+                // entry just read is the answer, never discarded for a
+                // cache miss. Uncached, its token-row state is unknown, so
+                // the legacy PN row may still belong to it.
+                match self.cached_presence_lid(jid).await {
+                    Some(known) => Some(known),
+                    None => {
+                        let legacy = self.legacy_pn_row(jid, &entry.lid, true).await;
+                        Some((entry.lid.to_string(), legacy))
+                    }
+                }
+            }
             Ok(_) => None,
             Err(err) => {
                 warn!("Failed to read the LID mapping for presence: {err}");

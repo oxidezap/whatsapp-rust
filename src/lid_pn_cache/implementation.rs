@@ -530,9 +530,7 @@ impl LidPnCache {
         .collect()
     }
 
-    /// Entry counts plus estimated retained bytes per map (bytes `0` for a
-    /// custom store). The shared `Arc<CachedMapping>` payload is attributed
-    /// to the LID map so every entry is counted exactly once.
+    /// Counts/bytes per map; shared payload charged to LID map once.
     #[inline(never)]
     pub async fn memory_stats(&self) -> LidPnMemory {
         use wacore::stats::HeapSize;
@@ -563,13 +561,11 @@ impl LidPnCache {
             .await;
         let contact_hash = self.contact_hash_stats().await;
         let persisted = match &self.persisted {
-            // Persisted markers share the entry's strings, but
-            // migration-pending markers allocate their own prefixed
-            // key and LID value; charge those payloads here.
+            // Pending markers allocate key/value; charge them here.
             Some(cache) => {
                 cache
                     .memory_stats(|key, value| {
-                        if key.starts_with("pending:") {
+                        if key.starts_with("pending:") || key.starts_with("legacy-token:") {
                             key.len() + value.lid.len()
                         } else {
                             0
@@ -631,11 +627,8 @@ impl LidPnCache {
             .map(|entry| CompactString::from(entry.lid.as_ref())))
     }
 
-    /// Current LID, whether the pair is durably persisted, and
-    /// whether any owed work is still pending. Pending covers the
-    /// registry move and the discovery migration apart from each
-    /// other, so the send path can resume either one without
-    /// rewriting a durable mapping.
+    /// Current LID, persisted?, owed work pending? (registry,
+    /// discovery migration, legacy token) for send-path resume.
     pub(crate) async fn get_current_lid_and_persisted(
         &self,
         phone: &str,
@@ -657,7 +650,9 @@ impl LidPnCache {
         };
         let pending = value_pending
             || entry.is_migration_pending()
-            || self.migration_pending_marker(phone, &entry.lid).await;
+            || entry.is_legacy_token_pending()
+            || self.migration_pending_marker(phone, &entry.lid).await
+            || self.legacy_token_pending_marker(phone, &entry.lid).await;
         Some((CompactString::from(&*entry.lid), persisted, pending))
     }
 
@@ -2169,6 +2164,14 @@ mod tests {
             cache.set_migration_pending(&phone, lid, false).await;
             assert!(!cache.migration_pending_marker(&phone, lid).await);
         }
+        cache
+            .set_legacy_token_pending("12025550199", lid, true)
+            .await;
+        let stats = cache.memory_stats().await;
+        assert_eq!(
+            stats.persisted.bytes,
+            ("legacy-token:12025550199".len() + lid.len()) as u64
+        );
     }
 
     #[tokio::test]
@@ -2189,8 +2192,7 @@ mod tests {
         assert!(!cache.is_persisted(pn, lid_b).await);
     }
 
-    /// The bounded persisted cache carries the same typed pair
-    /// status as the inline marker, including re-persist retention.
+    /// Bounded persisted cache pair-status lifecycle.
     #[tokio::test]
     async fn persisted_pair_state_bounded_pending_lifecycle() {
         let config = CacheEntryConfig::new(Some(std::time::Duration::from_secs(60)), u64::MAX);
@@ -2461,8 +2463,6 @@ mod tests {
         cache.mark_persisted(&Arc::from(pn), &Arc::from(lid)).await;
         assert!(cache.can_skip_relearn(pn, lid).await);
 
-        // Evict the reverse (LID -> PN) entry: the fast path must stop skipping
-        // so the next live message re-warms it (get_phone_number has no fallback).
         cache.lid_to_entry.invalidate(lid).await;
         assert!(
             !cache.can_skip_relearn(pn, lid).await,

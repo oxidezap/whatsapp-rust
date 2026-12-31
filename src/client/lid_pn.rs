@@ -1139,12 +1139,9 @@ impl Client {
         drop(publication);
         let mut token_complete = vec![true; storage.len()];
         if let Some(scope) = &scope {
-            // Complete admitted pairs' token repair inside the ownership
-            // reservation: paired identity cannot change under it, so a
-            // retirement during persistence cannot strand the token on
-            // the PN key for the next connection to miss. Storage rows
-            // cover newly written pairs and token_repairs the already
-            // persisted ones, disjoint by construction.
+            // Token repair inside the ownership reservation, so
+            // retirement cannot strand it on the PN key; storage rows
+            // and token_repairs are disjoint.
             for (index, entry) in storage.iter().enumerate() {
                 if migration_work[index] == MigrationWork::ReverseOnly {
                     continue;
@@ -1154,8 +1151,14 @@ impl Client {
                     .await;
             }
             for (phone, lid) in &token_repairs {
-                self.migrate_tc_token_guarded(phone, lid, Some(scope), &guard)
-                    .await;
+                if self
+                    .migrate_tc_token_guarded(phone, lid, Some(scope), &guard)
+                    .await
+                {
+                    self.lid_pn_cache
+                        .set_legacy_token_pending(phone, lid, false)
+                        .await;
+                }
             }
         }
         // Release ownership and mapping before acquiring registry or
@@ -1163,17 +1166,10 @@ impl Client {
         drop(ownership);
         drop(guard);
         if matches!(mode.migration, MigrationPlacement::Worker(_)) {
-            // Delayed migrations run after admission and after the
-            // mapping guard is dropped. A scoped learn whose account or
-            // connection moved in the meantime keeps its admitted write
-            // but must not migrate sessions or registry records under
-            // the successor scope.
-            // Migration-pending is cleared only for work that
-            // completed. A retired scope, a transient registry or
-            // Signal failure, or a failed token move leaves the
-            // pair pending — visible to the next send immediately,
-            // without waiting for this worker to return — while
-            // the mapping's durability marker stays untouched.
+            // Delayed migrations run after admission, guard dropped;
+            // a moved scope keeps its write, migrates nothing. Pending
+            // clears only for completed work; failure leaves it
+            // visible to the next send, durability marker untouched.
             let completed = if self.cold_lid_scope_valid(scope.as_ref()) {
                 self.migrate_lid_pn_batch(
                     storage.clone(),
@@ -1189,7 +1185,11 @@ impl Client {
             // Only unscoped late repairs remain for this loop.
             if scope.is_none() {
                 for (phone, lid) in token_repairs {
-                    self.migrate_tc_token_on_lid_discovery(&phone, &lid).await;
+                    if self.migrate_tc_token_on_lid_discovery(&phone, &lid).await {
+                        self.lid_pn_cache
+                            .set_legacy_token_pending(&phone, &lid, false)
+                            .await;
+                    }
                 }
             }
             let completed: Vec<bool> = completed
