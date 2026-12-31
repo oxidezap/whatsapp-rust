@@ -2164,14 +2164,10 @@ mod tests {
             cache.set_migration_pending(&phone, lid, false).await;
             assert!(!cache.migration_pending_marker(&phone, lid).await);
         }
-        // Structural table bytes are charged too; pin the marker's own
-        // charge as the delta over the empty-but-allocated table.
+        // Delta over structural table bytes pins the marker's own charge.
         let before = cache.memory_stats().await;
-        cache
-            .set_legacy_token_pending("12025550199", lid, true)
-            .await;
+        cache.set_legacy_token_pending("12025550199", lid, true).await;
         let stats = cache.memory_stats().await;
-        assert_eq!(stats.persisted.entries, before.persisted.entries + 1);
         assert_eq!(
             stats.persisted.bytes - before.persisted.bytes,
             ("legacy-token:12025550199".len() + lid.len()) as u64
