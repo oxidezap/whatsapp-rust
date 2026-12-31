@@ -197,6 +197,19 @@ pub struct DmSignalAddressing {
     /// [`Self::encryption`] sorted and deduplicated in lock order, the one
     /// order every session-lock acquisition must use.
     lock_keys: Box<[Jid]>,
+    /// Account-to-alias bindings companion lock keys were expanded with.
+    /// Empty unless built through [`Self::with_lock_anchors`].
+    anchors: Box<[(Jid, Option<Jid>)]>,
+    /// Caller-supplied mapping generation the lock keys and anchors were
+    /// expanded under. `u64::MAX` (odd) marks "never reusable": consumers
+    /// that fast-path on an unchanged even generation fall back to live
+    /// expansion instead.
+    lock_generation: u64,
+    /// Caller-supplied published pairing revision (own PN/LID identity) at
+    /// expansion time. Identity changes do not advance the mapping
+    /// generation, so anchor reuse must validate this too.
+    /// `u64::MAX` marks "never reusable", as with `lock_generation`.
+    pairing_revision: u64,
 }
 
 impl DmSignalAddressing {
@@ -207,6 +220,28 @@ impl DmSignalAddressing {
         Self {
             encryption: encryption.into_boxed_slice(),
             lock_keys: lock_keys.into_boxed_slice(),
+            anchors: Box::new([]),
+            lock_generation: u64::MAX,
+            pairing_revision: u64::MAX,
+        }
+    }
+
+    /// Like [`Self::new`], carrying the anchor bindings, mapping
+    /// generation, and pairing revision the lock expansion ran under, so a
+    /// consumer can reuse them while both are unchanged.
+    pub fn with_lock_anchors(
+        encryption: Vec<Jid>,
+        lock_keys: Vec<Jid>,
+        anchors: Vec<(Jid, Option<Jid>)>,
+        lock_generation: u64,
+        pairing_revision: u64,
+    ) -> Self {
+        Self {
+            encryption: encryption.into_boxed_slice(),
+            lock_keys: lock_keys.into_boxed_slice(),
+            anchors: anchors.into_boxed_slice(),
+            lock_generation,
+            pairing_revision,
         }
     }
 
@@ -217,16 +252,39 @@ impl DmSignalAddressing {
     pub fn lock_keys(&self) -> &[Jid] {
         &self.lock_keys
     }
+
+    /// Account-to-alias bindings the lock keys were expanded with.
+    pub fn anchors(&self) -> &[(Jid, Option<Jid>)] {
+        &self.anchors
+    }
+
+    /// Mapping generation the lock keys and anchors were expanded under.
+    pub fn lock_generation(&self) -> u64 {
+        self.lock_generation
+    }
+
+    /// Published pairing revision at expansion time.
+    pub fn pairing_revision(&self) -> u64 {
+        self.pairing_revision
+    }
 }
 
 impl crate::stats::HeapSize for DmSignalAddressing {
     fn heap_bytes(&self) -> usize {
         (self.encryption.len() + self.lock_keys.len()) * size_of::<Jid>()
+            + self.anchors.len() * size_of::<(Jid, Option<Jid>)>()
             + self
                 .encryption
                 .iter()
                 .chain(self.lock_keys.iter())
                 .map(|j| j.heap_bytes())
+                .sum::<usize>()
+            + self
+                .anchors
+                .iter()
+                .map(|(account, alias)| {
+                    account.heap_bytes() + alias.as_ref().map_or(0, |a| a.heap_bytes())
+                })
                 .sum::<usize>()
     }
 }
@@ -339,6 +397,33 @@ mod tests {
         let mut j = Jid::lid(user);
         j.device = device;
         j
+    }
+
+    /// A plain addressing carries no reusable lock expansion: empty anchors
+    /// and the odd `u64::MAX` generation that fast-path consumers refuse.
+    /// The anchored constructor round-trips both.
+    #[test]
+    fn addressing_lock_expansion_defaults_to_unreusable() {
+        let plain = DmSignalAddressing::new(vec![jid("100000000000001", 0)], vec![]);
+        assert!(plain.anchors().is_empty());
+        assert_eq!(plain.lock_generation(), u64::MAX);
+        assert!(!plain.lock_generation().is_multiple_of(2));
+        assert_eq!(plain.pairing_revision(), u64::MAX);
+
+        let account = jid("100000000000001", 0);
+        let alias = jid("5511888880000", 0);
+        let anchored = DmSignalAddressing::with_lock_anchors(
+            vec![jid("100000000000001", 2)],
+            vec![account.clone(), jid("100000000000001", 2)],
+            vec![(account.clone(), Some(alias.clone()))],
+            42,
+            7,
+        );
+        assert_eq!(anchored.lock_generation(), 42);
+        assert_eq!(anchored.pairing_revision(), 7);
+        assert_eq!(anchored.anchors(), [(account, Some(alias))].as_slice());
+        use crate::stats::HeapSize;
+        assert!(anchored.heap_bytes() > plain.heap_bytes());
     }
 
     /// The memo must serve exactly what a direct computation produces, stay

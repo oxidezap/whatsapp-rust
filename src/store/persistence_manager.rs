@@ -2938,6 +2938,53 @@ mod tests {
         assert_eq!(revision(&pm), 2, "a different bare PN advances");
     }
 
+    /// The anchor-reuse stamp for DM lock expansion: it must advance when
+    /// either bare paired address changes, including learning the own LID
+    /// under a known PN, where the account revision deliberately stays put.
+    #[tokio::test]
+    async fn cleanup_pair_revision_advances_on_either_paired_address_change() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let cleanup = |pm: &PersistenceManager| pm.cleanup_pair_revision();
+
+        let pn = wacore_binary::Jid::pn("12025550151");
+        pm.process_command(DeviceCommand::SetId(Some(pn.clone())))
+            .await;
+        let after_pn = cleanup(&pm);
+        assert!(after_pn > 0, "binding the PN advances the pair revision");
+
+        pm.process_command(DeviceCommand::SetPushName("synthetic".into()))
+            .await;
+        assert_eq!(cleanup(&pm), after_pn, "ordinary state keeps the revision");
+
+        let lid = wacore_binary::Jid::lid("100000000000151");
+        pm.process_command(DeviceCommand::SetLid(Some(lid.clone())))
+            .await;
+        let after_lid = cleanup(&pm);
+        assert!(
+            after_lid > after_pn,
+            "learning the LID under a known PN advances the pair revision"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid.with_device(3))))
+            .await;
+        assert_eq!(
+            cleanup(&pm),
+            after_lid,
+            "device-only LID change keeps the pair revision"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(wacore_binary::Jid::lid(
+            "100000000000152",
+        ))))
+        .await;
+        assert!(
+            cleanup(&pm) > after_lid,
+            "a different bare LID advances the pair revision"
+        );
+    }
+
     #[tokio::test]
     async fn account_revision_tracks_effective_identity_switches() {
         let backend = Arc::new(wacore::store::InMemoryBackend::new());
