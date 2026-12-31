@@ -330,22 +330,7 @@ impl Client {
     /// Send under a claim: success disarms it, an error restores a
     /// claimed unsubscribe and disarms the rest. Cancellation drops
     /// the claim, which settles tracking from the accepted flag.
-    /// Boxed: one allocation per presence stanza, off the message path.
-    #[inline(never)]
-    pub(super) fn send_presence_claimed<'a, 's, 'c>(
-        &'s self,
-        node: Node,
-        claim: &'a mut PresenceSendClaim<'c>,
-        target: &'a Jid,
-    ) -> wacore::runtime::BoxFuture<'a, Result<(), ClientError>>
-    where
-        's: 'a,
-        'c: 'a,
-    {
-        Box::pin(self.send_presence_claimed_inner(node, claim, target))
-    }
-
-    async fn send_presence_claimed_inner(
+    pub(super) async fn send_presence_claimed(
         &self,
         node: Node,
         claim: &mut PresenceSendClaim<'_>,
@@ -721,16 +706,7 @@ impl Client {
 
     /// Batch-read the token for each resolved target: primary keys in one
     /// backend call, then legacy PN-row fallbacks for the misses in another.
-    /// Boxed: reconnect-walk only, one allocation per window.
-    #[inline(never)]
-    fn presence_tokens<'a>(
-        &'a self,
-        entries: &'a [PresenceWalkEntry],
-    ) -> wacore::runtime::BoxFuture<'a, Vec<Option<wacore::types::byte_roles::TcToken>>> {
-        Box::pin(self.presence_tokens_inner(entries))
-    }
-
-    async fn presence_tokens_inner(
+    async fn presence_tokens(
         &self,
         entries: &[PresenceWalkEntry],
     ) -> Vec<Option<wacore::types::byte_roles::TcToken>> {

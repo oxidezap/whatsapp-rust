@@ -344,6 +344,19 @@ impl LidPnCache {
         self.add_guarded(entry, &guard).await;
     }
 
+    /// Boxed: one outlined poll for every mapping write/restore
+    /// wrapper, instead of embedding the write state machine in each
+    /// caller. Reads and the steady-state skip never reach it.
+    #[inline(never)]
+    pub(super) fn add_guarded_impl<'a>(
+        &'a self,
+        entry: &'a LidPnEntry,
+        guard: &'a LidPnMutationGuard<'a>,
+        write: MappingWrite,
+    ) -> wacore::runtime::BoxFuture<'a, ()> {
+        Box::pin(self.add_guarded_impl_inner(entry, guard, write))
+    }
+
     pub(crate) async fn add_guarded(&self, entry: &LidPnEntry, guard: &LidPnMutationGuard<'_>) {
         self.add_guarded_impl(entry, guard, MappingWrite::Live)
             .await;

@@ -515,16 +515,8 @@ impl Client {
 
     /// Phone owning the LID spelled by `phone`'s digits, cached or
     /// stored: bare-digit tcToken rows belong to that contact.
-    /// Boxed: token-migration and legacy-row checks only.
     #[inline(never)]
-    pub(crate) fn digit_lid_owner<'a>(
-        &'a self,
-        phone: &'a str,
-    ) -> wacore::runtime::BoxFuture<'a, StoreResult<Option<String>>> {
-        Box::pin(self.digit_lid_owner_inner(phone))
-    }
-
-    async fn digit_lid_owner_inner(&self, phone: &str) -> StoreResult<Option<String>> {
+    pub(crate) async fn digit_lid_owner(&self, phone: &str) -> StoreResult<Option<String>> {
         if let Some(owner) = self.lid_pn_cache.get_phone_number(phone).await {
             return Ok(Some(owner));
         }

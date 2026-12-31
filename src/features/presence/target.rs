@@ -115,9 +115,7 @@ impl Client {
         PresenceTarget::user(jid.clone(), None)
     }
 
-    /// Whether the legacy PN token row may still be this contact's: its
-    /// migration is owed and the phone digits are not already known as
-    /// a different contact's LID (that contact's row shares the key).
+    /// Whether the legacy PN token row may still be this contact's.
     async fn legacy_pn_row(&self, jid: &Jid, lid: &str, migration_owed: bool) -> bool {
         if !migration_owed || lid.is_empty() {
             return false;
@@ -130,8 +128,7 @@ impl Client {
     }
 
     /// The cached LID, plus whether a legacy PN token row may still
-    /// exist for it. A storage hydration marks the legacy row pending,
-    /// so repeat lookups keep the fallback until migration runs.
+    /// exist for it.
     async fn cached_presence_lid(&self, jid: &Jid) -> Option<(String, bool)> {
         let lid = self.lid_pn_cache.get_current_lid(&jid.user).await?;
         let owed = self
