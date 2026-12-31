@@ -2170,7 +2170,7 @@ mod tests {
             .await;
         assert_eq!(
             cache.memory_stats().await.persisted.bytes - before.persisted.bytes,
-            ("legacy-token:12025550199".len() + lid.len()) as u64
+            ("legacy-token:12025550199".len() + lid.len()) as u64 + 24 // + eviction-order share
         );
     }
 
