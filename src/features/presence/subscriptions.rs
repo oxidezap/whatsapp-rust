@@ -214,6 +214,7 @@ impl Client {
         self.connection_generation.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
     pub(crate) fn track_presence_subscription(&self, jid: Jid, target: Jid) {
         self.track_presence_subscription_at(jid, target, self.presence_generation());
     }
