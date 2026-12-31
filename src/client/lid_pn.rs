@@ -1338,23 +1338,17 @@ impl Client {
         completed
     }
 
-    /// Move a received tc token from the PN key to the LID key:
-    /// `resolve_tc_token_key` answers with the LID as soon as a mapping
-    /// exists, so a token filed while the peer was PN-only would become
-    /// unreachable the moment that mapping lands. Carry the original
-    /// sender timestamp too, preserving the issuance bucket; a
-    /// sender-only placeholder must never overwrite received bytes.
+    /// Move a received tc token PN key -> LID key (else unreachable
+    /// once mapping lands), carrying sender timestamp; a sender-only
+    /// placeholder must never overwrite received bytes.
     async fn migrate_tc_token_on_lid_discovery(&self, pn: &str, lid: &str) -> bool {
         let guard = self.lid_pn_cache.lock_mutation().await;
         self.migrate_tc_token_guarded(pn, lid, None, &guard).await
     }
 
-    /// Token move under an already-held mapping guard. The cold route
-    /// calls this inline under device ownership, where admission plus
-    /// ownership serialization is the protection and a retirement
-    /// during persistence must not strand the admitted pair's token.
-    /// Scope is checked, with a full re-read, before the PN delete.
-    /// Whether the token move completed or had nothing to do.
+    /// Token move under held mapping guard (cold route: inline under
+    /// device ownership). Scope rechecked before PN delete. Returns
+    /// whether the move completed or had nothing to do.
     async fn migrate_tc_token_guarded(
         &self,
         pn: &str,
@@ -1369,17 +1363,21 @@ impl Client {
         {
             return true;
         }
-        // The PN digits may themselves be a known LID of another
-        // contact; its token row shares this key and must not move.
-        if self
-            .lid_pn_cache
-            .get_phone_number(pn)
-            .await
-            .is_some_and(|owner| owner != pn)
-        {
-            return true;
-        }
         let backend = self.persistence_manager.backend();
+        // PN digits may be another contact's LID (cached or stored);
+        // its token row shares this key and must not move.
+        match self.lid_pn_cache.get_phone_number(pn).await {
+            Some(owner) if owner != pn => return true,
+            Some(_) => {}
+            None => match backend.get_lid_mapping(pn).await {
+                Ok(Some(row)) if row.phone_number != pn => return true,
+                Ok(_) => {}
+                Err(error) => {
+                    warn!("tc token migration: digit-LID check failed: {error}");
+                    return false;
+                }
+            },
+        }
         let entry = match backend.get_tc_token(pn).await {
             Ok(Some(entry)) => entry,
             Ok(None) => return true,

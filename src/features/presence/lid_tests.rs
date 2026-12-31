@@ -162,7 +162,6 @@ fn sent_token(node: &wacore_binary::NodeRef<'_>) -> Option<Vec<u8>> {
         .and_then(|child| child.content_bytes())
         .map(<[u8]>::to_vec)
 }
-
 /// PN/LID aliases share one subscription across repeated cycles.
 #[tokio::test]
 async fn pn_and_lid_aliases_share_one_subscription() {
@@ -201,7 +200,6 @@ async fn pn_and_lid_aliases_share_one_subscription() {
     assert_eq!(transport.sent_count(), 6);
     client.signal_shutdown_sync();
 }
-
 /// Unsubscribe cancels the subscribed addressee despite mapping changes.
 #[tokio::test]
 async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
@@ -250,7 +248,6 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     assert_presence(sent.get(), "unsubscribe", &remapped);
     client.signal_shutdown_sync();
 }
-
 /// Hosted callers resolve like PN; groups never carry a contact token.
 #[tokio::test]
 async fn hosted_callers_resolve_and_group_carries_no_token() {
@@ -295,7 +292,6 @@ async fn hosted_callers_resolve_and_group_carries_no_token() {
     assert_presence(sent.get(), "unsubscribe", &group);
     client.signal_shutdown_sync();
 }
-
 /// Token follows the resolved addressee: storage, legacy row, no cross-LID.
 #[tokio::test]
 async fn token_key_follows_the_resolved_addressee() {
@@ -422,7 +418,6 @@ async fn token_key_follows_the_resolved_addressee() {
     assert_eq!(sent_token(sent.get()), None);
     client.signal_shutdown_sync();
 }
-
 /// Concurrent alias unsubscribes elect exactly one sender.
 #[tokio::test]
 async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
@@ -447,7 +442,6 @@ async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
     assert!(!client.is_presence_subscription_tracked(&lid));
     client.signal_shutdown_sync();
 }
-
 /// Reconnect follows the mapping, not a recorded former-owner LID.
 #[tokio::test]
 async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
@@ -477,7 +471,6 @@ async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     assert_eq!(cancelled, vec![lid, phone]);
     client.signal_shutdown_sync();
 }
-
 /// Alias grouping spans resubscribe windows, with the legacy token.
 #[tokio::test]
 async fn reconnect_groups_aliases_across_windows() {
@@ -510,7 +503,6 @@ async fn reconnect_groups_aliases_across_windows() {
     assert_eq!(alias_stanzas, 1);
     client.signal_shutdown_sync();
 }
-
 /// Learning must not move a known digit-LID token row.
 #[tokio::test]
 async fn mapping_learn_does_not_move_a_known_lid_token_row() {
@@ -544,6 +536,19 @@ async fn mapping_learn_does_not_move_a_known_lid_token_row() {
         .unwrap();
     let row = backend.get_tc_token(&digit_lid.user).await.unwrap();
     assert!(row.is_some());
+    client.signal_shutdown_sync();
+    // Storage-only digit-LID: token repair must not move its row either.
+    let (client, _transport) = create_iq_test_client().await;
+    put_mapping_backend_only(&client, &digit_lid_phone, &digit_lid).await;
+    store_token(&client, &digit_lid.user, b"synthetic-stored-digit-token").await;
+    client
+        .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
+        .await
+        .unwrap();
+    let backend = client.persistence_manager.backend();
+    let row = backend.get_tc_token(&digit_lid.user).await.unwrap();
+    assert!(row.is_some());
+    assert!(backend.get_tc_token(&lid.user).await.unwrap().is_none());
     client.signal_shutdown_sync();
 }
 

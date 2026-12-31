@@ -22,7 +22,7 @@
     "src/client/device_topology.rs": 1529,
     "src/client/extension_lifecycle.rs": 2512,
     "src/client/iq_ops.rs": 2655,
-    "src/client/lid_pn.rs": 6656,
+    "src/client/lid_pn.rs": 6654,
     "src/client/lifecycle.rs": 6750,
     "src/client/messaging.rs": 1234,
     "src/client/node_io.rs": 7161,

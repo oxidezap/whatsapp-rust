@@ -266,7 +266,9 @@ impl Client {
                     Some(owner) => Some(owner),
                     None => match backend.get_lid_mapping(phone_number).await {
                         Ok(row) => row.map(|row| row.phone_number),
-                        Err(_) => Some(String::new()),
+                        // Provenance undecidable: fail the learn so it
+                        // retries instead of committing past the row.
+                        Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
                     },
                 };
                 if digit_owner.is_none_or(|owner| owner == phone_number)
