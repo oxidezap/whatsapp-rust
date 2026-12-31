@@ -93,11 +93,7 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         && from.server.is_pn_family()
         && lid.server.is_lid_family()
         && let Err(e) = client
-            .add_lid_pn_mapping(
-                &lid.user,
-                &from.user,
-                crate::lid_pn_cache::LearningSource::Other,
-            )
+            .learn_proven_sender_mapping(&lid.user, &from.user)
             .await
     {
         warn!(target: "Client/TcToken", "Failed to learn LID mapping from privacy_token notification: {e}");
@@ -145,11 +141,13 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         }
         _ => None,
     };
-    let stale_sender = stale_sender
-        || match (&sender_lid_jid, &current_lid_after) {
-            (Some(lid), Some(current)) => current.as_str() != lid.user.as_str(),
-            _ => false,
-        };
+    // The final mapping classifies the sender when known: USync may
+    // have confirmed it while the token stored. Unknown keeps the
+    // conservative initial verdict.
+    let stale_sender = match (&sender_lid_jid, &current_lid_after) {
+        (Some(lid), Some(current)) => current.as_str() != lid.user.as_str(),
+        _ => stale_sender,
+    };
     let direct_lid_tracked = sender_lid_jid
         .as_ref()
         .is_some_and(|lid| client.is_presence_subscription_tracked(lid));

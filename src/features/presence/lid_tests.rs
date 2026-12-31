@@ -628,3 +628,108 @@ async fn resubscribe_after_remap_cancels_both_addressees() {
     assert_eq!(cancelled, vec![lid_a, lid_b]);
     client.signal_shutdown_sync();
 }
+
+/// A retry naming a retired LID must not switch the subscription
+/// back after a remap, even when it arrives after the new subscribe.
+#[tokio::test]
+async fn retry_to_a_retired_lid_is_skipped_after_remap() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550193");
+    let lid_a = Jid::lid("100000000000293");
+    let lid_b = Jid::lid("100000000000294");
+    client
+        .add_lid_pn_mapping(
+            &lid_b.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    store_token(&client, &lid_a.user, b"synthetic-retired-token").await;
+    client.track_presence_subscription(phone.clone(), lid_b.clone());
+
+    client
+        .presence()
+        .re_subscribe_when_active(&phone, &lid_a)
+        .await
+        .unwrap();
+    assert_eq!(transport.sent_count(), 0);
+    assert_eq!(
+        client.presence_subscription_targets(&phone),
+        Some([lid_b].into_iter().collect())
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A refresh through one alias records the shared addressee on every
+/// active alias, so dropping the refreshed alias cannot cancel a
+/// subscription the other alias still holds.
+#[tokio::test]
+async fn retry_records_the_addressee_on_every_alias() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550194");
+    let lid = Jid::lid("100000000000295");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    store_token(&client, &lid.user, b"synthetic-alias-token").await;
+    // The PN subscription predates the mapping; only the LID caller
+    // holds the LID addressee before the refresh.
+    client.track_presence_subscription(phone.clone(), phone.clone());
+    client.track_presence_subscription(lid.clone(), lid.clone());
+
+    client
+        .presence()
+        .re_subscribe_when_active(&lid, &lid)
+        .await
+        .unwrap();
+    assert_eq!(transport.sent_count(), 1);
+    let sent = decode_sent_iq(&transport, 0).await;
+    assert_presence(sent.get(), "subscribe", &lid);
+    assert_eq!(
+        client.presence_subscription_targets(&phone),
+        Some([phone.clone(), lid.clone()].into_iter().collect())
+    );
+
+    client.presence().unsubscribe(&lid).await.unwrap();
+    assert_eq!(transport.sent_count(), 1);
+    client.presence().unsubscribe(&phone).await.unwrap();
+    assert_eq!(transport.sent_count(), 3);
+    client.signal_shutdown_sync();
+}
+
+/// The reconnect recheck accepts an older-generation entry that
+/// gained its addressee after the snapshot, but not a same-generation
+/// superset left by a newer direct subscribe.
+#[tokio::test]
+async fn walk_recheck_accepts_older_generation_superset() {
+    let (client, _transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550195");
+    let lid_a = Jid::lid("100000000000296");
+    let lid_b = Jid::lid("100000000000297");
+    let generation = client.connection_generation.load(Ordering::SeqCst);
+    client.track_presence_subscription_at(phone.clone(), lid_a.clone(), generation);
+    client.track_presence_subscription_at(phone.clone(), lid_b.clone(), generation);
+    let snapshot: std::collections::HashSet<Jid> = [lid_a].into_iter().collect();
+
+    assert!(client.presence_subscription_unchanged(
+        &phone,
+        &snapshot,
+        generation,
+        &lid_b,
+        generation + 1,
+    ));
+    assert!(!client.presence_subscription_unchanged(
+        &phone,
+        &snapshot,
+        generation,
+        &lid_b,
+        generation,
+    ));
+    client.signal_shutdown_sync();
+}

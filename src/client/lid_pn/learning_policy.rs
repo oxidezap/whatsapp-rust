@@ -1,7 +1,8 @@
 use super::{
-    BatchRecordOutcome, Client, LearnKind, LearningSource, LidPnEntry, LidPnMappingEntry,
-    MappingLearningError, MappingStoreError, MigrationWork, RecordOutcome, RecordReadFailure,
-    mapping_to_entry,
+    BatchRecordOutcome, Client, LearnKind, LearningAdmission, LearningSource, LidPnEntry,
+    LidPnMappingEntry, MappingCardinality, MappingLearningError, MappingLearningMode,
+    MappingStoreError, MigrationPlacement, MigrationWork, RecordOutcome, RecordReadFailure,
+    ScopedLearnError, TokenRepair, mapping_to_entry,
 };
 use crate::lid_pn_cache::{
     LidPnMutationGuard, PersistedPairState, is_historical_mapping, is_stale_source,
@@ -99,6 +100,15 @@ impl Client {
             }
         }
         let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
+        // A proven sender pair never replaces a different current LID:
+        // the notification may be delayed past a remap, and this check
+        // runs under the mutation guard, so a mapping committed after
+        // the caller's stale check is safe. Re-resolve authoritatively.
+        if kind == LearnKind::ProvenSender
+            && current_lid.as_deref().is_some_and(|current| current != lid)
+        {
+            return RecordOutcome::NeedsUsync;
+        }
         if !fresh_authority
             && ((current_lid.is_none()
                 && self
@@ -652,6 +662,46 @@ impl Client {
         }
         cache.set_migration_pending(phone, lid, true).await;
         RecordOutcome::Written { entry, work }
+    }
+}
+
+impl Client {
+    /// Learn a pair proven by a privacy-token notification's sender
+    /// LID, durably, without ever replacing a different current LID
+    /// (see [`LearnKind::ProvenSender`]).
+    pub(crate) async fn learn_proven_sender_mapping(
+        &self,
+        lid: &str,
+        phone_number: &str,
+    ) -> Result<(), MappingLearningError> {
+        let client = self
+            .self_weak
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or(MappingLearningError::ClientUnavailable)?;
+        let mode = MappingLearningMode {
+            cardinality: MappingCardinality::Single,
+            migration: MigrationPlacement::Worker(TokenRepair::RepairExisting),
+            admission: LearningAdmission::Normal,
+            hook: crate::client::HookContext::OutsideHook,
+            kind: LearnKind::ProvenSender,
+        };
+        match client
+            .spawn_owned_lid_pn_learning(
+                vec![(lid.to_owned(), phone_number.to_owned())],
+                LearningSource::Other,
+                mode,
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(ScopedLearnError::Learn(error))) => Err(error),
+            Ok(Err(ScopedLearnError::Stale)) | Err(_) => {
+                Err(MappingLearningError::WorkerStopped)
+            }
+        }
     }
 }
 

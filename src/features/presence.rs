@@ -142,27 +142,19 @@ impl<'a> Presence<'a> {
         self.set(PresenceStatus::Unavailable).await
     }
 
-    /// Subscribe to a contact's presence updates.
+    /// Subscribe to a contact's presence updates, including a valid
+    /// tctoken when one is stored.
     ///
-    /// Sends a `<presence type="subscribe">` stanza to the target JID.
-    /// If a valid tctoken exists for the contact, it is included as a child node.
-    ///
-    /// A phone-number JID (including `@hosted`) is resolved to the contact's
-    /// LID, which WhatsApp Web uses for presence subscriptions. If no LID is
-    /// available, the original JID is sent. Presence updates for a resolved
-    /// contact arrive under its LID. The subscription is tracked under the
-    /// JID passed here, together with the addressee actually subscribed, so
-    /// [`unsubscribe`](Self::unsubscribe) with the same JID cancels that
-    /// addressee even if the mapping changes in between. Subscribing through
-    /// both a contact's PN and its LID shares one server subscription:
-    /// unsubscribing one alias does not cancel it while the other remains.
-    ///
-    /// ## Wire Format
-    /// ```xml
-    /// <presence type="subscribe" to="user@lid">
-    ///   <tctoken><!-- raw token bytes --></tctoken>
-    /// </presence>
-    /// ```
+    /// A phone-number JID (including `@hosted`) resolves to the contact's
+    /// LID, which WhatsApp Web uses for presence subscriptions; with no
+    /// LID available the original JID is sent, and updates for a resolved
+    /// contact arrive under its LID. Tracking records the caller plus the
+    /// addressee actually subscribed, so [`unsubscribe`](Self::unsubscribe)
+    /// with the same JID cancels that addressee even if the mapping
+    /// changes in between. PN and LID aliases share one server
+    /// subscription: dropping one does not cancel it while the other
+    /// remains. Wire: `<presence type="subscribe" to="user@lid">` with an
+    /// optional `<tctoken>` child.
     pub async fn subscribe(&self, jid: impl Into<Jid>) -> Result<(), PresenceError> {
         let jid = &jid.into();
         debug!("presence subscribe: subscribing to {}", jid.observe());
@@ -230,43 +222,55 @@ impl<'a> Presence<'a> {
                 }
             }
         }
+        // Aliases of this contact (the other namespace, hosted forms
+        // included) share the server subscription this retry refreshes.
+        let aliases = self.presence_aliases(jid, &target.addressee).await;
         let node = Self::subscription_node_with_token(&target.addressee, token);
-        // Re-read after the lookups, which await. An `unsubscribe` landing
-        // in that window has already sent its own stanza, so subscribing now
-        // would leave the peer subscribed while we no longer track it. This
-        // narrows the window rather than closing it — `send_node` awaits too —
-        // but the lookups are the wide half and the re-read costs an
-        // uncontended lock.
+        // Re-read after the lookups, which await: an `unsubscribe` landing
+        // in that window has sent its own stanza, so subscribing now would
+        // leave the peer subscribed while we no longer track it.
         let _op = self.client.presence_state.ops().lock().await;
         if !self.client.is_presence_subscription_tracked(jid) {
             return Ok(());
+        }
+        // A remap landing during the lookups retires the proposed
+        // addressee: sending to it would switch the subscription back
+        // to a former LID. The current mapping's subscribe/reconnect
+        // owns the refresh then. No mapping yet keeps the proven LID.
+        if jid.server.is_pn_family() && target.addressee.server.is_lid_family() {
+            let current = self.client.presence_target(jid, false).await;
+            if current.addressee.server.is_lid_family()
+                && current.addressee != target.addressee
+            {
+                return Ok(());
+            }
         }
         let mut claim = PresenceSendClaim::new(
             self.client,
             jid.clone(),
             vec![target.addressee.clone()],
             PresenceClaimAction::Update,
-        );
+        )
+        .with_aliases(aliases.clone());
         self.client
             .send_presence_claimed(node, &mut claim, &target.addressee)
             .await?;
-        self.client
-            .update_presence_subscription_target_at(jid, target.addressee, claim.generation);
+        for alias in std::iter::once(jid).chain(&aliases) {
+            self.client.update_presence_subscription_target_at(
+                alias,
+                target.addressee.clone(),
+                claim.generation,
+            );
+        }
         Ok(())
     }
 
-    /// Unsubscribe from a contact's presence updates.
-    ///
-    /// Sends `<presence type="unsubscribe">` to the addressee the matching
+    /// Unsubscribe from a contact's presence updates: sends
+    /// `<presence type="unsubscribe">` to the addressee the matching
     /// [`subscribe`](Self::subscribe) actually subscribed, even if the
-    /// PN-to-LID mapping has changed since. When another tracked alias
-    /// (the contact's PN or LID) still holds the same server subscription,
-    /// no stanza is sent and only this alias is dropped.
-    ///
-    /// ## Wire Format
-    /// ```xml
-    /// <presence type="unsubscribe" to="user@lid"/>
-    /// ```
+    /// mapping has changed since. When another tracked alias still holds
+    /// the same server subscription, no stanza is sent and only this
+    /// alias is dropped.
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
         debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
         let _op = self.client.presence_state.ops().lock().await;

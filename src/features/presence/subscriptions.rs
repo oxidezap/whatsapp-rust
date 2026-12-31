@@ -106,6 +106,11 @@ pub(super) enum PresenceClaimAction {
 pub(super) struct PresenceSendClaim<'a> {
     client: &'a Client,
     caller: Option<Jid>,
+    /// Other tracked aliases of the same contact: an accepted retry
+    /// refreshes their shared server subscription too, so each must
+    /// record the addressee or a later alias unsubscribe would cancel
+    /// a subscription another alias still holds.
+    aliases: Vec<Jid>,
     targets: Vec<Jid>,
     claimed: Vec<Jid>,
     pub(super) generation: u64,
@@ -124,6 +129,7 @@ impl<'a> PresenceSendClaim<'a> {
         Self {
             client,
             caller: Some(caller),
+            aliases: Vec::new(),
             claimed: targets.clone(),
             targets,
             generation: client.presence_generation(),
@@ -131,6 +137,11 @@ impl<'a> PresenceSendClaim<'a> {
             action,
             accepted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(super) fn with_aliases(mut self, aliases: Vec<Jid>) -> Self {
+        self.aliases = aliases;
+        self
     }
 
     pub(super) fn accepted(&self) -> Arc<AtomicBool> {
@@ -179,11 +190,13 @@ impl Drop for PresenceSendClaim<'_> {
             }
             PresenceClaimAction::Update if accepted => {
                 for target in std::mem::take(&mut self.targets) {
-                    self.client.update_presence_subscription_target_at(
-                        &caller,
-                        target,
-                        self.generation,
-                    );
+                    for alias in std::iter::once(&caller).chain(&self.aliases) {
+                        self.client.update_presence_subscription_target_at(
+                            alias,
+                            target.clone(),
+                            self.generation,
+                        );
+                    }
                 }
             }
             PresenceClaimAction::Restore => {
@@ -206,6 +219,37 @@ impl Drop for PresenceSendClaim<'_> {
             }
             _ => {}
         }
+    }
+}
+
+impl Presence<'_> {
+    /// Tracked-alias candidates for a retry addressed to `addressee`:
+    /// the same contact under its other namespace, hosted forms
+    /// included, excluding the caller itself. Recording the addressee
+    /// on each active alias keeps one alias's unsubscribe from
+    /// cancelling a subscription another alias still holds.
+    pub(super) async fn presence_aliases(&self, jid: &Jid, addressee: &Jid) -> Vec<Jid> {
+        if !addressee.server.is_lid_family() {
+            return Vec::new();
+        }
+        let phone = if jid.server.is_pn_family() {
+            Some(jid.user.to_string())
+        } else {
+            self.client
+                .lid_pn_cache
+                .get_phone_number(&addressee.user)
+                .await
+        };
+        let mut aliases = vec![
+            Jid::lid(addressee.user.as_str()),
+            Jid::new(addressee.user.as_str(), wacore_binary::Server::HostedLid),
+        ];
+        if let Some(phone) = phone {
+            aliases.push(Jid::pn(phone.as_str()));
+            aliases.push(Jid::new(phone.as_str(), wacore_binary::Server::Hosted));
+        }
+        aliases.retain(|alias| alias != jid);
+        aliases
     }
 }
 
@@ -454,14 +498,18 @@ impl Client {
     /// Whether the walk stanza is still due for `jid`: active with
     /// exactly the snapshot targets, or with a subset left by a
     /// partially successful unsubscribe rollback that still owns the
-    /// resolved addressee. Anything added since the snapshot is a
-    /// newer direct subscribe the stale stanza must not overwrite.
-    fn presence_subscription_unchanged(
+    /// resolved addressee. Anything added since the snapshot on the
+    /// walk's own generation is a newer direct subscribe the stale
+    /// stanza must not overwrite; an older-generation entry that
+    /// gained a target after the snapshot (a cancelled remap
+    /// subscribe settling) still owns its addressee and must replay.
+    pub(super) fn presence_subscription_unchanged(
         &self,
         jid: &Jid,
         targets: &HashSet<Jid>,
         generation: u64,
         addressee: &Jid,
+        expected_generation: u64,
     ) -> bool {
         self.lock_presence_subscriptions()
             .is_some_and(|subscriptions| {
@@ -470,6 +518,8 @@ impl Client {
                         && entry.generation == generation
                         && (&entry.targets == targets
                             || (entry.targets.is_subset(targets)
+                                && entry.targets.contains(addressee))
+                            || (generation < expected_generation
                                 && entry.targets.contains(addressee)))
                 })
             })
@@ -574,6 +624,7 @@ impl Client {
                                 recorded,
                                 *generation,
                                 &target.addressee,
+                                expected_generation,
                             )
                         })
                         .map(|(jid, _, _)| jid)

@@ -220,9 +220,7 @@ struct MappingLearningMode {
 }
 
 /// What one owned learn may do with the pair it carries. The
-/// non-fresh kinds revalidate under the mutation guard, so a
-/// captured pair is never replayed over a newer mapping that
-/// landed between selection and admission.
+/// non-fresh kinds revalidate under the mutation guard.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LearnKind {
     /// New observation from the server or a caller.
@@ -233,6 +231,11 @@ enum LearnKind {
     /// Adoption of a durable pair a verdict selected: the durable
     /// row must still name it and still outrank the cache.
     AdoptDurable,
+    /// Pair proven by a privacy-token notification's sender LID:
+    /// never overwrites a different current LID, checked under the
+    /// mutation guard so a mapping committed after the caller's
+    /// stale check cannot be replaced by a former LID.
+    ProvenSender,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -906,13 +909,10 @@ impl Client {
     /// Admission for one owned learn: mutation guard first, then —
     /// when scoped — device ownership under it, revalidating the
     /// scope with both held before any record or persist effect.
-    /// Paired-identity commands serialize on device ownership, so it
-    /// is held across record+persist. Follow the usync pattern:
-    /// try-lock ownership under the mapping guard, and on busy
-    /// release the mapping guard, touch-wait ownership holding
-    /// nothing, then re-admit and revalidate. `None` is resume-only
-    /// admission finding the locks busy: the pair stays pending for
-    /// a later send instead of queueing.
+    /// Follow the usync pattern: try-lock ownership under the
+    /// mapping guard, and on busy release it, touch-wait ownership
+    /// holding nothing, then re-admit. `None` is resume-only
+    /// admission finding the locks busy.
     #[inline(never)]
     async fn admit_owned_learning(
         &self,
