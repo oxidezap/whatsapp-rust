@@ -7,6 +7,9 @@ use wacore_binary::Jid;
 use wacore_binary::Node;
 use wacore_binary::builder::NodeBuilder;
 
+#[path = "presence/target.rs"]
+mod target;
+
 #[derive(Error)]
 #[non_exhaustive]
 pub enum PresenceError {
@@ -56,9 +59,12 @@ impl<'a> Presence<'a> {
     }
 
     async fn build_subscription_node(&self, jid: &Jid) -> Node {
+        // Resolve first: a server lookup may also learn the mapping that the
+        // privacy token is stored under.
+        let target = self.client.presence_target(jid, true).await;
         // Include tctoken if available (no t attribute, matching WhatsApp Web)
         let token = self.client.lookup_tc_token_for_jid(jid).await;
-        Self::subscription_node_with_token(jid, token)
+        Self::subscription_node_with_token(&target, token)
     }
 
     fn subscription_node_with_token(
@@ -133,9 +139,13 @@ impl<'a> Presence<'a> {
     /// Sends a `<presence type="subscribe">` stanza to the target JID.
     /// If a valid tctoken exists for the contact, it is included as a child node.
     ///
+    /// A phone-number JID is resolved to the contact's LID, which WhatsApp Web
+    /// uses for presence subscriptions. If no LID is available, the original
+    /// JID is sent. Presence updates for a resolved contact arrive under its LID.
+    ///
     /// ## Wire Format
     /// ```xml
-    /// <presence type="subscribe" to="user@s.whatsapp.net">
+    /// <presence type="subscribe" to="user@lid">
     ///   <tctoken><!-- raw token bytes --></tctoken>
     /// </presence>
     /// ```
@@ -173,7 +183,8 @@ impl<'a> Presence<'a> {
                 token = self.client.lookup_tc_token_for_key(jid, &current_key).await;
             }
         }
-        let node = Self::subscription_node_with_token(jid, token);
+        let target = self.client.presence_target(jid, false).await;
+        let node = Self::subscription_node_with_token(&target, token);
         // Re-read after the token lookup, which awaits. An `unsubscribe` landing
         // in that window has already sent its own stanza, so subscribing now
         // would leave the peer subscribed while we no longer track it. This
@@ -189,15 +200,16 @@ impl<'a> Presence<'a> {
 
     /// Unsubscribe from a contact's presence updates.
     ///
-    /// Sends a `<presence type="unsubscribe">` stanza to the target JID.
+    /// Sends `<presence type="unsubscribe">` to the target JID or its known LID.
     ///
     /// ## Wire Format
     /// ```xml
-    /// <presence type="unsubscribe" to="user@s.whatsapp.net"/>
+    /// <presence type="unsubscribe" to="user@lid"/>
     /// ```
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
         debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
-        let node = self.build_unsubscription_node(jid);
+        let target = self.client.presence_target(jid, false).await;
+        let node = self.build_unsubscription_node(&target);
         self.client.send_node(node).await?;
         self.client.untrack_presence_subscription(jid);
         Ok(())
@@ -290,13 +302,17 @@ impl Client {
             }
 
             let tokens = self.lookup_tc_tokens_for_jids(&pending).await;
-            let sends = pending.iter().zip(tokens).filter_map(|(jid, token)| {
+            let mut entries = Vec::with_capacity(pending.len());
+            for (jid, token) in pending.iter().zip(tokens) {
+                entries.push((jid, self.presence_target(jid, false).await, token));
+            }
+            let sends = entries.into_iter().filter_map(|(jid, target, token)| {
                 // Re-read after the lookup, which awaited. An `unsubscribe`
                 // landing in that window has already sent its own stanza, so
                 // subscribing now would leave the peer subscribed while we no
                 // longer track it.
                 self.is_presence_subscription_tracked(jid).then(|| {
-                    let node = Presence::subscription_node_with_token(jid, token);
+                    let node = Presence::subscription_node_with_token(&target, token);
                     async move {
                         if let Err(err) = self.send_node(node).await {
                             warn!(
@@ -773,3 +789,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "presence/lid_tests.rs"]
+mod lid_tests;
