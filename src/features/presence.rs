@@ -228,8 +228,6 @@ impl<'a> Presence<'a> {
                 }
             }
         }
-        // Aliases of this contact (the other namespace, hosted forms
-        // included) share the server subscription this retry refreshes.
         let aliases = self.presence_aliases(jid, &target.addressee).await;
         let node = Self::subscription_node_with_token(&target.addressee, token);
         // Re-read after the lookups, which await: an `unsubscribe` landing

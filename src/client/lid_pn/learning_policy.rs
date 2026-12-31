@@ -746,7 +746,16 @@ impl Client {
     /// Learn a pair proven by a privacy-token notification's sender
     /// LID, durably, without ever replacing a different current LID
     /// (see [`LearnKind::ProvenSender`]).
-    pub(crate) async fn learn_proven_sender_mapping(
+    #[inline(never)]
+    pub(crate) fn learn_proven_sender_mapping<'a>(
+        &'a self,
+        lid: &'a str,
+        phone_number: &'a str,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), MappingLearningError>> {
+        Box::pin(self.learn_proven_sender_mapping_inner(lid, phone_number))
+    }
+
+    async fn learn_proven_sender_mapping_inner(
         &self,
         lid: &str,
         phone_number: &str,

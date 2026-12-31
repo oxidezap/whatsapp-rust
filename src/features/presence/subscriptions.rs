@@ -248,9 +248,7 @@ impl Drop for PresenceSendClaim<'_> {
 impl Presence<'_> {
     /// Tracked-alias candidates for a retry addressed to `addressee`:
     /// the same contact under its other namespace, hosted forms
-    /// included, excluding the caller itself. Recording the addressee
-    /// on each active alias keeps one alias's unsubscribe from
-    /// cancelling a subscription another alias still holds. The phone
+    /// included, excluding the caller itself. The phone
     /// alias is included only while the phone still resolves to this
     /// addressee (or no forward mapping is known, as for a proven
     /// sender): a stale reverse entry after a remap must not make the
@@ -332,7 +330,18 @@ impl Client {
     /// Send under a claim: success disarms it, an error restores a
     /// claimed unsubscribe and disarms the rest. Cancellation drops
     /// the claim, which settles tracking from the accepted flag.
-    pub(super) async fn send_presence_claimed(
+    /// Boxed: one allocation per presence stanza, off the message path.
+    #[inline(never)]
+    pub(super) fn send_presence_claimed<'a>(
+        &'a self,
+        node: Node,
+        claim: &'a mut PresenceSendClaim<'a>,
+        target: &'a Jid,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), ClientError>> {
+        Box::pin(self.send_presence_claimed_inner(node, claim, target))
+    }
+
+    async fn send_presence_claimed_inner(
         &self,
         node: Node,
         claim: &mut PresenceSendClaim<'_>,
@@ -620,7 +629,26 @@ impl Client {
             snapshot.len()
         );
 
-        let mut entries = self.presence_walk_entries(&snapshot).await;
+        // Resolve and group every caller first: alias grouping must not
+        // depend on where a window boundary happens to fall.
+        let mut entries: Vec<PresenceWalkEntry> = Vec::new();
+        for (jid, recorded, generation) in &snapshot {
+            let target = self.presence_target(jid, false).await;
+            match entries
+                .iter_mut()
+                .find(|(_, known)| known.addressee == target.addressee)
+            {
+                // Prefer the alias whose token keys include the legacy
+                // PN-row fallback, so sharing a stanza loses no token.
+                Some((callers, known)) => {
+                    callers.push((jid.clone(), recorded.clone(), *generation));
+                    if known.token_keys().count() < target.token_keys().count() {
+                        *known = target;
+                    }
+                }
+                None => entries.push((vec![(jid.clone(), recorded.clone(), *generation)], target)),
+            }
+        }
 
         while !entries.is_empty() {
             if self.connection_generation.load(Ordering::SeqCst) != expected_generation {
@@ -637,57 +665,11 @@ impl Client {
                 .drain(..RESUBSCRIBE_WINDOW.min(entries.len()))
                 .collect();
             let tokens = self.presence_tokens(&window).await;
-            self.send_presence_window(window, tokens, expected_generation)
-                .await;
-        }
-    }
-
-    /// Resolve and group every caller first: alias grouping must not
-    /// depend on where a window boundary happens to fall. Boxed:
-    /// reconnect-only, keeps the grouping state machine out of the walk.
-    #[inline(never)]
-    fn presence_walk_entries<'a>(
-        &'a self,
-        snapshot: &'a [(Jid, Vec<Jid>, u64)],
-    ) -> wacore::runtime::BoxFuture<'a, Vec<PresenceWalkEntry>> {
-        Box::pin(async move {
-            let mut entries: Vec<PresenceWalkEntry> = Vec::new();
-            for (jid, recorded, generation) in snapshot {
-                let target = self.presence_target(jid, false).await;
-                match entries
-                    .iter_mut()
-                    .find(|(_, known)| known.addressee == target.addressee)
-                {
-                    // Prefer the alias whose token keys include the legacy
-                    // PN-row fallback, so sharing a stanza loses no token.
-                    Some((callers, known)) => {
-                        callers.push((jid.clone(), recorded.clone(), *generation));
-                        if known.token_keys().count() < target.token_keys().count() {
-                            *known = target;
-                        }
-                    }
-                    None => {
-                        entries.push((vec![(jid.clone(), recorded.clone(), *generation)], target))
-                    }
-                }
-            }
-            entries
-        })
-    }
-
-    /// Settle one window under the op lock: a claimed unsubscribe
-    /// either finished (entry gone), restored (active again), or is
-    /// still sending and this window waits for it. The snapshot
-    /// recheck also keeps a stale walk stanza from overwriting a
-    /// newer direct subscribe. Boxed: reconnect-only.
-    #[inline(never)]
-    fn send_presence_window<'a>(
-        &'a self,
-        window: Vec<PresenceWalkEntry>,
-        tokens: Vec<Option<wacore::types::byte_roles::TcToken>>,
-        expected_generation: u64,
-    ) -> wacore::runtime::BoxFuture<'a, ()> {
-        Box::pin(async move {
+            // Settle each window under the op lock: a claimed
+            // unsubscribe either finished (entry gone), restored
+            // (active again), or is still sending and this window
+            // waits for it. The snapshot recheck also keeps a stale
+            // walk stanza from overwriting a newer direct subscribe.
             let _op = self.presence_state.ops().lock().await;
             let sends = window
                 .into_iter()
@@ -730,12 +712,21 @@ impl Client {
                     })
                 });
             futures::future::join_all(sends).await;
-        })
+        }
     }
 
     /// Batch-read the token for each resolved target: primary keys in one
     /// backend call, then legacy PN-row fallbacks for the misses in another.
-    async fn presence_tokens(
+    /// Boxed: reconnect-walk only, one allocation per window.
+    #[inline(never)]
+    fn presence_tokens<'a>(
+        &'a self,
+        entries: &'a [PresenceWalkEntry],
+    ) -> wacore::runtime::BoxFuture<'a, Vec<Option<wacore::types::byte_roles::TcToken>>> {
+        Box::pin(self.presence_tokens_inner(entries))
+    }
+
+    async fn presence_tokens_inner(
         &self,
         entries: &[PresenceWalkEntry],
     ) -> Vec<Option<wacore::types::byte_roles::TcToken>> {
