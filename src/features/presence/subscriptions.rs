@@ -273,7 +273,6 @@ impl Presence<'_> {
     }
 }
 
-
 #[inline(never)]
 fn held_by_alias(
     subscriptions: &HashMap<Jid, PresenceSubscription>,
@@ -487,13 +486,7 @@ impl Client {
     /// Record on an existing active entry. A retry replaces targets
     /// from another generation; the reconnect walk only replaces a
     /// previous connection's, adding alongside a newer direct record.
-    fn record_existing_presence_target(
-        &self,
-        jid: &Jid,
-        target: Jid,
-        generation: u64,
-        walk: bool,
-    ) {
+    fn record_existing_presence_target(&self, jid: &Jid, target: Jid, generation: u64, walk: bool) {
         if let Some(mut subscriptions) = self.lock_presence_subscriptions()
             && let Some(entry) = subscriptions.get_mut(jid)
             && entry.state == PresenceSubscriptionState::Active
