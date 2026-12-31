@@ -1,7 +1,7 @@
 use super::target;
 use super::{Presence, RESUBSCRIBE_WINDOW};
 use crate::client::{Client, ClientError};
-use log::{debug, warn};
+use log::warn;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -613,16 +613,11 @@ impl Client {
             return;
         }
 
-        debug!(
-            "Re-subscribing to {} tracked presence subscriptions",
-            snapshot.len()
-        );
-
         // Resolve and group every caller first: alias grouping must not
         // depend on where a window boundary happens to fall.
         let mut entries: Vec<PresenceWalkEntry> = Vec::new();
-        for (jid, recorded, generation) in &snapshot {
-            let target = self.presence_target(jid, false).await;
+        for (jid, recorded, generation) in snapshot {
+            let target = self.presence_target(&jid, false).await;
             match entries
                 .iter_mut()
                 .find(|(_, known)| known.addressee == target.addressee)
@@ -630,23 +625,19 @@ impl Client {
                 // Prefer the alias whose token keys include the legacy
                 // PN-row fallback, so sharing a stanza loses no token.
                 Some((callers, known)) => {
-                    callers.push((jid.clone(), recorded.clone(), *generation));
+                    callers.push((jid, recorded, generation));
                     if known.token_keys().count() < target.token_keys().count() {
                         *known = target;
                     }
                 }
-                None => entries.push((vec![(jid.clone(), recorded.clone(), *generation)], target)),
+                None => entries.push((vec![(jid, recorded, generation)], target)),
             }
         }
 
         while !entries.is_empty() {
-            if self.connection_generation.load(Ordering::SeqCst) != expected_generation {
-                debug!("Stopping presence re-subscribe: connection generation changed");
-                return;
-            }
-
-            if !self.is_socket_connected() {
-                debug!("Stopping presence re-subscribe: connection closed");
+            if self.connection_generation.load(Ordering::SeqCst) != expected_generation
+                || !self.is_socket_connected()
+            {
                 return;
             }
 

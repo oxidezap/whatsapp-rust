@@ -831,7 +831,7 @@ impl LidPnCache {
     }
 
     /// Startup records one scoped topology change for the whole batch.
-    async fn add_guarded_impl_inner(
+    async fn add_guarded_impl(
         &self,
         entry: &LidPnEntry,
         guard: &LidPnMutationGuard<'_>,

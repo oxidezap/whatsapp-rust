@@ -156,7 +156,6 @@ impl<'a> Presence<'a> {
     #[inline(never)]
     pub async fn subscribe(&self, jid: impl Into<Jid>) -> Result<(), PresenceError> {
         let jid = &jid.into();
-        debug!("presence subscribe: subscribing to {}", jid.observe());
         let (node, target) = self.build_subscription_node(jid).await;
         // Send and track under the op lock: an alias unsubscribe either
         // runs entirely before this (and this subscribe re-establishes the
@@ -271,7 +270,6 @@ impl<'a> Presence<'a> {
     /// subscriptions send nothing while another alias remains.
     #[inline(never)]
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
-        debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
         let _op = self.client.presence_state.ops().lock().await;
         // Claim the entry atomically: concurrent alias unsubscribes must
         // leave exactly one caller responsible for the stanzas, not zero.

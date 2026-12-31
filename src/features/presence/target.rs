@@ -1,5 +1,5 @@
 use crate::client::Client;
-use log::{debug, warn};
+use log::warn;
 use wacore_binary::Jid;
 
 /// One resolved presence subscription: the stanza addressee and the tcToken
@@ -210,10 +210,7 @@ impl Client {
                 let legacy = self.legacy_pn_row(jid, &mapping.lid, saved.is_err()).await;
                 Some((mapping.lid.to_string(), legacy))
             }
-            Err(err) => {
-                debug!("Failed to fetch the LID for a presence subscription: {err:?}");
-                None
-            }
+            Err(_) => None,
         }
     }
 }
