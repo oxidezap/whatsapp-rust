@@ -37,21 +37,19 @@ impl PresenceTarget {
         Self::new(Jid::lid(lid.user.as_str()), fallback_key)
     }
 
-    pub(super) fn token_keys(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn token_keys(&self) -> [Option<&str>; 2] {
         [
             (self.addressee.server.is_pn_family() || self.addressee.server.is_lid_family())
                 .then_some(self.addressee.user.as_str()),
             self.fallback_key.as_deref(),
         ]
-        .into_iter()
-        .flatten()
     }
 
     pub(super) async fn token(
         &self,
         client: &Client,
     ) -> Option<wacore::types::byte_roles::TcToken> {
-        for key in self.token_keys() {
+        for key in self.token_keys().into_iter().flatten() {
             if let Some(token) = client.lookup_tc_token_for_key(&self.addressee, key).await {
                 return Some(token);
             }

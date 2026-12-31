@@ -1,5 +1,5 @@
 use crate::client::{Client, ClientError};
-use log::{debug, warn};
+use log::warn;
 use thiserror::Error;
 use wacore::iq::tctoken::build_tc_token_node;
 pub use wacore::types::presence::PresenceStatus;
@@ -101,8 +101,6 @@ impl<'a> Presence<'a> {
     pub async fn set(&self, status: PresenceStatus) -> Result<(), PresenceError> {
         let device_snapshot = self.client.persistence_manager().get_device_snapshot();
 
-        debug!("send_presence called");
-
         if device_snapshot.push_name.is_empty() {
             warn!("Cannot send presence: push_name is empty!");
             return Err(PresenceError::PushNameEmpty);
@@ -123,11 +121,6 @@ impl<'a> Presence<'a> {
             .attr("type", presence_type)
             .attr("name", &device_snapshot.push_name)
             .build();
-
-        // The stanza carries the push name, so log the type alone: reprinting
-        // the attribute puts the user's display name back in the log this
-        // module just took it out of.
-        debug!("Sending presence stanza: type={presence_type}");
 
         self.client.send_node(node).await?;
         Ok(())
@@ -212,7 +205,12 @@ impl<'a> Presence<'a> {
             // ACK, possibly after the addressee above was resolved. Only
             // that storage namespace may follow the mapping; an expired
             // LID token must not fall back to an unrelated PN row.
-            for key in target.token_keys().filter(|key| *key != storage_key.user) {
+            for key in target
+                .token_keys()
+                .into_iter()
+                .flatten()
+                .filter(|key| *key != storage_key.user)
+            {
                 token = self.client.lookup_tc_token_for_key(jid, key).await;
                 if token.is_some() {
                     break;

@@ -610,7 +610,9 @@ impl Client {
                 // PN-row fallback, so sharing a stanza loses no token.
                 Some((callers, known)) => {
                     callers.push((jid, recorded, generation));
-                    if known.token_keys().count() < target.token_keys().count() {
+                    if known.token_keys().iter().flatten().count()
+                        < target.token_keys().iter().flatten().count()
+                    {
                         *known = target;
                     }
                 }
@@ -691,7 +693,7 @@ impl Client {
             let mut keys = Vec::new();
             for (index, (_, target)) in entries.iter().enumerate() {
                 if tokens[index].is_none()
-                    && let Some(key) = target.token_keys().nth(round)
+                    && let Some(key) = target.token_keys()[round]
                 {
                     indices.push(index);
                     keys.push(key.to_string());
