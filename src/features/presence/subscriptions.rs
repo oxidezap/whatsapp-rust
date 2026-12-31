@@ -272,20 +272,22 @@ impl Client {
     }
 
     pub(crate) fn is_presence_subscription_tracked(&self, jid: &Jid) -> bool {
-        self.lock_presence_subscriptions().is_some_and(|subscriptions| {
-            subscriptions
-                .get(jid)
-                .is_some_and(|entry| entry.state == PresenceSubscriptionState::Active)
-        })
+        self.lock_presence_subscriptions()
+            .is_some_and(|subscriptions| {
+                subscriptions
+                    .get(jid)
+                    .is_some_and(|entry| entry.state == PresenceSubscriptionState::Active)
+            })
     }
 
     pub(crate) fn presence_subscription_targets(&self, jid: &Jid) -> Option<HashSet<Jid>> {
-        self.lock_presence_subscriptions().and_then(|subscriptions| {
-            subscriptions
-                .get(jid)
-                .filter(|entry| entry.state == PresenceSubscriptionState::Active)
-                .map(|entry| entry.targets.clone())
-        })
+        self.lock_presence_subscriptions()
+            .and_then(|subscriptions| {
+                subscriptions
+                    .get(jid)
+                    .filter(|entry| entry.state == PresenceSubscriptionState::Active)
+                    .map(|entry| entry.targets.clone())
+            })
     }
 
     /// Claim `jid`'s entry for unsubscribe and report the addressees
@@ -396,12 +398,13 @@ impl Client {
     }
 
     pub(crate) fn presence_subscription_count(&self) -> usize {
-        self.lock_presence_subscriptions().map_or(0, |subscriptions| {
-            subscriptions
-                .values()
-                .filter(|entry| entry.state == PresenceSubscriptionState::Active)
-                .count()
-        })
+        self.lock_presence_subscriptions()
+            .map_or(0, |subscriptions| {
+                subscriptions
+                    .values()
+                    .filter(|entry| entry.state == PresenceSubscriptionState::Active)
+                    .count()
+            })
     }
 
     #[cfg(test)]
