@@ -124,15 +124,12 @@ enum RecordOutcome {
     Failed(MappingLearningError),
     /// Already durable in both directions; nothing to do.
     Skipped,
-    /// Written to (or re-affirmed in) the cache; the caller should persist it.
-    /// `work` preserves the PN→LID migration until the mapping and
-    /// its registry move are both durable.
+    /// Written to cache; caller persists, `work` owed until durable.
     Written {
         entry: LidPnEntry,
         work: MigrationWork,
     },
-    /// An observational source conflicted with a known LID; the phone should be
-    /// re-resolved via a live LID query rather than trusting this pair.
+    /// Observational conflict: re-resolve via live LID query.
     NeedsUsync,
 }
 
@@ -201,10 +198,7 @@ enum MigrationPlacement {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LearningAdmission {
     Normal,
-    /// Resume-only repair of a cached pair: admission is nonblocking and
-    /// the pair must still be current and reciprocal under the mutation
-    /// guard, so a cached alias is never replayed as a new observation
-    /// over a newer mapping.
+    /// Resume-only repair: pair must stay current/reciprocal.
     ResumeOnly,
 }
 
@@ -1283,16 +1277,22 @@ impl Client {
         Ok(storage)
     }
 
-    /// Registry, Signal-session and token migrations after releasing mapping.
-    /// They use registry/session guards without acquiring the processing permit.
-    /// Split from
-    /// the persist so callers on the message pipeline can await durability but
-    /// defer this part — each new mapping walks up to MIGRATION_DEVICE_RANGE
-    /// per-address locks, which must not stall the global processing permit.
-    /// Returns per-entry completion: registry, Signal, and (for
-    /// unscoped batches) token migration all finished or had
-    /// nothing to do. Incomplete entries stay migration-pending.
-    async fn migrate_lid_pn_batch(
+    /// Registry/Signal/token migrations after releasing mapping,
+    /// split from persist so pipeline callers can defer the
+    /// per-address lock walks. Per-entry completion returned;
+    /// incomplete entries stay migration-pending.
+    #[inline(never)]
+    fn migrate_lid_pn_batch<'a>(
+        &'a self,
+        storage: Vec<LidPnMappingEntry>,
+        migration_work: Vec<MigrationWork>,
+        hook: crate::client::HookContext,
+        scope: Option<&'a crate::send::ColdLidScope>,
+    ) -> wacore::runtime::BoxFuture<'a, Vec<bool>> {
+        Box::pin(self.migrate_lid_pn_batch_inner(storage, migration_work, hook, scope))
+    }
+
+    async fn migrate_lid_pn_batch_inner(
         &self,
         storage: Vec<LidPnMappingEntry>,
         migration_work: Vec<MigrationWork>,

@@ -578,7 +578,15 @@ impl Client {
     /// Aliases of one contact are grouped by addressee before windowing,
     /// so they share one stanza even when they would fall in different
     /// windows.
-    pub(crate) async fn resubscribe_presence_subscriptions(&self, expected_generation: u64) {
+    #[inline(never)]
+    pub(crate) fn resubscribe_presence_subscriptions(
+        &self,
+        expected_generation: u64,
+    ) -> wacore::runtime::BoxFuture<'_, ()> {
+        Box::pin(self.resubscribe_presence_subscriptions_inner(expected_generation))
+    }
+
+    async fn resubscribe_presence_subscriptions_inner(&self, expected_generation: u64) {
         let snapshot = self.presence_subscription_snapshot();
         if snapshot.is_empty() {
             return;

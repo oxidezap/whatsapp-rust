@@ -528,19 +528,17 @@ impl Client {
             .map(|row| row.phone_number))
     }
 
-    /// Cache hits answer inline; only hydration is boxed, so its state
-    /// machine stays out of the dozens of callers without allocating a
-    /// future for every hit (secret-envelope alias lookups included).
+    /// Boxed: hydration is awaited from dozens of callers; one
+    /// outlined poll keeps its state machine out of each of them.
+    /// Hot paths that must not allocate on a cache hit check
+    /// `lid_pn_cache.get_entry` first (secret-envelope alias lookup).
     #[inline(never)]
-    pub(crate) async fn get_lid_pn_entry_by_user(
-        &self,
-        user: &str,
+    pub(crate) fn get_lid_pn_entry_by_user<'a>(
+        &'a self,
+        user: &'a str,
         is_lid: bool,
-    ) -> wacore::store::error::Result<Option<LidPnEntry>> {
-        if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
-            return Ok(Some(entry));
-        }
-        Box::pin(self.get_lid_pn_entry_by_user_inner(user, is_lid)).await
+    ) -> wacore::runtime::BoxFuture<'a, wacore::store::error::Result<Option<LidPnEntry>>> {
+        Box::pin(self.get_lid_pn_entry_by_user_inner(user, is_lid))
     }
 
     async fn get_lid_pn_entry_by_user_inner(
@@ -548,6 +546,9 @@ impl Client {
         user: &str,
         is_lid: bool,
     ) -> wacore::store::error::Result<Option<LidPnEntry>> {
+        if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
+            return Ok(Some(entry));
+        }
         let backend = self.persistence_manager.backend();
         let mapping = if is_lid {
             backend.get_lid_mapping(user).await?
