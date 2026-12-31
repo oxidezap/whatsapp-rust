@@ -452,7 +452,12 @@ impl Client {
         token_key: &str,
     ) -> Option<wacore::types::byte_roles::TcToken> {
         let tc_config = self.tc_token_config().await;
-        match self.persistence_manager.backend().get_tc_token(token_key).await {
+        match self
+            .persistence_manager
+            .backend()
+            .get_tc_token(token_key)
+            .await
+        {
             Ok(entry) => Self::live_tc_token(entry, &tc_config, self.runtime.wall_time_secs()),
             Err(e) => {
                 log::warn!(target: "Client/TcToken", "Failed to get tc_token for {}: {e}", jid.observe());
