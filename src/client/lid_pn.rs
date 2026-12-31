@@ -1338,17 +1338,12 @@ impl Client {
         completed
     }
 
-    /// Move a received tc token from the PN key to the LID key.
-    ///
-    /// `resolve_tc_token_key` answers with the LID as soon as a mapping exists,
-    /// so a token filed while the peer was still PN-only becomes unreachable
-    /// the moment that mapping lands — the send path then behaves as if the
-    /// token had never arrived. The registry and Signal sessions were already
-    /// migrated here; the token was the one piece keyed the same way that was
-    /// left behind.
-    ///
-    /// Carry the original sender timestamp too, preserving the issuance bucket.
-    /// A sender-only placeholder must never overwrite received token bytes.
+    /// Move a received tc token from the PN key to the LID key:
+    /// `resolve_tc_token_key` answers with the LID as soon as a mapping
+    /// exists, so a token filed while the peer was PN-only would become
+    /// unreachable the moment that mapping lands. Carry the original
+    /// sender timestamp too, preserving the issuance bucket; a
+    /// sender-only placeholder must never overwrite received bytes.
     async fn migrate_tc_token_on_lid_discovery(&self, pn: &str, lid: &str) -> bool {
         let guard = self.lid_pn_cache.lock_mutation().await;
         self.migrate_tc_token_guarded(pn, lid, None, &guard).await
@@ -1358,9 +1353,7 @@ impl Client {
     /// calls this inline under device ownership, where admission plus
     /// ownership serialization is the protection and a retirement
     /// during persistence must not strand the admitted pair's token.
-    /// The sender-timestamp touch completes with the token bytes as
-    /// part of that admitted pair. Scope is still checked, together
-    /// with a full re-read, before the PN delete.
+    /// Scope is checked, with a full re-read, before the PN delete.
     /// Whether the token move completed or had nothing to do.
     async fn migrate_tc_token_guarded(
         &self,
@@ -1376,6 +1369,16 @@ impl Client {
         {
             return true;
         }
+        // The PN digits may themselves be a known LID of another
+        // contact; its token row shares this key and must not move.
+        if self
+            .lid_pn_cache
+            .get_phone_number(pn)
+            .await
+            .is_some_and(|owner| owner != pn)
+        {
+            return true;
+        }
         let backend = self.persistence_manager.backend();
         let entry = match backend.get_tc_token(pn).await {
             Ok(Some(entry)) => entry,
@@ -1386,8 +1389,7 @@ impl Client {
             }
         };
 
-        // Newer-wins in the store, so a token already filed under the LID by a
-        // later arrival is not regressed by the older PN-keyed one.
+        // Newer-wins in the store: a later LID-keyed arrival is not regressed.
         if !entry.token.is_empty()
             && let Err(e) = backend
                 .store_received_tc_token(lid, &entry.token, entry.token_timestamp)
@@ -1404,13 +1406,10 @@ impl Client {
             warn!("tc token migration: writing LID sender timestamp failed: {e}");
             return false;
         }
-        // Only after the write succeeded: a failure here leaves a stale but
-        // unreachable row, while deleting first could lose the token outright.
-        // Final read, then recheck scope and full token identity right
-        // before the delete: a replacement filed while the writes above
-        // were in flight (including sender-timestamp-only changes) must
-        // survive. This is not a storage CAS, so it only narrows the
-        // window to writes landing after this read.
+        // Delete only after the write succeeded. Final read, then recheck
+        // scope and full token identity: a replacement filed while the
+        // writes were in flight must survive. Not a storage CAS; this
+        // only narrows the window to writes landing after this read.
         match backend.get_tc_token(pn).await {
             Ok(Some(current))
                 if current.token == entry.token

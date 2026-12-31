@@ -403,6 +403,20 @@ async fn token_key_follows_the_resolved_addressee() {
         Some(&b"synthetic-legacy-pn-token"[..])
     );
     client.presence().unsubscribe(&legacy_phone).await.unwrap();
+    // The storage read warmed the cache with migration still pending:
+    // a repeat subscribe must keep finding the legacy row.
+    client
+        .presence()
+        .subscribe(legacy_phone.clone())
+        .await
+        .unwrap();
+    let sent = decode_sent_iq(&transport, 2).await;
+    assert_presence(sent.get(), "subscribe", &legacy_lid);
+    assert_eq!(
+        sent_token(sent.get()).as_deref(),
+        Some(&b"synthetic-legacy-pn-token"[..])
+    );
+    client.presence().unsubscribe(&legacy_phone).await.unwrap();
 
     // The mapping is warm, so a token row keyed by the phone digits can
     // only belong to a different contact whose LID spells that number:
@@ -424,7 +438,7 @@ async fn token_key_follows_the_resolved_addressee() {
         .subscribe(bare_phone.clone())
         .await
         .unwrap();
-    let sent = decode_sent_iq(&transport, 2).await;
+    let sent = decode_sent_iq(&transport, 4).await;
     assert_presence(sent.get(), "subscribe", &bare_lid);
     assert_eq!(sent_token(sent.get()), None);
     client.presence().unsubscribe(&bare_phone).await.unwrap();
@@ -519,5 +533,45 @@ async fn reconnect_groups_aliases_across_windows() {
         }
     }
     assert_eq!(alias_stanzas, 1);
+    client.signal_shutdown_sync();
+}
+
+/// Learning a mapping must not move a token row whose key is already
+/// known as a different contact's LID.
+#[tokio::test]
+async fn mapping_learn_does_not_move_a_known_lid_token_row() {
+    let (client, _transport) = create_iq_test_client().await;
+    let digit_lid_phone = Jid::pn("12025550191");
+    let digit_lid = Jid::lid("12025550190");
+    client
+        .add_lid_pn_mapping(
+            &digit_lid.user,
+            &digit_lid_phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    store_token(&client, &digit_lid.user, b"synthetic-digit-lid-token").await;
+
+    let phone = Jid::pn("12025550190");
+    let lid = Jid::lid("100000000000290");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Other,
+        )
+        .await
+        .unwrap();
+
+    let backend = client.persistence_manager.backend();
+    assert!(
+        backend
+            .get_tc_token(&digit_lid.user)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(backend.get_tc_token(&lid.user).await.unwrap().is_none());
     client.signal_shutdown_sync();
 }

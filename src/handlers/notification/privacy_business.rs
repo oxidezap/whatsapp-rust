@@ -54,6 +54,12 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         return;
     }
 
+    // Recorded before learning: a newly proven addressee needs a retry
+    // even when the delivered token is older than the stored one.
+    let recorded_target = from_jid
+        .as_ref()
+        .and_then(|from| client.presence_subscription_target(from));
+
     // The notification proves the PN-to-LID pair; learn it so later
     // resolution (reconnect included) follows the mapping, and a retired
     // mapping stops resolving instead of a recorded target resurrecting it.
@@ -94,8 +100,16 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         }
     }
 
-    // Re-subscribe presence with the updated token.
-    if token_stored && let Some(from) = &from_jid {
+    let addressee_changed = match (&recorded_target, &sender_lid_jid) {
+        (Some(recorded), Some(lid)) => *recorded != wacore_binary::Jid::lid(lid.user.as_str()),
+        _ => false,
+    };
+
+    // Re-subscribe presence with the updated token, or to the newly
+    // proven addressee when the token itself did not change.
+    if (token_stored || addressee_changed)
+        && let Some(from) = &from_jid
+    {
         // The notification's PN and the active presence key can be different
         // namespaces. Prefer the tracked LID, retaining legacy PN subscriptions.
         let lid = if let Some(lid) = sender_lid_jid {

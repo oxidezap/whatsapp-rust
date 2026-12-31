@@ -1,9 +1,11 @@
 use super::target;
 use super::{Presence, RESUBSCRIBE_WINDOW};
-use crate::client::Client;
+use crate::client::{Client, ClientError};
 use log::{debug, warn};
 use std::collections::HashMap;
-use wacore_binary::Jid;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use wacore_binary::{Jid, Node};
 
 /// Tracked presence subscriptions plus the lock ordering alias
 /// subscribe/unsubscribe/retry sends against tracking updates.
@@ -13,7 +15,124 @@ pub(crate) struct PresenceState {
     pub(super) ops: async_lock::Mutex<()>,
 }
 
+/// What a presence send must record once the sender has accepted it.
+#[derive(Clone, Copy)]
+pub(super) enum PresenceClaimAction {
+    Track,
+    Update,
+    Restore,
+}
+
+/// Tracking update owed by an in-flight presence send. Dropping the
+/// future after the sender accepted the stanza does not stop its
+/// transmission, so a cancelled subscribe/retry still records its
+/// addressee and a cancelled unsubscribe does not resurrect tracking;
+/// a send cancelled before acceptance records nothing (and restores a
+/// claimed unsubscribe, whose stanza never queued).
+pub(super) struct PresenceSendClaim<'a> {
+    client: &'a Client,
+    caller: Option<Jid>,
+    target: Jid,
+    action: PresenceClaimAction,
+    accepted: Arc<AtomicBool>,
+}
+
+impl<'a> PresenceSendClaim<'a> {
+    pub(super) fn new(
+        client: &'a Client,
+        caller: Jid,
+        target: Jid,
+        action: PresenceClaimAction,
+    ) -> Self {
+        Self {
+            client,
+            caller: Some(caller),
+            target,
+            action,
+            accepted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(super) fn accepted(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.accepted)
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.caller = None;
+    }
+
+    /// A claimed unsubscribe whose send reported an error: the stanza
+    /// may never have transmitted, so the subscription stays ours.
+    pub(super) fn restore_now(&mut self) {
+        if let Some(caller) = self.caller.take() {
+            self.client
+                .restore_presence_subscription(caller, self.target.clone());
+        }
+    }
+}
+
+impl Drop for PresenceSendClaim<'_> {
+    fn drop(&mut self) {
+        let Some(caller) = self.caller.take() else {
+            return;
+        };
+        let accepted = self.accepted.load(Ordering::Acquire);
+        match self.action {
+            PresenceClaimAction::Track if accepted => {
+                self.client
+                    .track_presence_subscription(caller, self.target.clone());
+            }
+            PresenceClaimAction::Update if accepted => {
+                self.client
+                    .update_presence_subscription_target(&caller, self.target.clone());
+            }
+            PresenceClaimAction::Restore if !accepted => {
+                self.client
+                    .restore_presence_subscription(caller, self.target.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Client {
+    /// Send a presence stanza, setting `accepted` once the sender has
+    /// taken the job (see [`PresenceSendClaim`]).
+    pub(super) async fn send_presence_node(
+        &self,
+        node: Node,
+        accepted: &AtomicBool,
+    ) -> Result<(), ClientError> {
+        let socket = self.get_noise_socket()?;
+        self.send_node_on_socket_observed_accepted(node, None, socket, Some(accepted), None)
+            .await
+    }
+
+    /// Send under a claim: success disarms it, an error restores a
+    /// claimed unsubscribe and disarms the rest. Cancellation drops
+    /// the claim, which settles tracking from the accepted flag.
+    pub(super) async fn send_presence_claimed(
+        &self,
+        node: Node,
+        claim: &mut PresenceSendClaim<'_>,
+    ) -> Result<(), ClientError> {
+        let accepted = claim.accepted();
+        match self.send_presence_node(node, &accepted).await {
+            Ok(()) => {
+                claim.disarm();
+                Ok(())
+            }
+            Err(err) => {
+                if matches!(claim.action, PresenceClaimAction::Restore) {
+                    claim.restore_now();
+                } else {
+                    claim.disarm();
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Caller JID -> addressee actually subscribed. Recording the sent
     /// target is what lets unsubscribe cancel the right address after a
     /// mapping change, and lets PN/LID aliases of one contact share a

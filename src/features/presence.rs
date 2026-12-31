@@ -10,6 +10,7 @@ use wacore_binary::builder::NodeBuilder;
 #[path = "presence/subscriptions.rs"]
 mod subscriptions;
 pub(crate) use subscriptions::PresenceState;
+use subscriptions::{PresenceClaimAction, PresenceSendClaim};
 #[path = "presence/target.rs"]
 mod target;
 
@@ -170,7 +171,13 @@ impl<'a> Presence<'a> {
         // runs entirely before this (and this subscribe re-establishes the
         // subscription) or sees this alias tracked and leaves it alone.
         let _op = self.client.presence_state.ops.lock().await;
-        self.client.send_node(node).await?;
+        let mut claim = PresenceSendClaim::new(
+            self.client,
+            jid.clone(),
+            target.clone(),
+            PresenceClaimAction::Track,
+        );
+        self.client.send_presence_claimed(node, &mut claim).await?;
         self.client.track_presence_subscription(jid.clone(), target);
         Ok(())
     }
@@ -231,7 +238,13 @@ impl<'a> Presence<'a> {
         if !self.client.is_presence_subscription_tracked(jid) {
             return Ok(());
         }
-        self.client.send_node(node).await?;
+        let mut claim = PresenceSendClaim::new(
+            self.client,
+            jid.clone(),
+            target.addressee.clone(),
+            PresenceClaimAction::Update,
+        );
+        self.client.send_presence_claimed(node, &mut claim).await?;
         self.client
             .update_presence_subscription_target(jid, target.addressee);
         Ok(())
@@ -272,42 +285,20 @@ impl<'a> Presence<'a> {
                 (target, false)
             }
         };
-        // Restore the claim if the send fails or this future is cancelled
-        // mid-send: the subscription is then still ours to cancel later.
-        let mut claim = claimed.then(|| PresenceClaim {
-            client: self.client,
-            caller: Some(jid.clone()),
-            target: target.clone(),
+        let mut claim = claimed.then(|| {
+            PresenceSendClaim::new(
+                self.client,
+                jid.clone(),
+                target.clone(),
+                PresenceClaimAction::Restore,
+            )
         });
         let node = self.build_unsubscription_node(&target);
-        self.client.send_node(node).await?;
-        if let Some(claim) = claim.as_mut() {
-            claim.disarm();
+        match claim.as_mut() {
+            Some(claim) => self.client.send_presence_claimed(node, claim).await?,
+            None => self.client.send_node(node).await?,
         }
         Ok(())
-    }
-}
-
-/// A claimed unsubscribe entry, restored on drop unless disarmed after a
-/// successful send.
-struct PresenceClaim<'a> {
-    client: &'a Client,
-    caller: Option<Jid>,
-    target: Jid,
-}
-
-impl PresenceClaim<'_> {
-    fn disarm(&mut self) {
-        self.caller = None;
-    }
-}
-
-impl Drop for PresenceClaim<'_> {
-    fn drop(&mut self) {
-        if let Some(caller) = self.caller.take() {
-            self.client
-                .restore_presence_subscription(caller, self.target.clone());
-        }
     }
 }
 
