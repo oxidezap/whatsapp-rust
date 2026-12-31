@@ -179,8 +179,8 @@ fn sent_token(node: &wacore_binary::NodeRef<'_>) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
-/// PN and LID aliases share one server subscription: dropping one alias
-/// sends nothing while the other remains, across repeated cycles.
+/// PN and LID aliases share one server subscription: dropping one alias sends nothing while the
+/// other remains, across repeated cycles.
 #[tokio::test]
 async fn pn_and_lid_aliases_share_one_subscription() {
     let (client, transport) = create_iq_test_client().await;
@@ -229,9 +229,8 @@ async fn pn_and_lid_aliases_share_one_subscription() {
     client.signal_shutdown_sync();
 }
 
-/// Unsubscribe cancels the addressee that was actually subscribed, even
-/// when the mapping is learned or changes between subscribe and
-/// unsubscribe; the next cycle follows the new mapping.
+/// Unsubscribe cancels the addressee that was actually subscribed, even when the mapping is learned
+/// or changes between subscribe and unsubscribe; the next cycle follows the new mapping.
 #[tokio::test]
 async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     let (client, transport) = create_iq_test_client().await;
@@ -270,8 +269,7 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     let sent = decode_sent_iq(&transport, 2).await;
     assert_presence(sent.get(), "unsubscribe", &phone);
 
-    // The next cycle subscribes the LID; a remap after that must not
-    // retarget its unsubscribe either.
+    // Next cycle subscribes the LID; a remap must not retarget its unsubscribe.
     client.presence().subscribe(phone.clone()).await.unwrap();
     let sent = decode_sent_iq(&transport, 3).await;
     assert_presence(sent.get(), "subscribe", &lid);
@@ -296,9 +294,8 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     client.signal_shutdown_sync();
 }
 
-/// Hosted PN callers resolve like PN callers, hosted-LID callers address
-/// the bare LID, and a group subscription never carries a contact token
-/// whose digits happen to match the group id.
+/// Hosted PN callers resolve like PN callers, hosted-LID callers address the bare LID, and a group
+/// subscription never carries a contact token whose digits happen to match the group id.
 #[tokio::test]
 async fn hosted_callers_resolve_and_group_carries_no_token() {
     let (client, transport) = create_iq_test_client().await;
@@ -350,10 +347,9 @@ async fn hosted_callers_resolve_and_group_carries_no_token() {
     client.signal_shutdown_sync();
 }
 
-/// The token follows the same resolution as the addressee: a mapping that
-/// exists only in storage still yields its LID token on reconnect, a
-/// legacy PN-row token is still sent to the resolved LID, and another
-/// LID's token is never paired with this addressee.
+/// The token follows the same resolution as the addressee: a mapping that exists only in storage
+/// still yields its LID token on reconnect, a legacy PN-row token is still sent to the resolved
+/// LID, and another LID's token is never paired with this addressee.
 #[tokio::test]
 async fn token_key_follows_the_resolved_addressee() {
     let (client, transport) = create_iq_test_client().await;
@@ -403,8 +399,7 @@ async fn token_key_follows_the_resolved_addressee() {
         Some(&b"synthetic-legacy-pn-token"[..])
     );
     client.presence().unsubscribe(&legacy_phone).await.unwrap();
-    // The storage read warmed the cache with migration still pending:
-    // a repeat subscribe must keep finding the legacy row.
+    // Storage warmed the cache; a repeat subscribe keeps finding the legacy row.
     client
         .presence()
         .subscribe(legacy_phone.clone())
@@ -418,9 +413,7 @@ async fn token_key_follows_the_resolved_addressee() {
     );
     client.presence().unsubscribe(&legacy_phone).await.unwrap();
 
-    // The mapping is warm, so a token row keyed by the phone digits can
-    // only belong to a different contact whose LID spells that number:
-    // the stanza goes bare rather than carrying it.
+    // Warm mapping: a phone-digit row is another contact's LID token; go bare.
     let bare_phone = Jid::pn("12025550186");
     let bare_lid = Jid::lid("100000000000287");
     client
@@ -445,8 +438,8 @@ async fn token_key_follows_the_resolved_addressee() {
     client.signal_shutdown_sync();
 }
 
-/// Concurrent alias unsubscribes elect exactly one sender: the shared
-/// subscription is cancelled once, not left active with no local owner.
+/// Concurrent alias unsubscribes elect exactly one sender: the shared subscription is cancelled
+/// once, not left active with no local owner.
 #[tokio::test]
 async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
     let (client, transport) = create_iq_test_client().await;
@@ -476,9 +469,8 @@ async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
     client.signal_shutdown_sync();
 }
 
-/// A recorded target alone is not proof after the mapping is retired
-/// (the number changed owners): reconnect follows the mapping, not the
-/// last address sent.
+/// A recorded target alone is not proof after the mapping is retired (the number changed owners):
+/// reconnect follows the mapping, not the last address sent.
 #[tokio::test]
 async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     let (client, transport) = create_iq_test_client().await;
@@ -494,8 +486,7 @@ async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     assert_presence(sent.get(), "subscribe", &phone);
     assert_eq!(sent_token(sent.get()), None);
     client.presence().unsubscribe(&phone).await.unwrap();
-    // Both addressees subscribed this generation stay owned, so both
-    // are cancelled (order is set iteration order).
+    // Both addressees subscribed this generation are cancelled.
     assert_eq!(transport.sent_count(), 3);
     let mut cancelled = Vec::new();
     for index in 1..3 {
@@ -511,9 +502,9 @@ async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     client.signal_shutdown_sync();
 }
 
-/// Alias grouping does not depend on window boundaries: with more tracked
-/// callers than one resubscribe window, PN+LID aliases still share one
-/// stanza, and it carries the legacy PN-row token.
+/// Alias grouping does not depend on window boundaries: with more tracked callers than one
+/// resubscribe window, PN+LID aliases still share one stanza, and it carries the legacy PN-row
+/// token.
 #[tokio::test]
 async fn reconnect_groups_aliases_across_windows() {
     let (client, transport) = create_iq_test_client().await;
@@ -547,8 +538,8 @@ async fn reconnect_groups_aliases_across_windows() {
     client.signal_shutdown_sync();
 }
 
-/// Learning a mapping must not move a token row whose key is already
-/// known as a different contact's LID.
+/// Learning a mapping must not move a token row whose key is already known as a different contact's
+/// LID.
 #[tokio::test]
 async fn mapping_learn_does_not_move_a_known_lid_token_row() {
     let (client, _transport) = create_iq_test_client().await;
@@ -587,8 +578,8 @@ async fn mapping_learn_does_not_move_a_known_lid_token_row() {
     client.signal_shutdown_sync();
 }
 
-/// Re-subscribing after a remap keeps ownership of the previous
-/// addressee: unsubscribe cancels both.
+/// Re-subscribing after a remap keeps ownership of the previous addressee: unsubscribe cancels
+/// both.
 #[tokio::test]
 async fn resubscribe_after_remap_cancels_both_addressees() {
     let (client, transport) = create_iq_test_client().await;
@@ -629,8 +620,8 @@ async fn resubscribe_after_remap_cancels_both_addressees() {
     client.signal_shutdown_sync();
 }
 
-/// A retry naming a retired LID must not switch the subscription
-/// back after a remap, even when it arrives after the new subscribe.
+/// A retry naming a retired LID must not switch the subscription back after a remap, even when it
+/// arrives after the new subscribe.
 #[tokio::test]
 async fn retry_to_a_retired_lid_is_skipped_after_remap() {
     let (client, transport) = create_iq_test_client().await;
@@ -661,9 +652,8 @@ async fn retry_to_a_retired_lid_is_skipped_after_remap() {
     client.signal_shutdown_sync();
 }
 
-/// A refresh through one alias records the shared addressee on every
-/// active alias, so dropping the refreshed alias cannot cancel a
-/// subscription the other alias still holds.
+/// A refresh through one alias records the shared addressee on every active alias, so dropping the
+/// refreshed alias cannot cancel a subscription the other alias still holds.
 #[tokio::test]
 async fn retry_records_the_addressee_on_every_alias() {
     let (client, transport) = create_iq_test_client().await;
@@ -678,8 +668,7 @@ async fn retry_records_the_addressee_on_every_alias() {
         .await
         .unwrap();
     store_token(&client, &lid.user, b"synthetic-alias-token").await;
-    // The PN subscription predates the mapping; only the LID caller
-    // holds the LID addressee before the refresh.
+    // PN subscription predates the mapping; only LID holds the addressee.
     client.track_presence_subscription(phone.clone(), phone.clone());
     client.track_presence_subscription(lid.clone(), lid.clone());
 
@@ -703,9 +692,8 @@ async fn retry_records_the_addressee_on_every_alias() {
     client.signal_shutdown_sync();
 }
 
-/// The reconnect recheck accepts an older-generation entry that
-/// gained its addressee after the snapshot, but not a same-generation
-/// superset left by a newer direct subscribe.
+/// The reconnect recheck accepts an older-generation entry that gained its addressee after the
+/// snapshot, but not a same-generation superset left by a newer direct subscribe.
 #[tokio::test]
 async fn walk_recheck_accepts_older_generation_superset() {
     let (client, _transport) = create_iq_test_client().await;
@@ -730,8 +718,8 @@ async fn walk_recheck_accepts_older_generation_superset() {
     client.signal_shutdown_sync();
 }
 
-/// A delayed refresh for a retired LID must not record it on the phone
-/// alias that now resolves elsewhere; a storage-only mapping still does.
+/// A delayed refresh for a retired LID must not record it on the phone alias that now resolves
+/// elsewhere; a storage-only mapping still does.
 #[tokio::test]
 async fn retry_alias_recording_follows_the_current_mapping() {
     let (client, transport) = create_iq_test_client().await;
@@ -786,8 +774,8 @@ async fn retry_alias_recording_follows_the_current_mapping() {
     client.signal_shutdown_sync();
 }
 
-/// Hydrating a storage-only mapping marks the legacy token row, not
-/// the full discovery migration a remap would inherit.
+/// Hydrating a storage-only mapping marks the legacy token row, not the full discovery migration a
+/// remap would inherit.
 #[tokio::test]
 async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
     let (client, _transport) = create_iq_test_client().await;
