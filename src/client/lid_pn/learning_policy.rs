@@ -355,7 +355,7 @@ impl Client {
             {
                 log::warn!("dropping ambiguous PN tc token on remap failed: {error}");
             }
-            if let Some(current) = current_lid.as_deref() {
+            if let Some(current) = current_lid {
                 self.lid_pn_cache
                     .set_legacy_token_pending(phone_number, current, false)
                     .await;
