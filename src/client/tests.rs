@@ -3631,9 +3631,11 @@ fn client_size_pins_runtime_cache_config_saving() {
         size_of::<std::sync::Mutex<T>>() - size_of::<T>()
     }
 
-    // The old Linux base of 3208 B included two 32 B waiter registries and
-    // 80 B of mutex overhead. Keep the protected data in the fixed budget.
+    // Old Linux base 3208 B: two 32 B waiter registries, 80 B mutex overhead.
+    // Presence state allocates on first use; its inline slot is now the cell.
     let mut expected = 3064
+        - (size_of::<std::sync::Mutex<HashSet<Jid>>>()
+            - size_of::<crate::features::PresenceState>())
         + size_of::<Arc<NodeWaiterEntries<OwnedNodeRef>>>()
         + size_of::<Arc<NodeWaiterEntries<Node>>>()
         + size_of::<std::sync::Mutex<HashMap<String, crate::features::MediaReuploadInFlight>>>()
@@ -3641,13 +3643,11 @@ fn client_size_pins_runtime_cache_config_saving() {
         + size_of::<crate::handlers::call::pending_offers::PendingOffers>()
         + size_of::<crate::retry::HistoryPayloadRegistryCell>()
         + size_of::<Option<Arc<dyn crate::ConnectAdmission>>>();
-    // Eight word-aligned payloads share the same mutex overhead in
+    // Eight word-aligned payloads share the same mutex overhead:
     // connection_shutdown, message_processing_semaphore, offline_receipt_buffer,
     // inbound_commit_batch, dispatched_messages, pending_device_sync,
-    // pending_group_device_resync and saver_handle. The two 4-byte-aligned
-    // payloads below cost less to wrap on Windows. The pending_device_sync
-    // slot stays at its old Mutex<HashSet<Jid>> size in the base and is
-    // converted to the current representation by the derived term below.
+    // pending_group_device_resync, saver_handle. Two 4-byte-aligned payloads
+    // cost less on Windows; pending_device_sync converts via the term below.
     expected += 8 * mutex_overhead::<usize>()
         + mutex_overhead::<Option<ProtocolTerminalReason>>()
         + mutex_overhead::<Option<wacore::types::events::AppVersionFallback>>();
