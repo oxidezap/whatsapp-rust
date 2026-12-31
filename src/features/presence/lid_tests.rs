@@ -115,7 +115,6 @@ async fn missing_mapping_is_fetched_before_subscribing() {
 #[tokio::test]
 async fn lid_and_group_presence_subscriptions_are_not_rewritten() {
     let (client, transport) = create_iq_test_client().await;
-    // A different namespace with the same digits must not use this mapping.
     client
         .add_lid_pn_mapping("100000000000272", "12025550172", LearningSource::Usync)
         .await
@@ -210,7 +209,6 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     let phone = Jid::pn("12025550181");
     let lid = Jid::lid("100000000000281");
     let remapped = Jid::lid("100000000000282");
-    // No mapping anywhere: USync answers empty and the PN is subscribed.
     let task = {
         let client = client.clone();
         let phone = phone.clone();
@@ -227,7 +225,6 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     task.await.unwrap().unwrap();
     let sent = decode_sent_iq(&transport, 1).await;
     assert_presence(sent.get(), "subscribe", &phone);
-    // Learning the mapping must not retarget the pending unsubscribe.
     client
         .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
         .await
@@ -235,7 +232,6 @@ async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
     client.presence().unsubscribe(&phone).await.unwrap();
     let sent = decode_sent_iq(&transport, 2).await;
     assert_presence(sent.get(), "unsubscribe", &phone);
-    // Next cycle subscribes the LID; a remap must not retarget its unsubscribe.
     client.presence().subscribe(phone.clone()).await.unwrap();
     let sent = decode_sent_iq(&transport, 3).await;
     assert_presence(sent.get(), "subscribe", &lid);
@@ -349,7 +345,6 @@ async fn token_key_follows_the_resolved_addressee() {
         Some(&b"synthetic-legacy-pn-token"[..])
     );
     client.presence().unsubscribe(&legacy_phone).await.unwrap();
-    // Storage warmed the cache; a repeat subscribe keeps finding the legacy row.
     client
         .presence()
         .subscribe(legacy_phone.clone())
@@ -362,7 +357,6 @@ async fn token_key_follows_the_resolved_addressee() {
         Some(&b"synthetic-legacy-pn-token"[..])
     );
     client.presence().unsubscribe(&legacy_phone).await.unwrap();
-    // Warm mapping: a phone-digit row is another contact's LID token; go bare.
     let bare_phone = Jid::pn("12025550186");
     let bare_lid = Jid::lid("100000000000287");
     client
@@ -469,7 +463,6 @@ async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     assert_presence(sent.get(), "subscribe", &phone);
     assert_eq!(sent_token(sent.get()), None);
     client.presence().unsubscribe(&phone).await.unwrap();
-    // Both addressees subscribed this generation are cancelled.
     assert_eq!(transport.sent_count(), 3);
     let mut cancelled = Vec::new();
     for index in 1..3 {
@@ -540,14 +533,17 @@ async fn mapping_learn_does_not_move_a_known_lid_token_row() {
         .await
         .unwrap();
     let backend = client.persistence_manager.backend();
-    assert!(
-        backend
-            .get_tc_token(&digit_lid.user)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let row = backend.get_tc_token(&digit_lid.user).await.unwrap();
+    assert!(row.is_some());
     assert!(backend.get_tc_token(&lid.user).await.unwrap().is_none());
+    // A later remap of the phone must not delete the digit-LID row either.
+    let remapped = Jid::lid("100000000000294");
+    client
+        .add_lid_pn_mapping(&remapped.user, &phone.user, LearningSource::Usync)
+        .await
+        .unwrap();
+    let row = backend.get_tc_token(&digit_lid.user).await.unwrap();
+    assert!(row.is_some());
     client.signal_shutdown_sync();
 }
 
@@ -621,7 +617,6 @@ async fn retry_records_the_addressee_on_every_alias() {
         .await
         .unwrap();
     store_token(&client, &lid.user, b"synthetic-alias-token").await;
-    // PN subscription predates the mapping; only LID holds the addressee.
     client.track_presence_subscription(phone.clone(), phone.clone());
     client.track_presence_subscription(lid.clone(), lid.clone());
     client

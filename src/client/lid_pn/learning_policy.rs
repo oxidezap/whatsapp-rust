@@ -100,10 +100,6 @@ impl Client {
             }
         }
         let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
-        // A proven sender pair never replaces a different current LID:
-        // the notification may be delayed past a remap, and this check
-        // runs under the mutation guard, so a mapping committed after
-        // the caller's stale check is safe. Re-resolve authoritatively.
         if kind == LearnKind::ProvenSender
             && current_lid.as_deref().is_some_and(|current| current != lid)
         {
@@ -263,8 +259,19 @@ impl Client {
                 && (current_lid.as_deref().is_some_and(|current| current != lid)
                     || (current_lid.is_none() && !discovery))
             {
+                // Bare-digit key: a same-digit LID of another contact
+                // (cached or stored) owns this row; never delete theirs.
                 let backend = self.persistence_manager.backend();
-                if let Err(error) = backend.delete_tc_token(phone_number).await {
+                let digit_owner = match self.lid_pn_cache.get_phone_number(phone_number).await {
+                    Some(owner) => Some(owner),
+                    None => match backend.get_lid_mapping(phone_number).await {
+                        Ok(row) => row.map(|row| row.phone_number),
+                        Err(_) => Some(String::new()),
+                    },
+                };
+                if digit_owner.is_none_or(|owner| owner == phone_number)
+                    && let Err(error) = backend.delete_tc_token(phone_number).await
+                {
                     log::warn!("dropping ambiguous PN tc token on remap failed: {error}");
                 }
                 if let Some(current) = current_lid.as_deref() {
