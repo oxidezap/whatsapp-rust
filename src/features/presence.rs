@@ -273,8 +273,8 @@ impl<'a> Presence<'a> {
         // leave exactly one caller responsible for the stanzas, not zero.
         // Every addressee this caller subscribed this generation and no
         // alias still holds gets its own cancellation.
-        let (targets, claimed) = match self.client.claim_presence_unsubscribe(jid) {
-            Some(targets) => (targets, true),
+        let (targets, claimed_generation) = match self.client.claim_presence_unsubscribe(jid) {
+            Some((targets, generation)) => (targets, Some(generation)),
             None => {
                 let target = self.client.presence_target(jid, false).await.addressee;
                 if self
@@ -283,16 +283,18 @@ impl<'a> Presence<'a> {
                 {
                     return Ok(());
                 }
-                (vec![target], false)
+                (vec![target], None)
             }
         };
-        let mut claim = claimed.then(|| {
-            PresenceSendClaim::new(
+        let mut claim = claimed_generation.map(|generation| {
+            let mut claim = PresenceSendClaim::new(
                 self.client,
                 jid.clone(),
                 targets.clone(),
                 PresenceClaimAction::Restore,
-            )
+            );
+            claim.generation = generation;
+            claim
         });
         for target in &targets {
             let node = self.build_unsubscription_node(target);

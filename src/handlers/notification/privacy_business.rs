@@ -77,7 +77,18 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
     // The notification proves the PN-to-LID pair; learn it so later
     // resolution (reconnect included) follows the mapping, and a retired
     // mapping stops resolving instead of a recorded target resurrecting it.
-    if !stale_sender
+    // A conflicting pair whose reverse mapping is already known is a
+    // genuine remap candidate: let the learn policy queue USync
+    // reconciliation. An unseen former pair is never learned.
+    let reverse_known = match (&from_jid, &sender_lid_jid) {
+        (Some(from), Some(lid)) if stale_sender => client
+            .lid_pn_cache
+            .get_phone_number(&lid.user)
+            .await
+            .is_some_and(|owner| owner.as_str() == from.user.as_str()),
+        _ => false,
+    };
+    if (!stale_sender || reverse_known)
         && let (Some(from), Some(lid)) = (&from_jid, &sender_lid_jid)
         && from.server.is_pn_family()
         && lid.server.is_lid_family()
@@ -126,6 +137,19 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
     // proven addressee when the token itself did not change.
     // A direct subscription to the sender LID still refreshes: only
     // the PN caller's subscription is protected from switching back.
+    // The mapping may have moved while learning or storing; recheck
+    // before retrying the PN subscription to the sender LID.
+    let current_lid_after = match &from_jid {
+        Some(from) if from.server.is_pn_family() => {
+            client.lid_pn_cache.get_current_lid(&from.user).await
+        }
+        _ => None,
+    };
+    let stale_sender = stale_sender
+        || match (&sender_lid_jid, &current_lid_after) {
+            (Some(lid), Some(current)) => current.as_str() != lid.user.as_str(),
+            _ => false,
+        };
     let direct_lid_tracked = sender_lid_jid
         .as_ref()
         .is_some_and(|lid| client.is_presence_subscription_tracked(lid));

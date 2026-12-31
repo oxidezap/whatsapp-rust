@@ -507,7 +507,7 @@ async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
         cancelled.push(sent.get().attrs().optional_jid("to").unwrap());
     }
     cancelled.sort_by(|a, b| a.user.cmp(&b.user));
-    assert_eq!(cancelled, vec![phone, lid]);
+    assert_eq!(cancelled, vec![lid, phone]);
     client.signal_shutdown_sync();
 }
 

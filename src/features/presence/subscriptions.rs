@@ -27,7 +27,7 @@ pub(super) struct PresenceSubscription {
 
 /// One reconnect-walk group: aliases sharing an addressee, with the
 /// recorded targets each alias had at snapshot time.
-type PresenceWalkEntry = (Vec<(Jid, HashSet<Jid>)>, target::PresenceTarget);
+type PresenceWalkEntry = (Vec<(Jid, HashSet<Jid>, u64)>, target::PresenceTarget);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresenceSubscriptionState {
@@ -56,6 +56,7 @@ pub(super) struct PresenceSendClaim<'a> {
     caller: Option<Jid>,
     targets: Vec<Jid>,
     claimed: Vec<Jid>,
+    pub(super) generation: u64,
     in_flight: Option<Jid>,
     action: PresenceClaimAction,
     accepted: Arc<AtomicBool>,
@@ -73,6 +74,7 @@ impl<'a> PresenceSendClaim<'a> {
             caller: Some(caller),
             claimed: targets.clone(),
             targets,
+            generation: client.presence_generation(),
             in_flight: None,
             action,
             accepted: Arc::new(AtomicBool::new(false)),
@@ -95,6 +97,7 @@ impl<'a> PresenceSendClaim<'a> {
                 caller,
                 std::mem::take(&mut self.targets),
                 std::mem::take(&mut self.claimed),
+                self.generation,
             );
         }
     }
@@ -139,6 +142,7 @@ impl Drop for PresenceSendClaim<'_> {
                         caller,
                         remaining,
                         std::mem::take(&mut self.claimed),
+                        self.generation,
                     );
                 }
             }
@@ -239,7 +243,7 @@ impl Client {
     /// no other alias still holds. The entry stays, marked
     /// unsubscribing, so a reconnect snapshot taken mid-claim settles
     /// against the outcome instead of missing the caller.
-    pub(crate) fn claim_presence_unsubscribe(&self, jid: &Jid) -> Option<Vec<Jid>> {
+    pub(crate) fn claim_presence_unsubscribe(&self, jid: &Jid) -> Option<(Vec<Jid>, u64)> {
         let mut subscriptions = self.lock_presence_subscriptions();
         let entry = subscriptions.get(jid)?;
         if entry.state != PresenceSubscriptionState::Active {
@@ -259,12 +263,13 @@ impl Client {
             })
             .cloned()
             .collect();
+        let entry_generation = entry.generation;
         if targets.is_empty() {
             subscriptions.remove(jid);
         } else if let Some(entry) = subscriptions.get_mut(jid) {
             entry.state = PresenceSubscriptionState::Unsubscribing;
         }
-        Some(targets)
+        Some((targets, entry_generation))
     }
 
     /// Drop a claimed entry whose unsubscribe stanzas all sent.
@@ -285,8 +290,8 @@ impl Client {
         jid: Jid,
         remaining: Vec<Jid>,
         claimed: Vec<Jid>,
+        generation: u64,
     ) {
-        let generation = self.presence_generation();
         let mut subscriptions = self.lock_presence_subscriptions();
         let entry = subscriptions
             .entry(jid)
@@ -296,6 +301,7 @@ impl Client {
                 state: PresenceSubscriptionState::Active,
             });
         entry.state = PresenceSubscriptionState::Active;
+        entry.generation = generation;
         // Targets shared with an alias were never claimed; they stay
         // owned alongside the ones that failed to cancel.
         entry.targets.retain(|target| !claimed.contains(target));
@@ -351,10 +357,10 @@ impl Client {
 
     /// Snapshot for the reconnect walk, claimed entries included with
     /// their recorded targets for the stale-write recheck.
-    fn presence_subscription_snapshot(&self) -> Vec<(Jid, HashSet<Jid>)> {
+    fn presence_subscription_snapshot(&self) -> Vec<(Jid, HashSet<Jid>, u64)> {
         self.lock_presence_subscriptions()
             .iter()
-            .map(|(jid, entry)| (jid.clone(), entry.targets.clone()))
+            .map(|(jid, entry)| (jid.clone(), entry.targets.clone(), entry.generation))
             .collect()
     }
 
@@ -367,12 +373,14 @@ impl Client {
         &self,
         jid: &Jid,
         targets: &HashSet<Jid>,
+        generation: u64,
         addressee: &Jid,
     ) -> bool {
         self.lock_presence_subscriptions()
             .get(jid)
             .is_some_and(|entry| {
                 entry.state == PresenceSubscriptionState::Active
+                    && entry.generation == generation
                     && (&entry.targets == targets
                         || (entry.targets.is_subset(targets) && entry.targets.contains(addressee)))
             })
@@ -426,7 +434,7 @@ impl Client {
         // Resolve and group every caller first: alias grouping must not
         // depend on where a window boundary happens to fall.
         let mut entries: Vec<PresenceWalkEntry> = Vec::new();
-        for (jid, recorded) in &snapshot {
+        for (jid, recorded, generation) in &snapshot {
             let target = self.presence_target(jid, false).await;
             match entries
                 .iter_mut()
@@ -435,12 +443,12 @@ impl Client {
                 // Prefer the alias whose token keys include the legacy
                 // PN-row fallback, so sharing a stanza loses no token.
                 Some((callers, known)) => {
-                    callers.push((jid.clone(), recorded.clone()));
+                    callers.push((jid.clone(), recorded.clone(), *generation));
                     if known.token_keys().count() < target.token_keys().count() {
                         *known = target;
                     }
                 }
-                None => entries.push((vec![(jid.clone(), recorded.clone())], target)),
+                None => entries.push((vec![(jid.clone(), recorded.clone(), *generation)], target)),
             }
         }
 
@@ -471,10 +479,15 @@ impl Client {
                 .filter_map(|((callers, target), token)| {
                     let active: Vec<Jid> = callers
                         .into_iter()
-                        .filter(|(jid, recorded)| {
-                            self.presence_subscription_unchanged(jid, recorded, &target.addressee)
+                        .filter(|(jid, recorded, generation)| {
+                            self.presence_subscription_unchanged(
+                                jid,
+                                recorded,
+                                *generation,
+                                &target.addressee,
+                            )
                         })
-                        .map(|(jid, _)| jid)
+                        .map(|(jid, _, _)| jid)
                         .collect();
                     (!active.is_empty()).then(|| {
                         let node = Presence::subscription_node_with_token(&target.addressee, token);
