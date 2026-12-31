@@ -259,16 +259,24 @@ impl Client {
                 && (current_lid.as_deref().is_some_and(|current| current != lid)
                     || (current_lid.is_none() && !discovery))
             {
-                // No PN token row: nothing ambiguous, never block the
-                // remap (or its batch) on the digit-LID lookup.
-                let backend = self.persistence_manager.backend();
-                let has_token_row = match backend.get_tc_token(phone_number).await {
-                    Ok(row) => row.is_some(),
-                    Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
-                };
                 // Bare-digit key: a same-digit LID of another contact
-                // (cached or stored) owns this row; never delete theirs.
-                let digit_owner = match self.lid_pn_cache.get_phone_number(phone_number).await {
+                // owns this row; never delete theirs. Cached owner
+                // decides first, tokenless remap never blocks its batch
+                // on storage, stored owner checked only if a row exists.
+                let backend = self.persistence_manager.backend();
+                let cached_owner = self.lid_pn_cache.get_phone_number(phone_number).await;
+                let has_token_row = if cached_owner
+                    .as_deref()
+                    .is_some_and(|owner| owner != phone_number)
+                {
+                    false
+                } else {
+                    match backend.get_tc_token(phone_number).await {
+                        Ok(row) => row.is_some(),
+                        Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
+                    }
+                };
+                let digit_owner = match cached_owner {
                     Some(owner) => Some(owner),
                     None if !has_token_row => None,
                     None => match backend.get_lid_mapping(phone_number).await {
