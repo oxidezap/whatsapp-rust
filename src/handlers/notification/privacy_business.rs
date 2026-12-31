@@ -50,7 +50,6 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
     };
 
     if received_tokens.is_empty() {
-        debug!(target: "Client/TcToken", "privacy_token notification had no trusted_contact tokens");
         return;
     }
 
@@ -172,13 +171,10 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
             .as_ref()
             .filter(|lid| client.is_presence_subscription_tracked(lid))
             .unwrap_or(from);
-        if let Err(e) = client
+        let _ = client
             .presence()
             .re_subscribe_when_active(target, &storage_key)
-            .await
-        {
-            debug!(target: "Client/TcToken", "Failed to re-subscribe presence for {}: {e}", target.observe());
-        }
+            .await;
     }
 }
 

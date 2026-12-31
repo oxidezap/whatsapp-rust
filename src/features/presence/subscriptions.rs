@@ -316,9 +316,7 @@ impl Client {
             .await
     }
 
-    /// Send under a claim: success disarms it, an error restores a
-    /// claimed unsubscribe and disarms the rest. Cancellation drops
-    /// the claim, which settles tracking from the accepted flag.
+    /// Send under a claim.
     pub(super) async fn send_presence_claimed(
         &self,
         node: Node,
@@ -558,8 +556,6 @@ impl Client {
             })
     }
 
-    /// Record the walk's addressee: a newer generation replaces the
-    /// previous connection's targets, the same generation adds.
     fn record_walk_presence_target(&self, jid: &Jid, target: Jid, generation: u64) {
         self.record_existing_presence_target(jid, target, generation, true);
     }

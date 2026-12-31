@@ -73,7 +73,7 @@
     "src/message/edit_revoke.rs": 1041,
     "src/message/history_durability_tests.rs": 2666,
     "src/message/live_retention.rs": 1499,
-    "src/message/msg_secret.rs": 2068,
+    "src/message/msg_secret.rs": 2067,
     "src/message/raw_pending.rs": 1201,
     "src/message/receive.rs": 4933,
     "src/message/tests.rs": 28880,
