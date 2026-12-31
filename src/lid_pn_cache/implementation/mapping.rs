@@ -242,15 +242,9 @@ impl LidPnCache {
     /// pair: discovery migration pending implies it, and a storage
     /// hydration marks it without owing the full migration.
     pub(crate) async fn has_pending_legacy_token(&self, phone: &str, lid: &str) -> bool {
-        self.pn_to_entry
-            .get(phone)
-            .await
-            .is_some_and(|entry| {
-                &*entry.lid == lid
-                    && (entry.is_legacy_token_pending() || entry.is_migration_pending())
-            })
-            || self.pending_marker("legacy-token:", phone, lid).await
+        self.pn_to_entry.get(phone).await.is_some_and(|entry| {
+            &*entry.lid == lid && (entry.is_legacy_token_pending() || entry.is_migration_pending())
+        }) || self.pending_marker("legacy-token:", phone, lid).await
             || self.migration_pending_marker(phone, lid).await
     }
-
 }

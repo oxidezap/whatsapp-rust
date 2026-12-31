@@ -739,13 +739,27 @@ async fn retry_alias_recording_follows_the_current_mapping() {
     let lid_a = Jid::lid("100000000000298");
     let lid_b = Jid::lid("100000000000299");
     for lid in [&lid_a, &lid_b] {
-        client.add_lid_pn_mapping(&lid.user, &phone.user, crate::lid_pn_cache::LearningSource::Usync).await.unwrap();
+        client
+            .add_lid_pn_mapping(
+                &lid.user,
+                &phone.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
     }
     store_token(&client, &lid_a.user, b"synthetic-retired-alias-token").await;
     client.track_presence_subscription(phone.clone(), lid_b.clone());
     client.track_presence_subscription(lid_a.clone(), lid_a.clone());
-    client.presence().re_subscribe_when_active(&lid_a, &lid_a).await.unwrap();
-    assert_eq!(client.presence_subscription_targets(&phone), Some([lid_b].into_iter().collect()));
+    client
+        .presence()
+        .re_subscribe_when_active(&lid_a, &lid_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.presence_subscription_targets(&phone),
+        Some([lid_b].into_iter().collect())
+    );
     client.presence().unsubscribe(&lid_a).await.unwrap();
     let sent = decode_sent_iq(&transport, transport.sent_count() - 1).await;
     assert_presence(sent.get(), "unsubscribe", &lid_a);
@@ -758,7 +772,11 @@ async fn retry_alias_recording_follows_the_current_mapping() {
     store_token(&client, &lid.user, b"synthetic-storage-alias-token").await;
     client.track_presence_subscription(phone.clone(), phone.clone());
     client.track_presence_subscription(lid.clone(), lid.clone());
-    client.presence().re_subscribe_when_active(&lid, &lid).await.unwrap();
+    client
+        .presence()
+        .re_subscribe_when_active(&lid, &lid)
+        .await
+        .unwrap();
     assert_eq!(
         client.presence_subscription_targets(&phone),
         Some([phone.clone(), lid.clone()].into_iter().collect())
@@ -778,7 +796,17 @@ async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
     put_mapping_backend_only(&client, &phone, &lid).await;
     let entry = client.get_lid_pn_entry(&phone).await.unwrap().unwrap();
     assert_eq!(&*entry.lid, lid.user.as_str());
-    assert!(client.lid_pn_cache.has_pending_legacy_token(&phone.user, &lid.user).await);
-    assert!(!client.lid_pn_cache.has_pending_discovery_migration(&phone.user, &lid.user).await);
+    assert!(
+        client
+            .lid_pn_cache
+            .has_pending_legacy_token(&phone.user, &lid.user)
+            .await
+    );
+    assert!(
+        !client
+            .lid_pn_cache
+            .has_pending_discovery_migration(&phone.user, &lid.user)
+            .await
+    );
     client.signal_shutdown_sync();
 }
