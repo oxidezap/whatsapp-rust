@@ -118,13 +118,20 @@ impl Client {
     /// migration is owed and the phone digits are not already known as
     /// a different contact's LID (that contact's row shares the key).
     async fn legacy_pn_row(&self, jid: &Jid, lid: &str, migration_owed: bool) -> bool {
-        migration_owed
-            && self
-                .lid_pn_cache
-                .get_phone_number(&jid.user)
-                .await
-                .is_none_or(|owner| owner.as_str() == jid.user.as_str())
-            && !lid.is_empty()
+        if !migration_owed || lid.is_empty() {
+            return false;
+        }
+        if let Some(owner) = self.lid_pn_cache.get_phone_number(&jid.user).await {
+            return owner.as_str() == jid.user.as_str();
+        }
+        // Reverse cache miss is not proof: a same-digit LID belonging to
+        // another contact may exist only in storage, and its token row
+        // shares this key. Fail closed on a storage read error.
+        match self.get_lid_pn_entry(&Jid::lid(jid.user.as_str())).await {
+            Ok(Some(entry)) => &*entry.phone_number == jid.user.as_str(),
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     /// The cached LID, plus whether a legacy PN token row may still

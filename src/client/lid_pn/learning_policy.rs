@@ -168,9 +168,8 @@ impl Client {
                 PersistedPairState::Persisted => {
                     if self
                         .lid_pn_cache
-                        .get_current_lid_and_persisted(phone_number)
+                        .has_pending_migration_work(phone_number, lid)
                         .await
-                        .is_some_and(|(current, _, pending)| current == lid && pending)
                     {
                         MigrationWork::MigrationOnly
                     } else {
@@ -247,11 +246,14 @@ impl Client {
                     Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
                 };
             let migration_owed = discovery
-                || self
-                    .lid_pn_cache
-                    .get_current_lid_and_persisted(phone_number)
-                    .await
-                    .is_some_and(|(_, _, pending)| pending);
+                || match current_lid.as_deref() {
+                    Some(current) => {
+                        self.lid_pn_cache
+                            .has_pending_migration_work(phone_number, current)
+                            .await
+                    }
+                    None => false,
+                };
             let wall_time = self.runtime.wall_time_secs();
             let created_at = if fresh_authority {
                 match self

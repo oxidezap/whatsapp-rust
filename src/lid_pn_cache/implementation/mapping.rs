@@ -234,6 +234,14 @@ impl LidPnCache {
         self.pending_marker("legacy-token:", phone, lid).await
     }
 
+    /// Owed registry/discovery work for this pair. Legacy-token-only
+    /// pending is excluded: it schedules token repair for this pair,
+    /// never device/session migration, and a remap must not inherit it.
+    pub(crate) async fn has_pending_migration_work(&self, phone: &str, lid: &str) -> bool {
+        self.has_pending_discovery_migration(phone, lid).await
+            || self.persisted_pair_state(phone, lid).await == PersistedPairState::RegistryPending
+    }
+
     pub(crate) async fn has_pending_discovery_migration(&self, phone: &str, lid: &str) -> bool {
         self.pn_to_entry
             .get(phone)
