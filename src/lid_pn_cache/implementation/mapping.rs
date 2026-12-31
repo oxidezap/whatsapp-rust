@@ -156,9 +156,7 @@ impl LidPnCache {
     }
 
     /// Mark whether a legacy PN-row tcToken may still belong to
-    /// `phone -> lid`. Presence reads this to keep the PN-row fallback
-    /// after a storage hydration; unlike discovery-migration pending
-    /// it schedules no migration work and a remap does not inherit it.
+    /// `phone -> lid`.
     pub(crate) async fn set_legacy_token_pending(&self, phone: &str, lid: &str, pending: bool) {
         self.set_pending_marker(
             "legacy-token:",
@@ -252,8 +250,7 @@ impl LidPnCache {
     }
 
     /// Whether a legacy PN-row tcToken may still belong to this
-    /// pair: discovery migration pending implies it, and a storage
-    /// hydration marks it without owing the full migration.
+    /// pair; discovery-migration pending implies it.
     pub(crate) async fn has_pending_legacy_token(&self, phone: &str, lid: &str) -> bool {
         self.pn_to_entry.get(phone).await.is_some_and(|entry| {
             &*entry.lid == lid && (entry.is_legacy_token_pending() || entry.is_migration_pending())
