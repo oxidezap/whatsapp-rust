@@ -158,6 +158,21 @@ async fn store_token(client: &Client, key: &str, bytes: &[u8]) {
         .unwrap();
 }
 
+async fn put_mapping_backend_only(client: &Client, phone: &Jid, lid: &Jid) {
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+            lid: lid.user.to_string(),
+            phone_number: phone.user.to_string(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: crate::lid_pn_cache::LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+}
+
 fn sent_token(node: &wacore_binary::NodeRef<'_>) -> Option<Vec<u8>> {
     node.get_optional_child("tctoken")
         .and_then(|child| child.content_bytes())
@@ -374,14 +389,7 @@ async fn token_key_follows_the_resolved_addressee() {
     let legacy_phone = Jid::pn("12025550185");
     let legacy_lid = Jid::lid("100000000000285");
     let other_lid = Jid::lid("100000000000286");
-    client
-        .add_lid_pn_mapping(
-            &legacy_lid.user,
-            &legacy_phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
-        .await
-        .unwrap();
+    put_mapping_backend_only(&client, &legacy_phone, &legacy_lid).await;
     store_token(&client, &legacy_phone.user, b"synthetic-legacy-pn-token").await;
     client
         .presence()
@@ -396,8 +404,9 @@ async fn token_key_follows_the_resolved_addressee() {
     );
     client.presence().unsubscribe(&legacy_phone).await.unwrap();
 
-    // Only another LID's token exists: the stanza goes bare rather than
-    // carrying a token stored for a different contact identity.
+    // The mapping is warm, so a token row keyed by the phone digits can
+    // only belong to a different contact whose LID spells that number:
+    // the stanza goes bare rather than carrying it.
     let bare_phone = Jid::pn("12025550186");
     let bare_lid = Jid::lid("100000000000287");
     client
@@ -408,6 +417,7 @@ async fn token_key_follows_the_resolved_addressee() {
         )
         .await
         .unwrap();
+    store_token(&client, &bare_phone.user, b"synthetic-collision-token").await;
     store_token(&client, &other_lid.user, b"synthetic-other-lid-token").await;
     client
         .presence()
@@ -453,29 +463,26 @@ async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
     client.signal_shutdown_sync();
 }
 
-/// A LID proven by an earlier cycle and recorded as the subscribed target
-/// survives reconnect even with no PN-to-LID mapping anywhere, token
-/// included.
+/// A recorded target alone is not proof after the mapping is retired
+/// (the number changed owners): reconnect follows the mapping, not the
+/// last address sent.
 #[tokio::test]
-async fn reconnect_keeps_a_proven_recorded_lid_without_mapping() {
+async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     let (client, transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550191");
     let lid = Jid::lid("100000000000291");
-    store_token(&client, &lid.user, b"synthetic-proven-lid-token").await;
+    store_token(&client, &lid.user, b"synthetic-former-owner-token").await;
     client.track_presence_subscription(phone.clone(), lid.clone());
 
     client
         .resubscribe_presence_subscriptions(client.connection_generation.load(Ordering::SeqCst))
         .await;
     let sent = decode_sent_iq(&transport, 0).await;
-    assert_presence(sent.get(), "subscribe", &lid);
-    assert_eq!(
-        sent_token(sent.get()).as_deref(),
-        Some(&b"synthetic-proven-lid-token"[..])
-    );
+    assert_presence(sent.get(), "subscribe", &phone);
+    assert_eq!(sent_token(sent.get()), None);
     client.presence().unsubscribe(&phone).await.unwrap();
     let sent = decode_sent_iq(&transport, 1).await;
-    assert_presence(sent.get(), "unsubscribe", &lid);
+    assert_presence(sent.get(), "unsubscribe", &phone);
     client.signal_shutdown_sync();
 }
 
@@ -487,14 +494,7 @@ async fn reconnect_groups_aliases_across_windows() {
     let (client, transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550192");
     let lid = Jid::lid("100000000000292");
-    client
-        .add_lid_pn_mapping(
-            &lid.user,
-            &phone.user,
-            crate::lid_pn_cache::LearningSource::Usync,
-        )
-        .await
-        .unwrap();
+    put_mapping_backend_only(&client, &phone, &lid).await;
     store_token(&client, &phone.user, b"synthetic-window-pn-token").await;
     client.track_presence_subscription(phone.clone(), lid.clone());
     client.track_presence_subscription(lid.clone(), lid.clone());

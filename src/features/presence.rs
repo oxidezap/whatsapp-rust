@@ -165,6 +165,10 @@ impl<'a> Presence<'a> {
         let jid = &jid.into();
         debug!("presence subscribe: subscribing to {}", jid.observe());
         let (node, target) = self.build_subscription_node(jid).await;
+        // Send and track under the op lock: an alias unsubscribe either
+        // runs entirely before this (and this subscribe re-establishes the
+        // subscription) or sees this alias tracked and leaves it alone.
+        let _op = self.client.presence_ops.lock().await;
         self.client.send_node(node).await?;
         self.client.track_presence_subscription(jid.clone(), target);
         Ok(())
@@ -222,6 +226,7 @@ impl<'a> Presence<'a> {
         // narrows the window rather than closing it — `send_node` awaits too —
         // but the lookups are the wide half and the re-read costs an
         // uncontended lock.
+        let _op = self.client.presence_ops.lock().await;
         if !self.client.is_presence_subscription_tracked(jid) {
             return Ok(());
         }
@@ -245,6 +250,7 @@ impl<'a> Presence<'a> {
     /// ```
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
         debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
+        let _op = self.client.presence_ops.lock().await;
         // Claim the entry atomically: concurrent alias unsubscribes must
         // leave exactly one caller responsible for the stanza, not zero.
         let (target, claimed) = match self.client.claim_presence_unsubscribe(jid) {
@@ -265,15 +271,42 @@ impl<'a> Presence<'a> {
                 (target, false)
             }
         };
+        // Restore the claim if the send fails or this future is cancelled
+        // mid-send: the subscription is then still ours to cancel later.
+        let mut claim = claimed.then(|| PresenceClaim {
+            client: self.client,
+            caller: Some(jid.clone()),
+            target: target.clone(),
+        });
         let node = self.build_unsubscription_node(&target);
-        if let Err(err) = self.client.send_node(node).await {
-            if claimed {
-                self.client
-                    .restore_presence_subscription(jid.clone(), target);
-            }
-            return Err(err.into());
+        self.client.send_node(node).await?;
+        if let Some(claim) = claim.as_mut() {
+            claim.disarm();
         }
         Ok(())
+    }
+}
+
+/// A claimed unsubscribe entry, restored on drop unless disarmed after a
+/// successful send.
+struct PresenceClaim<'a> {
+    client: &'a Client,
+    caller: Option<Jid>,
+    target: Jid,
+}
+
+impl PresenceClaim<'_> {
+    fn disarm(&mut self) {
+        self.caller = None;
+    }
+}
+
+impl Drop for PresenceClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(caller) = self.caller.take() {
+            self.client
+                .restore_presence_subscription(caller, self.target.clone());
+        }
     }
 }
 
@@ -561,7 +594,7 @@ mod tests {
         let jid = Jid::from_str("1234567890@s.whatsapp.net").expect("valid jid");
 
         client.track_presence_subscription(jid.clone(), jid.clone());
-        client.untrack_presence_subscription(&jid);
+        client.claim_presence_unsubscribe(&jid);
 
         assert!(
             client.tracked_presence_subscriptions().is_empty(),
@@ -708,7 +741,7 @@ mod tests {
         };
 
         started_rx.recv().await.expect("the first write is gated");
-        client.untrack_presence_subscription(&unsubscribed);
+        client.claim_presence_unsubscribe(&unsubscribed);
         release_tx.send(()).await.expect("gate released");
         resubscribe
             .await

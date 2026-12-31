@@ -11,9 +11,12 @@ use wacore_binary::Jid;
 /// had just found in storage.
 pub(super) struct PresenceTarget {
     pub(super) addressee: Jid,
-    /// Primary key first, then the legacy PN-row fallback for a PN caller
-    /// resolved to a LID. The fallback row is the same contact's, so it can
-    /// never carry another contact's token. Non-user addressees (group,
+    /// Primary key first, then — only when the mapping was found in
+    /// storage but not yet learned in cache, so its legacy PN token row
+    /// has not been migrated — that PN row. Once the mapping is warm the
+    /// row has been migrated, and a PN-keyed row can only be a different
+    /// contact whose LID digits spell this phone number. Non-user
+    /// addressees (group,
     /// newsletter, ...) carry no token at all, matching WhatsApp Web's
     /// group subscription, which sends no tctoken.
     token_keys: [Option<String>; 2],
@@ -36,7 +39,7 @@ impl PresenceTarget {
     }
 
     /// An addressee proven outside the mapping: a notification's sender
-    /// LID, or the target an earlier subscription actually reached.
+    /// LID.
     pub(super) fn proven_lid(lid: &Jid, fallback_key: Option<String>) -> Self {
         Self::user(Jid::lid(lid.user.as_str()), fallback_key)
     }
@@ -76,32 +79,33 @@ impl Client {
         if !jid.server.is_pn_family() {
             return PresenceTarget::bare(jid.clone());
         }
-        if let Some(lid) = self.known_presence_lid(jid).await {
-            return PresenceTarget::user(Jid::lid(lid), Some(jid.user.to_string()));
+        if let Some((lid, legacy_row)) = self.known_presence_lid(jid).await {
+            let fallback = legacy_row.then(|| jid.user.to_string());
+            return PresenceTarget::user(Jid::lid(lid), fallback);
         }
         if fetch_missing
             && self.is_socket_connected()
             && let Some(lid) = self.fetch_presence_lid(jid).await
         {
-            return PresenceTarget::user(Jid::lid(lid), Some(jid.user.to_string()));
-        }
-        // No mapping is known, but an earlier cycle may have proven the LID
-        // (a sender_lid notification) and recorded it as the subscribed
-        // target. That proof outranks falling back to the PN form, which
-        // would also strand the token stored under the LID.
-        if let Some(recorded) = self.presence_subscription_target(jid)
-            && recorded.server.is_lid_family()
-        {
-            return PresenceTarget::proven_lid(&recorded, Some(jid.user.to_string()));
+            // Saving the fetched mapping migrates any legacy PN token row
+            // to the LID key, so no fallback is needed here.
+            return PresenceTarget::user(Jid::lid(lid), None);
         }
         PresenceTarget::user(jid.clone(), None)
     }
 
-    async fn known_presence_lid(&self, jid: &Jid) -> Option<String> {
+    /// The known LID, plus whether a legacy PN token row may still exist:
+    /// only when the mapping was storage-only, before cache learning ran
+    /// the token-row migration.
+    async fn known_presence_lid(&self, jid: &Jid) -> Option<(String, bool)> {
+        if let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await {
+            return Some((lid.to_string(), false));
+        }
         match self.get_lid_pn_entry(jid).await {
             Ok(entry) => entry
                 .map(|entry| entry.lid.to_string())
-                .filter(|lid| !lid.is_empty()),
+                .filter(|lid| !lid.is_empty())
+                .map(|lid| (lid, true)),
             Err(err) => {
                 warn!("Failed to read the LID mapping for presence: {err}");
                 None

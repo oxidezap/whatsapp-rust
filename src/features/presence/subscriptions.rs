@@ -21,10 +21,6 @@ impl Client {
         self.lock_presence_subscriptions().insert(jid, target);
     }
 
-    pub(crate) fn untrack_presence_subscription(&self, jid: &Jid) {
-        self.lock_presence_subscriptions().remove(jid);
-    }
-
     pub(crate) fn is_presence_subscription_tracked(&self, jid: &Jid) -> bool {
         self.lock_presence_subscriptions().contains_key(jid)
     }

@@ -54,6 +54,23 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         return;
     }
 
+    // The notification proves the PN-to-LID pair; learn it so later
+    // resolution (reconnect included) follows the mapping, and a retired
+    // mapping stops resolving instead of a recorded target resurrecting it.
+    if let (Some(from), Some(lid)) = (&from_jid, &sender_lid_jid)
+        && from.server.is_pn_family()
+        && lid.server.is_lid_family()
+        && let Err(e) = client
+            .add_lid_pn_mapping(
+                &lid.user,
+                &from.user,
+                crate::lid_pn_cache::LearningSource::Other,
+            )
+            .await
+    {
+        warn!(target: "Client/TcToken", "Failed to learn LID mapping from privacy_token notification: {e}");
+    }
+
     let mut token_stored = false;
     let mut storage_key = source.clone();
 
@@ -83,7 +100,7 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         // namespaces. Prefer the tracked LID, retaining legacy PN subscriptions.
         let lid = if let Some(lid) = sender_lid_jid {
             Some(lid)
-        } else if storage_key.is_lid() {
+        } else if storage_key.server.is_lid_family() {
             Some(storage_key.clone())
         } else {
             client
@@ -547,8 +564,21 @@ mod tests {
         let sent = decode_sent_iq(&transport, 0).await;
         // The notification proved the sender LID, so the retry is addressed
         // to it even though the subscription was tracked under the phone.
-        assert_eq!(sent.get().attrs().optional_jid("to"), Some(lid));
+        assert_eq!(sent.get().attrs().optional_jid("to"), Some(lid.clone()));
         assert!(sent.get().get_optional_child("tctoken").is_none());
+        // The notification proved the pair, so the mapping is learned and
+        // a reconnect resolves the LID from it.
+        let entry = client.get_lid_pn_entry(&phone).await.unwrap().unwrap();
+        assert_eq!(&*entry.lid, &*lid.user);
+        client
+            .resubscribe_presence_subscriptions(
+                client
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .await;
+        let sent = decode_sent_iq(&transport, 1).await;
+        assert_eq!(sent.get().attrs().optional_jid("to"), Some(lid));
         client.signal_shutdown_sync();
     }
 
