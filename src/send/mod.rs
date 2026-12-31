@@ -7558,10 +7558,15 @@ impl Client {
     /// as-is: re-resolving could upgrade a PN address whose session the
     /// send still uses, dropping its lock. Alias primaries are added.
     async fn selected_lock_keys_and_anchors(&self, mut keys: Vec<Jid>) -> LockKeys {
-        let companions: Vec<Jid> = keys.iter().filter(|j| j.device != 0).cloned().collect();
         let mut anchors = Vec::new();
-        for companion in &companions {
-            let account = wacore::types::jid::adv_account_jid(companion);
+        // Bound the scan to the keys the caller passed: aliases appended
+        // below are primaries and never companion candidates themselves.
+        let original_len = keys.len();
+        for idx in 0..original_len {
+            if keys[idx].device == 0 {
+                continue;
+            }
+            let account = wacore::types::jid::adv_account_jid(&keys[idx]);
             if anchors.iter().any(|(bound, _)| *bound == account) {
                 continue;
             }
@@ -10762,10 +10767,12 @@ mod tests {
 
     /// Drive one unschedule call until its fresh device-resolution IQ
     /// reaches the transport, then drop it pending. A cache replay would
-    /// settle with no new frame and fails the drive. The frame at the
-    /// index the transport held before this call must be that IQ, naming
-    /// `expected_user` as the device query subject. Any early settlement
-    /// fails.
+    /// settle with no new frame and fails the drive. The first usync IQ at
+    /// or after the index the transport held before this call must be that
+    /// IQ, naming `expected_user` as the device query subject. Other IQ
+    /// traffic (for example a background tc-token issuance spawned by the
+    /// original cancel send) may reach the transport first and is skipped
+    /// by the filter. Any early settlement fails.
     async fn unschedule_attempts_fresh_send(
         client: &Arc<Client>,
         transport: &Arc<crate::transport::mock::CapturingMockTransport>,
@@ -10774,7 +10781,8 @@ mod tests {
         expected_user: &Jid,
     ) {
         let frames_before = transport.sent_count();
-        let capture = client.wait_for_sent_node(crate::client::NodeFilter::tag("iq"));
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("iq").attr("xmlns", "usync"));
         let scheduled = client.scheduled();
         let mut future: UnscheduleFuture<'_> =
             Box::pin(scheduled.unschedule(target, reveal_key_id));
@@ -10800,7 +10808,23 @@ mod tests {
             }
             Ok(FreshSend::Frame(Ok(node))) => node,
         };
-        let at_index = crate::test_utils::decode_sent_iq(transport, frames_before).await;
+        let captured_id = captured.attrs().optional_string("id");
+        // The captured node can be delivered by the sent-frame tap during
+        // marshalling, before the socket writer runs: scan frame indices
+        // forward (each decode waits for its frame) until the captured
+        // IQ's own frame lands, skipping unrelated frames in between.
+        let at_index = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut index = frames_before;
+            loop {
+                let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+                if frame.get().attrs().optional_string("id") == captured_id {
+                    return frame;
+                }
+                index += 1;
+            }
+        })
+        .await
+        .expect("captured usync frame should reach the transport");
         let node = at_index.get();
         assert_eq!(node.tag.as_ref(), "iq");
         assert_eq!(
@@ -10808,10 +10832,7 @@ mod tests {
             Some("usync")
         );
         assert_eq!(node.attrs().optional_string("type").as_deref(), Some("get"));
-        assert_eq!(
-            node.attrs().optional_string("id"),
-            captured.attrs().optional_string("id")
-        );
+        assert_eq!(node.attrs().optional_string("id"), captured_id);
         let user = node
             .get_optional_child("usync")
             .and_then(|usync| usync.get_optional_child("list"))

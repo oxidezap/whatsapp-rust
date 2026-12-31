@@ -134,30 +134,123 @@ impl Client {
         should_issue_after_send
     }
 
+    /// Identity forms whose issuance locks dedup one recipient across a
+    /// PN-to-LID mapping learned mid-flight: the addressed form, the
+    /// canonical resolved form, the issuance target itself, and, for a LID
+    /// address, its reverse-mapped PN form when the pair is still current
+    /// in both directions. A historical PN row whose current LID moved to
+    /// another account is not included as a recipient form: that PN now
+    /// belongs to a different recipient. It can still enter the set as the
+    /// issuance target, which is correct: a historical LID resolving its
+    /// issuance to that PN and a send to the PN itself issue the same IQ
+    /// target, so one in-flight request must dedup the other.
+    async fn tc_issuance_lock_ids(
+        &self,
+        to: &Jid,
+        token_key: &str,
+        issuance_jid: &Jid,
+    ) -> Vec<Jid> {
+        let mut ids = vec![to.to_non_ad()];
+        let push_unique = |ids: &mut Vec<Jid>, jid: Jid| {
+            if !ids.contains(&jid) {
+                ids.push(jid);
+            }
+        };
+        push_unique(&mut ids, issuance_jid.to_non_ad());
+        if token_key != to.user {
+            push_unique(&mut ids, Jid::lid(token_key));
+        }
+        if to.is_lid()
+            && let Some(pn) = self.lid_pn_cache.get_phone_number(&to.user).await
+            && self
+                .lid_pn_cache
+                .get_current_lid(&pn)
+                .await
+                .is_some_and(|lid| lid == to.user)
+        {
+            push_unique(&mut ids, Jid::pn(pn));
+        }
+        ids
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.issue_tc_token", level = "debug", skip_all, fields(to = %to.observe())))]
     pub(crate) async fn issue_tc_token_after_send(&self, to: &Jid) {
-        use wacore::iq::tctoken::IssuePrivacyTokensSpec;
+        use wacore::iq::tctoken::{IssuePrivacyTokensSpec, should_send_new_tc_token_with_at};
 
         // Bots and status broadcast don't participate in the privacy token system.
         if to.is_bot() || to.is_status_broadcast() {
             return;
         }
 
+        // The sender timestamp that rate-limits issuance is only recorded
+        // after the IQ succeeds, so every send in between would otherwise
+        // spawn a duplicate issuance for the same recipient. Dedup locks
+        // are namespaced full-JID forms covering every identity form of
+        // this recipient (see `tc_issuance_lock_ids`): bare users collide
+        // across the PN/LID namespaces, where PN X and LID X are different
+        // accounts, and unprefixed full JIDs collide with the
+        // identity-change reissue lock.
+        let token_key = self.resolve_tc_token_key(to).await;
         let issuance_jid = self.resolve_issuance_jid(to).await;
+        let lock_ids = self
+            .tc_issuance_lock_ids(to, &token_key, &issuance_jid)
+            .await;
+        // Acquire in sorted key order: concurrent PN- and LID-addressed
+        // sends build the same set in opposite insertion orders, and
+        // opposite orders would let each hold its first lock, fail the
+        // second try-lock, and both skip issuance.
+        let mut lock_keys: Vec<String> = lock_ids
+            .iter()
+            .map(|jid| format!("tc-issue:{}", jid.to_non_ad_string()))
+            .collect();
+        lock_keys.sort();
+        let mut in_flight = Vec::with_capacity(lock_keys.len());
+        for key in &lock_keys {
+            let mutex = self.session_lock_for(key).await;
+            let Some(guard) = mutex.try_lock_arc() else {
+                return;
+            };
+            in_flight.push(guard);
+        }
+
+        // Re-check eligibility under the locks: an overlapping send may
+        // have recorded a fresh sender timestamp after this send's bucket
+        // check ran, and re-issuing would waste an IQ on a token nobody
+        // needs yet. Read only the canonical storage row, exactly like
+        // `maybe_include_tc_token`: the bare PN user is another namespace's
+        // storage key and its timestamp must never rate-limit this account.
+        let sender_ts = match self
+            .persistence_manager
+            .backend()
+            .get_tc_token(&token_key)
+            .await
+        {
+            Ok(entry) => entry.and_then(|entry| entry.sender_timestamp),
+            Err(_) => None,
+        };
+        let tc_config = self.tc_token_config().await;
+        if !should_send_new_tc_token_with_at(sender_ts, &tc_config, self.runtime.wall_time_secs()) {
+            return;
+        }
+
         // WA Web's sendTcToken ignores the response body — the echoed token, if
         // any, is not the one we attach (that comes from the privacy_token
         // notification). Only the sender-side timestamp is recorded on success.
+        // Record the IQ's own timestamp, not a fresh sample after the reply:
+        // a slow IQ that straddles a bucket rollover must not mark the new
+        // bucket as issued by a request that carried the old bucket's time.
+        let issued_at = self.runtime.wall_time_secs();
         if let Err(e) = self
             .execute(IssuePrivacyTokensSpec::with_timestamp(
                 std::slice::from_ref(&issuance_jid),
-                self.runtime.wall_time_secs(),
+                issued_at,
             ))
             .await
         {
             log::debug!(target: "Client/TcToken", "Failed to issue tc_token for {}: {e}", issuance_jid.observe());
             return;
         }
-        self.record_tc_token_sender_timestamp(to).await;
+        self.record_tc_token_sender_timestamp(to, issued_at).await;
     }
 
     /// Whether a fresh tctoken should be issued to `to`, rate-limited by the
@@ -251,12 +344,11 @@ impl Client {
     /// on success; the real `set privacy` response echoes no bytes, so deriving
     /// the update from it would leave the sender bucket unset and re-issue on
     /// every 1:1 message — hence the byte-less placeholder when no entry exists.
-    async fn record_tc_token_sender_timestamp(&self, to: &Jid) {
-        let now = self.runtime.wall_time_secs();
+    async fn record_tc_token_sender_timestamp(&self, to: &Jid, sender_timestamp: i64) {
         // Atomic merge so a concurrent privacy_token notification writing the real
         // token isn't clobbered by this placeholder's read-modify-write.
         if let Err(e) = self
-            .persist_tc_token_owned(to.clone(), None, Some(now), false)
+            .persist_tc_token_owned(to.clone(), None, Some(sender_timestamp), false)
             .await
         {
             log::warn!(target: "Client/TcToken", "Failed to record tc_token sender_timestamp for {}: {e}", to.observe());
@@ -521,11 +613,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issuance_skips_while_another_issuance_holds_the_recipient_lock() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let to = Jid::new("770000006", Server::Lid);
+        let token_key = client.resolve_tc_token_key(&to).await;
+        let issuance_jid = client.resolve_issuance_jid(&to).await;
+        let lock_ids = client
+            .tc_issuance_lock_ids(&to, &token_key, &issuance_jid)
+            .await;
+        let mut in_flight = Vec::new();
+        for jid in &lock_ids {
+            let key = format!("tc-issue:{}", jid.to_non_ad_string());
+            let mutex = client.session_lock_for(&key).await;
+            in_flight.push(mutex.lock_arc().await);
+        }
+
+        // While the dedup lock is held, issuance must not reach the wire.
+        let frames_before = transport.sent_count();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.issue_tc_token_after_send(&to),
+        )
+        .await
+        .expect("concurrent issuance must skip while one is in flight");
+        assert_eq!(
+            transport.sent_count(),
+            frames_before,
+            "held dedup lock must suppress the issuance IQ"
+        );
+        drop(in_flight);
+
+        // Released, exactly one issuance goes out and records its timestamp.
+        let issuance = tokio::spawn({
+            let client = client.clone();
+            let to = to.clone();
+            async move { client.issue_tc_token_after_send(&to).await }
+        });
+        let request = crate::test_utils::decode_sent_iq(&transport, frames_before).await;
+        let request_id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("issuance IQ carries an id");
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &*request_id)
+            .build();
+        crate::test_utils::answer_iq(&client, &request_id, &response).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), issuance)
+            .await
+            .expect("issuance completes once answered")
+            .expect("issuance task panicked");
+
+        let entry = client
+            .persistence_manager
+            .backend()
+            .get_tc_token(&to.user)
+            .await
+            .unwrap()
+            .expect("completed issuance records a sender timestamp");
+        assert!(
+            entry.sender_timestamp.is_some(),
+            "completed issuance must advance the sender timestamp"
+        );
+    }
+
+    #[tokio::test]
     async fn record_sender_timestamp_creates_byteless_placeholder() {
         let client = create_test_client().await;
         let jid = Jid::new("770000001", Server::Lid);
 
-        client.record_tc_token_sender_timestamp(&jid).await;
+        client
+            .record_tc_token_sender_timestamp(&jid, wacore::time::now_secs())
+            .await;
 
         let entry = client
             .persistence_manager
@@ -558,7 +721,9 @@ mod tests {
             .unwrap();
 
         let jid = Jid::new("770000002", Server::Lid);
-        client.record_tc_token_sender_timestamp(&jid).await;
+        client
+            .record_tc_token_sender_timestamp(&jid, wacore::time::now_secs())
+            .await;
 
         let entry = backend.get_tc_token("770000002").await.unwrap().unwrap();
         assert_eq!(
