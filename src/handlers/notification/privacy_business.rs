@@ -122,7 +122,7 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
 
     // Re-subscribe presence with the updated token, or to the newly
     // proven addressee when the token itself did not change.
-    if (token_stored || addressee_changed)
+    if !stale_sender && (token_stored || addressee_changed)
         && let Some(from) = &from_jid
     {
         // The notification's PN and the active presence key can be different
