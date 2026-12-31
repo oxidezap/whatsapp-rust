@@ -254,6 +254,25 @@ impl Client {
                     }
                     None => false,
                 };
+            // A remap with no migration owed leaves the PN token row's
+            // provenance ambiguous (former owner's legacy row vs the new
+            // owner's): delete it rather than let a later hydration mark
+            // the new pair legacy-pending and reuse the former token.
+            // The token is refreshable via privacy notification.
+            if !migration_owed
+                && (current_lid.as_deref().is_some_and(|current| current != lid)
+                    || (current_lid.is_none() && !discovery))
+            {
+                let backend = self.persistence_manager.backend();
+                if let Err(error) = backend.delete_tc_token(phone_number).await {
+                    log::warn!("dropping ambiguous PN tc token on remap failed: {error}");
+                }
+                if let Some(current) = current_lid.as_deref() {
+                    self.lid_pn_cache
+                        .set_legacy_token_pending(phone_number, current, false)
+                        .await;
+                }
+            }
             let wall_time = self.runtime.wall_time_secs();
             let created_at = if fresh_authority {
                 match self

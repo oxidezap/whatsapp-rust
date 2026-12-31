@@ -184,7 +184,6 @@ async fn pn_and_lid_aliases_share_one_subscription() {
     );
     assert!(!client.is_presence_subscription_tracked(&phone));
     assert!(client.is_presence_subscription_tracked(&lid));
-    // Reconnect re-subscribes the surviving alias exactly once.
     client
         .resubscribe_presence_subscriptions(client.connection_generation.load(Ordering::SeqCst))
         .await;
@@ -194,7 +193,6 @@ async fn pn_and_lid_aliases_share_one_subscription() {
     client.presence().unsubscribe(&lid).await.unwrap();
     let sent = decode_sent_iq(&transport, 3).await;
     assert_presence(sent.get(), "unsubscribe", &lid);
-    // A fresh cycle through the PN alone cancels on its own unsubscribe.
     client.presence().subscribe(phone.clone()).await.unwrap();
     client.presence().unsubscribe(&phone).await.unwrap();
     let sent = decode_sent_iq(&transport, 4).await;
@@ -383,9 +381,7 @@ async fn token_key_follows_the_resolved_addressee() {
     assert_eq!(sent_token(sent.get()), None);
     client.presence().unsubscribe(&bare_phone).await.unwrap();
     client.signal_shutdown_sync();
-    // Confirmed newer owner retained after forward eviction: the lookup
-    // confirms it without refilling the forward cache, and presence must
-    // still address it (no USync query, its token attached).
+    // Confirmed owner after forward eviction: address it, no USync.
     let (client, transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550187");
     let stale = Jid::lid("100000000000288");
@@ -417,8 +413,7 @@ async fn token_key_follows_the_resolved_addressee() {
     let sent = decode_sent_iq(&transport, 1).await;
     assert_presence(sent.get(), "unsubscribe", &current);
     client.signal_shutdown_sync();
-    // Same-digit LID of another contact, stored but not cached: its
-    // PN-keyed row must not become this contact's fallback token.
+    // Stored same-digit LID of another contact: no fallback token.
     let (client, transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550188");
     let lid = Jid::lid("100000000000291");
@@ -744,16 +739,14 @@ async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
             .has_pending_discovery_migration(&phone.user, &lid.user)
             .await
     );
-    // The DM send path resumes owed work from this pending flag, so the
-    // legacy row must be visible there, not only to presence.
+    // DM resume reads this pending flag: legacy row visible there.
     let (_, _, pending) = client
         .lid_pn_cache
         .get_current_lid_and_persisted(&phone.user)
         .await
         .unwrap();
     assert!(pending);
-    // Relearn repairs the already-persisted pair: token moves to the LID
-    // row and the legacy marker clears, so no stale PN fallback survives.
+    // Relearn repairs pair: token moves, legacy marker clears.
     client
         .add_lid_pn_mapping(&lid.user, &phone.user, LearningSource::Usync)
         .await
@@ -774,9 +767,8 @@ async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
         .unwrap();
     assert!(!pending);
     client.signal_shutdown_sync();
-    // Legacy-only pending must not make a remap inherit migration: the
-    // PN token stays put and no discovery work is owed for the new LID.
-    let (client, _transport) = create_iq_test_client().await;
+    // Remap inherits no migration; ambiguous PN token row dropped.
+    let (client, transport) = create_iq_test_client().await;
     let phone = Jid::pn("12025550199");
     let lid_a = Jid::lid("100000000000302");
     let lid_b = Jid::lid("100000000000303");
@@ -788,7 +780,7 @@ async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
         .await
         .unwrap();
     let backend = client.persistence_manager.backend();
-    assert!(backend.get_tc_token(&phone.user).await.unwrap().is_some());
+    assert!(backend.get_tc_token(&phone.user).await.unwrap().is_none());
     assert!(backend.get_tc_token(&lid_b.user).await.unwrap().is_none());
     assert!(
         !client
@@ -796,5 +788,13 @@ async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
             .has_pending_discovery_migration(&phone.user, &lid_b.user)
             .await
     );
+    client
+        .lid_pn_cache
+        .evict_forward_for_tests(&phone.user)
+        .await;
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    let sent = decode_sent_iq(&transport, 0).await;
+    assert_presence(sent.get(), "subscribe", &lid_b);
+    assert_eq!(sent_token(sent.get()), None);
     client.signal_shutdown_sync();
 }
