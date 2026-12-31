@@ -729,3 +729,56 @@ async fn walk_recheck_accepts_older_generation_superset() {
     );
     client.signal_shutdown_sync();
 }
+
+/// A delayed refresh for a retired LID must not record it on the phone
+/// alias that now resolves elsewhere; a storage-only mapping still does.
+#[tokio::test]
+async fn retry_alias_recording_follows_the_current_mapping() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550196");
+    let lid_a = Jid::lid("100000000000298");
+    let lid_b = Jid::lid("100000000000299");
+    for lid in [&lid_a, &lid_b] {
+        client.add_lid_pn_mapping(&lid.user, &phone.user, crate::lid_pn_cache::LearningSource::Usync).await.unwrap();
+    }
+    store_token(&client, &lid_a.user, b"synthetic-retired-alias-token").await;
+    client.track_presence_subscription(phone.clone(), lid_b.clone());
+    client.track_presence_subscription(lid_a.clone(), lid_a.clone());
+    client.presence().re_subscribe_when_active(&lid_a, &lid_a).await.unwrap();
+    assert_eq!(client.presence_subscription_targets(&phone), Some([lid_b].into_iter().collect()));
+    client.presence().unsubscribe(&lid_a).await.unwrap();
+    let sent = decode_sent_iq(&transport, transport.sent_count() - 1).await;
+    assert_presence(sent.get(), "unsubscribe", &lid_a);
+    client.signal_shutdown_sync();
+
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550197");
+    let lid = Jid::lid("100000000000300");
+    put_mapping_backend_only(&client, &phone, &lid).await;
+    store_token(&client, &lid.user, b"synthetic-storage-alias-token").await;
+    client.track_presence_subscription(phone.clone(), phone.clone());
+    client.track_presence_subscription(lid.clone(), lid.clone());
+    client.presence().re_subscribe_when_active(&lid, &lid).await.unwrap();
+    assert_eq!(
+        client.presence_subscription_targets(&phone),
+        Some([phone.clone(), lid.clone()].into_iter().collect())
+    );
+    client.presence().unsubscribe(&lid).await.unwrap();
+    assert_eq!(transport.sent_count(), 1);
+    client.signal_shutdown_sync();
+}
+
+/// Hydrating a storage-only mapping marks the legacy token row, not
+/// the full discovery migration a remap would inherit.
+#[tokio::test]
+async fn storage_hydration_marks_legacy_token_not_discovery_migration() {
+    let (client, _transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550198");
+    let lid = Jid::lid("100000000000301");
+    put_mapping_backend_only(&client, &phone, &lid).await;
+    let entry = client.get_lid_pn_entry(&phone).await.unwrap().unwrap();
+    assert_eq!(&*entry.lid, lid.user.as_str());
+    assert!(client.lid_pn_cache.has_pending_legacy_token(&phone.user, &lid.user).await);
+    assert!(!client.lid_pn_cache.has_pending_discovery_migration(&phone.user, &lid.user).await);
+    client.signal_shutdown_sync();
+}

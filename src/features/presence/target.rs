@@ -73,7 +73,20 @@ impl Client {
     /// over USync on the initial subscribe when asked. With no mapping
     /// available the caller JID is kept, so a contact whose LID is unknown
     /// still gets a subscription attempt instead of none.
-    pub(super) async fn presence_target(&self, jid: &Jid, fetch_missing: bool) -> PresenceTarget {
+    /// Boxed: this resolution is awaited from subscribe, retry,
+    /// unsubscribe and every reconnect-walk caller; keeping its
+    /// future behind one outlined poll avoids inlining the whole
+    /// mapping/token-key state machine into each of them.
+    #[inline(never)]
+    pub(super) fn presence_target<'a>(
+        &'a self,
+        jid: &'a Jid,
+        fetch_missing: bool,
+    ) -> wacore::runtime::BoxFuture<'a, PresenceTarget> {
+        Box::pin(self.presence_target_inner(jid, fetch_missing))
+    }
+
+    async fn presence_target_inner(&self, jid: &Jid, fetch_missing: bool) -> PresenceTarget {
         if jid.server.is_lid_family() {
             return PresenceTarget::user(Jid::lid(jid.user.as_str()), None);
         }
@@ -107,33 +120,28 @@ impl Client {
             && !lid.is_empty()
     }
 
-    /// The known LID, plus whether a legacy PN token row may still exist.
-    /// A storage hit fills the cache but leaves token migration pending,
-    /// so repeat lookups must keep the fallback until it runs.
+    /// The cached LID, plus whether a legacy PN token row may still
+    /// exist for it. A storage hydration marks the legacy row pending,
+    /// so repeat lookups keep the fallback until migration runs.
+    async fn cached_presence_lid(&self, jid: &Jid) -> Option<(String, bool)> {
+        let lid = self.lid_pn_cache.get_current_lid(&jid.user).await?;
+        let owed = self
+            .lid_pn_cache
+            .has_pending_legacy_token(&jid.user, &lid)
+            .await;
+        let legacy = self.legacy_pn_row(jid, &lid, owed).await;
+        Some((lid.to_string(), legacy))
+    }
+
     async fn known_presence_lid(&self, jid: &Jid) -> Option<(String, bool)> {
-        if let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await {
-            let owed = self
-                .lid_pn_cache
-                .has_pending_discovery_migration(&jid.user, &lid)
-                .await;
-            let legacy = self.legacy_pn_row(jid, &lid, owed).await;
-            return Some((lid.to_string(), legacy));
+        if let Some(known) = self.cached_presence_lid(jid).await {
+            return Some(known);
         }
         match self.get_lid_pn_entry(jid).await {
-            Ok(entry) => {
-                let lid = entry.map(|entry| entry.lid.to_string())?;
-                if lid.is_empty() {
-                    return None;
-                }
-                // The storage read just warmed the cache; migration is
-                // owed unless that fill already completed it.
-                let owed = self
-                    .lid_pn_cache
-                    .has_pending_discovery_migration(&jid.user, &lid)
-                    .await;
-                let legacy = self.legacy_pn_row(jid, &lid, owed).await;
-                Some((lid, legacy))
-            }
+            // The storage read just warmed the cache (and marked the
+            // legacy row), so the cached read now answers both parts.
+            Ok(Some(entry)) if !entry.lid.is_empty() => self.cached_presence_lid(jid).await,
+            Ok(_) => None,
             Err(err) => {
                 warn!("Failed to read the LID mapping for presence: {err}");
                 None
@@ -150,13 +158,8 @@ impl Client {
         let spec = wacore::iq::usync::LidQuerySpec::new(vec![Jid::pn(jid.user.as_str())], sid);
         let response = self.execute(spec).await;
         // Another source may have learned a mapping while the query was in flight.
-        if let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await {
-            let owed = self
-                .lid_pn_cache
-                .has_pending_discovery_migration(&jid.user, &lid)
-                .await;
-            let legacy = self.legacy_pn_row(jid, &lid, owed).await;
-            return Some((lid.to_string(), legacy));
+        if let Some(known) = self.cached_presence_lid(jid).await {
+            return Some(known);
         }
         if self
             .connection_generation
@@ -182,13 +185,8 @@ impl Client {
                     warn!("Failed to save the LID mapping for a presence subscription: {err}");
                 }
                 // A concurrent learn wins over the answer just saved.
-                if let Some(lid) = self.lid_pn_cache.get_current_lid(&jid.user).await {
-                    let owed = self
-                        .lid_pn_cache
-                        .has_pending_discovery_migration(&jid.user, &lid)
-                        .await;
-                    let legacy = self.legacy_pn_row(jid, &lid, owed).await;
-                    return Some((lid.to_string(), legacy));
+                if let Some(known) = self.cached_presence_lid(jid).await {
+                    return Some(known);
                 }
                 // Saving migrates the legacy row; a failed save leaves it
                 // where the fallback can still read it.

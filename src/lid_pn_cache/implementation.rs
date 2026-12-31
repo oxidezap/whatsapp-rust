@@ -83,6 +83,11 @@ const FLAG_REGISTRY_PENDING: u8 = 4;
 const FLAG_LIVE_PHONE_OBSERVATION: u8 = 8;
 const FLAG_RETIRED_PHONE_OBSERVATION: u8 = 16;
 const FLAG_REVERSE_OWNER: u8 = 32;
+/// A legacy PN-row tcToken may still belong to this pair (hydrated
+/// from storage before its token migration ran). Separate from
+/// discovery-migration pending: it must not make a later remap
+/// inherit a full device/session migration.
+const FLAG_LEGACY_TOKEN_PENDING: u8 = 64;
 
 impl CachedMapping {
     fn is_retired_phone_observation(&self) -> bool {
@@ -114,16 +119,20 @@ impl CachedMapping {
         self.flags.load(Ordering::Acquire) & FLAG_MIGRATION_PENDING != 0
     }
 
-    fn set_migration_pending(&self, pending: bool) {
+    fn set_flag(&self, flag: u8, pending: bool) {
         let _ = self
             .flags
             .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
-                Some(if pending {
-                    flags | FLAG_MIGRATION_PENDING
-                } else {
-                    flags & !FLAG_MIGRATION_PENDING
-                })
+                Some(if pending { flags | flag } else { flags & !flag })
             });
+    }
+
+    fn set_migration_pending(&self, pending: bool) {
+        self.set_flag(FLAG_MIGRATION_PENDING, pending);
+    }
+
+    fn is_legacy_token_pending(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_LEGACY_TOKEN_PENDING != 0
     }
 
     fn new(
@@ -654,65 +663,6 @@ impl LidPnCache {
             || entry.is_migration_pending()
             || self.migration_pending_marker(phone, &entry.lid).await;
         Some((CompactString::from(&*entry.lid), persisted, pending))
-    }
-
-    /// Mark whether `phone -> lid`'s discovery migration is still
-    /// pending. No-op when the cached pair has moved on.
-    pub(crate) async fn set_migration_pending(&self, phone: &str, lid: &str, pending: bool) {
-        if let Some(entry) = self.pn_to_entry.get(phone).await
-            && &*entry.lid == lid
-        {
-            entry.set_migration_pending(pending);
-        }
-        // Mirror into process-local state when a separate marker
-        // cache exists: with a custom store each read decodes a
-        // fresh entry whose flag is cleared, so the entry flag
-        // alone would forget unfinished migration. The marker
-        // rides the persisted-marker cache under a prefixed key
-        // (phone numbers are digits, so it cannot collide).
-        if let Some(cache) = &self.persisted {
-            let mut buf = [0; 40];
-            let key = pending_marker_key(phone, &mut buf);
-            if pending {
-                cache
-                    .insert(
-                        Arc::from(key.as_ref()),
-                        PersistedValue {
-                            lid: Arc::from(lid),
-                            state: PersistedPairState::RegistryPending,
-                        },
-                    )
-                    .await;
-            } else if cache
-                .get(&*key)
-                .await
-                .is_some_and(|stored| stored.lid.as_ref() == lid)
-            {
-                cache.invalidate(&*key).await;
-            }
-        }
-    }
-
-    async fn migration_pending_marker(&self, phone: &str, lid: &str) -> bool {
-        match &self.persisted {
-            Some(cache) => {
-                let mut buf = [0; 40];
-                let key = pending_marker_key(phone, &mut buf);
-                cache
-                    .get(key.as_ref())
-                    .await
-                    .is_some_and(|stored| stored.lid.as_ref() == lid)
-            }
-            None => false,
-        }
-    }
-
-    pub(crate) async fn has_pending_discovery_migration(&self, phone: &str, lid: &str) -> bool {
-        self.pn_to_entry
-            .get(phone)
-            .await
-            .is_some_and(|entry| &*entry.lid == lid && entry.is_migration_pending())
-            || self.migration_pending_marker(phone, lid).await
     }
 
     /// Skip re-recording only when durably persisted AND resolvable both
@@ -2206,7 +2156,7 @@ mod tests {
         for len in [15, 32, 33] {
             let phone = "1".repeat(len);
             let mut buf = [0; 40];
-            let key = pending_marker_key(&phone, &mut buf);
+            let key = pending_marker_key("pending:", &phone, &mut buf);
             assert_eq!(matches!(key, Cow::Borrowed(_)), len <= 32);
             assert_eq!(key, format!("pending:{phone}"));
             cache.set_migration_pending(&phone, lid, true).await;

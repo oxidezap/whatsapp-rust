@@ -227,26 +227,42 @@ impl Presence<'_> {
     /// the same contact under its other namespace, hosted forms
     /// included, excluding the caller itself. Recording the addressee
     /// on each active alias keeps one alias's unsubscribe from
-    /// cancelling a subscription another alias still holds.
+    /// cancelling a subscription another alias still holds. The phone
+    /// alias is included only while the phone still resolves to this
+    /// addressee (or no forward mapping is known, as for a proven
+    /// sender): a stale reverse entry after a remap must not make the
+    /// phone hold a retired LID, and a mapping that exists only in
+    /// storage must still be found.
     pub(super) async fn presence_aliases(&self, jid: &Jid, addressee: &Jid) -> Vec<Jid> {
         if !addressee.server.is_lid_family() {
             return Vec::new();
         }
-        let phone = if jid.server.is_pn_family() {
-            Some(jid.user.to_string())
-        } else {
-            self.client
-                .lid_pn_cache
-                .get_phone_number(&addressee.user)
-                .await
-        };
         let mut aliases = vec![
             Jid::lid(addressee.user.as_str()),
             Jid::new(addressee.user.as_str(), wacore_binary::Server::HostedLid),
         ];
+        let phone = if jid.server.is_pn_family() {
+            Some(jid.user.to_string())
+        } else {
+            self.client
+                .get_lid_pn_entry(addressee)
+                .await
+                .ok()
+                .flatten()
+                .filter(|entry| &*entry.lid == addressee.user.as_str())
+                .map(|entry| entry.phone_number.to_string())
+        };
         if let Some(phone) = phone {
-            aliases.push(Jid::pn(phone.as_str()));
-            aliases.push(Jid::new(phone.as_str(), wacore_binary::Server::Hosted));
+            let forward = self
+                .client
+                .get_lid_pn_entry(&Jid::pn(phone.as_str()))
+                .await
+                .ok()
+                .flatten();
+            if forward.is_none_or(|entry| &*entry.lid == addressee.user.as_str()) {
+                aliases.push(Jid::pn(phone.as_str()));
+                aliases.push(Jid::new(phone.as_str(), wacore_binary::Server::Hosted));
+            }
         }
         aliases.retain(|alias| alias != jid);
         aliases

@@ -602,12 +602,14 @@ impl Client {
         let entry = mapping_to_entry(mapping);
         if owner {
             self.lid_pn_cache.restore_guarded(&entry, &guard).await;
-            // A hydrated pair still owes discovery migration (the legacy
-            // PN token row has not moved); historical aliases defer it
+            // A hydrated pair may still have its tcToken on the legacy
+            // PN row; mark only that, not the full discovery migration:
+            // a read must not make a later remap inherit moving the
+            // phone's device/session records. Historical aliases defer
             // until a live confirmation, as in record_durable_adoption.
             if !historical {
                 self.lid_pn_cache
-                    .set_migration_pending(&entry.phone_number, &entry.lid, true)
+                    .set_legacy_token_pending(&entry.phone_number, &entry.lid, true)
                     .await;
             }
         } else {
@@ -615,7 +617,7 @@ impl Client {
                 .restore_reverse_guarded(&entry, &guard)
                 .await;
         }
-        // Hydration leaves migration pending and preserves a newer PN winner.
+        // Hydration preserves a newer PN winner.
         let current = self.lid_pn_cache.get_entry(user, is_lid).await;
         Ok(Some(current.unwrap_or(entry)))
     }

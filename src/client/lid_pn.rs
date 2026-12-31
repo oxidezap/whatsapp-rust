@@ -759,10 +759,8 @@ impl Client {
         }
     }
 
-    /// Clear migration-pending marks for flagged entries whose
-    /// migration completed. Callers pass only completed work:
-    /// skipped, interrupted, or failed migration stays pending so
-    /// a later send or re-learn resumes it.
+    /// Clear pending marks for completed migrations only: skipped,
+    /// interrupted, or failed work stays pending for a later resume.
     async fn clear_migration_pending(&self, entries: &[LidPnEntry], completed: &[bool]) {
         if !completed.contains(&true) {
             return;
@@ -774,13 +772,15 @@ impl Client {
                 self.lid_pn_cache
                     .set_migration_pending(&entry.phone_number, &entry.lid, false)
                     .await;
+                self.lid_pn_cache
+                    .set_legacy_token_pending(&entry.phone_number, &entry.lid, false)
+                    .await;
             }
         }
     }
 
-    /// Record one pair in the in-memory cache under [`learning_policy::lid_pn_write_policy`].
-    /// Does not persist — the caller drives persistence/migration from the
-    /// returned [`RecordOutcome`].
+    /// Record one pair in cache under [`learning_policy::lid_pn_write_policy`];
+    /// the caller drives persistence/migration from the [`RecordOutcome`].
     async fn record_lid_pn_in_memory(
         &self,
         lid: &str,
