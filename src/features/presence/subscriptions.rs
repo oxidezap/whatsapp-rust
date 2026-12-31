@@ -37,8 +37,7 @@ impl PresenceState {
     }
 
     /// Active subscription count plus estimated retained bytes, for
-    /// `memory_report`. An unused state reports zero and stays
-    /// unallocated.
+    /// `memory_report`.
     #[inline(never)]
     pub(crate) fn memory_stats(&self) -> (usize, u64) {
         use wacore::stats::HeapSize;
@@ -348,8 +347,6 @@ impl Client {
         }
     }
 
-    /// Existing subscriptions only: reads of a client that never
-    /// subscribed must not allocate the state.
     fn lock_presence_subscriptions(
         &self,
     ) -> Option<std::sync::MutexGuard<'_, HashMap<Jid, PresenceSubscription>>> {
@@ -412,9 +409,7 @@ impl Client {
     }
 
     /// Claim `jid`'s entry for unsubscribe and report the addressees
-    /// no other alias still holds. The entry stays, marked
-    /// unsubscribing, so a reconnect snapshot taken mid-claim settles
-    /// against the outcome instead of missing the caller.
+    /// no other alias still holds.
     pub(crate) fn claim_presence_unsubscribe(&self, jid: &Jid) -> Option<(Vec<Jid>, u64)> {
         let mut subscriptions = self.lock_presence_subscriptions()?;
         let entry = subscriptions.get(jid)?;
@@ -521,8 +516,7 @@ impl Client {
             })
     }
 
-    /// Snapshot for the reconnect walk, claimed entries included with
-    /// their recorded targets for the stale-write recheck.
+    /// Snapshot for the reconnect walk, with recorded targets.
     fn presence_subscription_snapshot(&self) -> Vec<(Jid, Vec<Jid>, u64)> {
         self.lock_presence_subscriptions()
             .map_or_else(Vec::new, |subscriptions| {
