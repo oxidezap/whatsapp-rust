@@ -2166,7 +2166,9 @@ mod tests {
         }
         // Delta over structural table bytes pins the marker's own charge.
         let before = cache.memory_stats().await;
-        cache.set_legacy_token_pending("12025550199", lid, true).await;
+        cache
+            .set_legacy_token_pending("12025550199", lid, true)
+            .await;
         let stats = cache.memory_stats().await;
         assert_eq!(
             stats.persisted.bytes - before.persisted.bytes,
