@@ -826,16 +826,15 @@ pub struct MemoryReport {
     /// Counts operations, not subscribers; each retains one target and media key.
     pub media_reuploads: usize,
     pub pending_retries: usize,
-    /// Numbers with a `refresh_lid` re-resolve in flight. Bounded by the
-    /// number of distinct peers acked at once; a value that stays high
-    /// means refreshes are not completing, not that many were requested.
+    /// Numbers with a `refresh_lid` re-resolve in flight; a value that
+    /// stays high means refreshes are not completing.
     pub pending_lid_refreshes: usize,
-    /// Sent group-history message IDs by payload kind. Capped at 1024
-    /// short-ID entries, so a value pinned at the cap means steady history
-    /// traffic, not a leak; ID bytes are bounded by the cap and need no
-    /// byte counter.
+    /// Sent group-history message IDs by payload kind, capped at 1024
+    /// short-ID entries; ID bytes are bounded by the cap.
     pub history_payload_ids: u64,
     pub presence_subscriptions: usize,
+    /// Estimated retained bytes of the presence subscription state.
+    pub presence_subscription_bytes: u64,
     pub app_state_key_requests: usize,
     /// Expanded app-state keys the processor holds in memory. Capped at 32
     /// entries, with the oldest inserted key evicted first. The cache survives
@@ -1016,7 +1015,8 @@ impl MemoryReport {
         let total = total
             .saturating_add(self.inbound_chat_charged_bytes)
             .saturating_add(self.inbound_ack_charged_bytes)
-            .saturating_add(self.app_state_unrequested_recoveries_queued_bytes);
+            .saturating_add(self.app_state_unrequested_recoveries_queued_bytes)
+            .saturating_add(self.presence_subscription_bytes);
         let total = self.subsystems.iter().fold(total, |sum, retained| {
             sum.saturating_add(retained.stats.bytes)
         });
@@ -1223,8 +1223,8 @@ impl std::fmt::Display for MemoryReport {
         )?;
         writeln!(
             f,
-            "  presence_subscriptions: {}",
-            self.presence_subscriptions
+            "  presence_subscriptions: {} ({} B)",
+            self.presence_subscriptions, self.presence_subscription_bytes
         )?;
         writeln!(
             f,

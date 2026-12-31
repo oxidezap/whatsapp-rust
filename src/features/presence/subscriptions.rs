@@ -35,6 +35,36 @@ impl PresenceState {
     fn existing(&self) -> Option<&PresenceInner> {
         self.inner.get().map(|inner| &**inner)
     }
+
+    /// Active subscription count plus estimated retained bytes, for
+    /// `memory_report`. An unused state reports zero and stays
+    /// unallocated.
+    pub(crate) fn memory_stats(&self) -> (usize, u64) {
+        use wacore::stats::HeapSize;
+        let Some(inner) = self.existing() else {
+            return (0, 0);
+        };
+        let subscriptions = inner.map.lock().unwrap_or_else(|p| p.into_inner());
+        let count = subscriptions
+            .values()
+            .filter(|entry| entry.state == PresenceSubscriptionState::Active)
+            .count();
+        let bytes = size_of::<PresenceInner>()
+            + subscriptions.capacity() * (size_of::<(Jid, PresenceSubscription)>() + 1)
+            + subscriptions
+                .iter()
+                .map(|(jid, entry)| {
+                    jid.heap_bytes()
+                        + entry.targets.capacity() * (size_of::<Jid>() + 1)
+                        + entry
+                            .targets
+                            .iter()
+                            .map(|target| target.heap_bytes())
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+        (count, u64::try_from(bytes).unwrap_or(u64::MAX))
+    }
 }
 
 /// One caller's server subscriptions: every addressee subscribed on
@@ -395,16 +425,6 @@ impl Client {
             }
             entry.targets.insert(target);
         }
-    }
-
-    pub(crate) fn presence_subscription_count(&self) -> usize {
-        self.lock_presence_subscriptions()
-            .map_or(0, |subscriptions| {
-                subscriptions
-                    .values()
-                    .filter(|entry| entry.state == PresenceSubscriptionState::Active)
-                    .count()
-            })
     }
 
     #[cfg(test)]

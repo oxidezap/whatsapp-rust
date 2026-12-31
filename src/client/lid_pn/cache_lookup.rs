@@ -598,9 +598,18 @@ impl Client {
         if owner {
             mapping.created_at = mapping.updated_at;
         }
+        let historical = crate::lid_pn_cache::is_historical_mapping(&mapping);
         let entry = mapping_to_entry(mapping);
         if owner {
             self.lid_pn_cache.restore_guarded(&entry, &guard).await;
+            // A hydrated pair still owes discovery migration (the legacy
+            // PN token row has not moved); historical aliases defer it
+            // until a live confirmation, as in record_durable_adoption.
+            if !historical {
+                self.lid_pn_cache
+                    .set_migration_pending(&entry.phone_number, &entry.lid, true)
+                    .await;
+            }
         } else {
             self.lid_pn_cache
                 .restore_reverse_guarded(&entry, &guard)
