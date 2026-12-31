@@ -2156,7 +2156,11 @@ mod tests {
                 .set_migration_pending(&phone, "100000000000002", false)
                 .await;
             assert!(cache.migration_pending_marker(&phone, lid).await);
-            assert!(!cache.migration_pending_marker(&phone, "100000000000002").await);
+            assert!(
+                !cache
+                    .migration_pending_marker(&phone, "100000000000002")
+                    .await
+            );
             cache.set_migration_pending(&phone, lid, false).await;
             assert!(!cache.migration_pending_marker(&phone, lid).await);
         }
