@@ -132,24 +132,51 @@ pub fn parse_meta_sdk_js(s: &str) -> Option<(u32, u32, u32)> {
     found.map(|revision| (2, 3000, revision))
 }
 
+fn sw_revision_value(after_key: &str) -> Option<u32> {
+    // The live service worker embeds its data as an escaped JSON string.
+    let rest = after_key
+        .strip_prefix(r#"\""#)
+        .or_else(|| after_key.strip_prefix(['"', '\'']))
+        .unwrap_or(after_key);
+    let rest = rest.trim_start().strip_prefix([':', '='])?.trim_start();
+    if rest.starts_with('=') {
+        return None;
+    }
+    let rest = rest
+        .strip_prefix(r#"\""#)
+        .or_else(|| rest.strip_prefix(['"', '\'']))
+        .unwrap_or(rest);
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if rest[end..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
 /// Parses the WhatsApp Web version from sw.js content.
-/// Returns `(2, 3000, revision)` tuple.
+///
+/// Reads the quoted or unquoted integer assigned to `client_revision`,
+/// including values in escaped JSON. References to the field without an
+/// integer value are skipped so a later valid occurrence can still be read.
+/// If no revision is found, falls back to the legacy assets manifest.
 pub fn parse_sw_js(s: &str) -> Option<(u32, u32, u32)> {
-    if let Some(start_index) = s.find(REVISION_KEY) {
+    for (start_index, _) in s.match_indices(REVISION_KEY) {
+        if s[..start_index]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
         let suffix = &s[start_index + REVISION_KEY.len()..];
-
-        if let Some(first_digit_index) = suffix.find(|c: char| c.is_ascii_digit()) {
-            let number_slice = &suffix[first_digit_index..];
-
-            let end_of_number_index = number_slice
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(number_slice.len());
-
-            let version_str = &number_slice[..end_of_number_index];
-
-            if let Ok(revision) = version_str.parse::<u32>() {
-                return Some((2, 3000, revision));
-            }
+        if let Some(revision) = sw_revision_value(suffix) {
+            return Some((2, 3000, revision));
         }
     }
 
@@ -180,6 +207,31 @@ mod tests {
     fn test_parse_sw_js_client_revision_unquoted() {
         let s = r#"client_revision:12345;"#;
         assert_eq!(parse_sw_js(s), Some((2, 3000, 12345)));
+    }
+
+    #[test]
+    fn test_parse_sw_js_client_revision_single_quoted() {
+        assert_eq!(
+            parse_sw_js("{'client_revision':12345}"),
+            Some((2, 3000, 12345))
+        );
+        assert_eq!(
+            parse_sw_js("{client_revision:'12345'}"),
+            Some((2, 3000, 12345))
+        );
+    }
+
+    #[test]
+    fn test_parse_sw_js_client_revision_assignment_and_suffix() {
+        assert_eq!(
+            parse_sw_js("var client_revision = 12345;"),
+            Some((2, 3000, 12345))
+        );
+        assert_eq!(parse_sw_js("client_revision == 12345"), None);
+        assert_eq!(
+            parse_sw_js(r#"{"client_revision":"12oops"};{"client_revision":12345}"#),
+            Some((2, 3000, 12345))
+        );
     }
 
     #[test]
@@ -344,5 +396,43 @@ mod tests {
     fn test_parse_sw_js_not_found() {
         let s = "no version info here";
         assert_eq!(parse_sw_js(s), None);
+    }
+
+    #[test]
+    fn test_parse_sw_js_does_not_take_a_later_fields_number() {
+        for s in [
+            r#"{"client_revision":null,"pr":1}"#,
+            r#"{"client_revision":"","pr":1}"#,
+            r#"{"client_revision":-12}"#,
+            r#"{"other_client_revision":12345}"#,
+            r#"{\"client_revision\":null,\"pr\":1}"#,
+        ] {
+            assert_eq!(parse_sw_js(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn test_parse_sw_js_skips_references_before_the_actual_field() {
+        let s = r#"log("client_revision", 3); {\"client_revision\":1061167697}"#;
+        assert_eq!(parse_sw_js(s), Some((2, 3000, 1061167697)));
+
+        let s = r#"{"client_revision":null}; {"client_revision":"1026131876"}"#;
+        assert_eq!(parse_sw_js(s), Some((2, 3000, 1026131876)));
+    }
+
+    #[test]
+    fn test_parse_sw_js_escaped_revisions() {
+        for s in [
+            r#"{\"client_revision\":1026131876}"#,
+            r#"{\"client_revision\":\"1026131876\"}"#,
+        ] {
+            assert_eq!(parse_sw_js(s), Some((2, 3000, 1026131876)), "{s}");
+        }
+    }
+
+    #[test]
+    fn test_parse_sw_js_invalid_revision_uses_assets_fallback() {
+        let s = r#"{"client_revision":null}; "assets-manifest-98765";"#;
+        assert_eq!(parse_sw_js(s), Some((2, 3000, 0)));
     }
 }
