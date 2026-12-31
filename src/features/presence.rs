@@ -180,7 +180,8 @@ impl<'a> Presence<'a> {
         self.client
             .send_presence_claimed(node, &mut claim, &target)
             .await?;
-        self.client.track_presence_subscription(jid.clone(), target);
+        self.client
+            .track_presence_subscription_at(jid.clone(), target, claim.generation);
         Ok(())
     }
 
@@ -250,7 +251,7 @@ impl<'a> Presence<'a> {
             .send_presence_claimed(node, &mut claim, &target.addressee)
             .await?;
         self.client
-            .update_presence_subscription_target(jid, target.addressee);
+            .update_presence_subscription_target_at(jid, target.addressee, claim.generation);
         Ok(())
     }
 

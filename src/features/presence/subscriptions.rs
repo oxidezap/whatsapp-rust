@@ -118,14 +118,20 @@ impl Drop for PresenceSendClaim<'_> {
         match self.action {
             PresenceClaimAction::Track if accepted => {
                 for target in std::mem::take(&mut self.targets) {
-                    self.client
-                        .track_presence_subscription(caller.clone(), target);
+                    self.client.track_presence_subscription_at(
+                        caller.clone(),
+                        target,
+                        self.generation,
+                    );
                 }
             }
             PresenceClaimAction::Update if accepted => {
                 for target in std::mem::take(&mut self.targets) {
-                    self.client
-                        .update_presence_subscription_target(&caller, target);
+                    self.client.update_presence_subscription_target_at(
+                        &caller,
+                        target,
+                        self.generation,
+                    );
                 }
             }
             PresenceClaimAction::Restore => {
@@ -209,7 +215,12 @@ impl Client {
     }
 
     pub(crate) fn track_presence_subscription(&self, jid: Jid, target: Jid) {
-        let generation = self.presence_generation();
+        self.track_presence_subscription_at(jid, target, self.presence_generation());
+    }
+
+    /// Record a subscribe under the generation whose socket accepted
+    /// it, so a reconnect landing mid-send still replays it.
+    pub(crate) fn track_presence_subscription_at(&self, jid: Jid, target: Jid, generation: u64) {
         let mut subscriptions = self.lock_presence_subscriptions();
         let entry = subscriptions
             .entry(jid)
@@ -325,8 +336,12 @@ impl Client {
     /// Record a re-subscription's addressee alongside any previous
     /// ones still subscribed this generation, without resurrecting a
     /// caller that unsubscribed while the stanza was in flight.
-    pub(crate) fn update_presence_subscription_target(&self, jid: &Jid, target: Jid) {
-        let generation = self.presence_generation();
+    pub(crate) fn update_presence_subscription_target_at(
+        &self,
+        jid: &Jid,
+        target: Jid,
+        generation: u64,
+    ) {
         let mut subscriptions = self.lock_presence_subscriptions();
         if let Some(entry) = subscriptions.get_mut(jid)
             && entry.state == PresenceSubscriptionState::Active
