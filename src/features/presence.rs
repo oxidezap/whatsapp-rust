@@ -147,14 +147,11 @@ impl<'a> Presence<'a> {
     ///
     /// A phone-number JID (including `@hosted`) resolves to the contact's
     /// LID, which WhatsApp Web uses for presence subscriptions; with no
-    /// LID available the original JID is sent, and updates for a resolved
-    /// contact arrive under its LID. Tracking records the caller plus the
-    /// addressee actually subscribed, so [`unsubscribe`](Self::unsubscribe)
-    /// with the same JID cancels that addressee even if the mapping
-    /// changes in between. PN and LID aliases share one server
-    /// subscription: dropping one does not cancel it while the other
-    /// remains. Wire: `<presence type="subscribe" to="user@lid">` with an
-    /// optional `<tctoken>` child.
+    /// LID available the original JID is sent. Tracking records caller
+    /// plus subscribed addressee, so unsubscribe cancels it even if the
+    /// mapping changes; PN/LID aliases share one server subscription.
+    /// Wire: `<presence type="subscribe" to="user@lid">`, optional token.
+    #[inline(never)]
     pub async fn subscribe(&self, jid: impl Into<Jid>) -> Result<(), PresenceError> {
         let jid = &jid.into();
         debug!("presence subscribe: subscribing to {}", jid.observe());
@@ -188,6 +185,7 @@ impl<'a> Presence<'a> {
         Box::pin(self.re_subscribe_when_active_inner(jid, storage_key))
     }
 
+    #[inline(never)]
     async fn re_subscribe_when_active_inner(
         &self,
         jid: &Jid,
@@ -275,6 +273,7 @@ impl<'a> Presence<'a> {
     /// mapping has changed since. When another tracked alias still holds
     /// the same server subscription, no stanza is sent and only this
     /// alias is dropped.
+    #[inline(never)]
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
         debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
         let _op = self.client.presence_state.ops().lock().await;

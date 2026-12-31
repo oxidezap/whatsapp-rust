@@ -39,6 +39,7 @@ impl PresenceState {
     /// Active subscription count plus estimated retained bytes, for
     /// `memory_report`. An unused state reports zero and stays
     /// unallocated.
+    #[inline(never)]
     pub(crate) fn memory_stats(&self) -> (usize, u64) {
         use wacore::stats::HeapSize;
         let Some(inner) = self.existing() else {

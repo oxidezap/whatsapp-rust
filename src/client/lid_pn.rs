@@ -122,7 +122,6 @@ fn mapping_to_entry(m: LidPnMappingEntry) -> LidPnEntry {
 /// Outcome of recording one (lid, phone) pair against current cache state.
 enum RecordOutcome {
     Failed(MappingLearningError),
-    /// Already durable in both directions; nothing to do.
     Skipped,
     /// Written to cache; caller persists, `work` owed until durable.
     Written {
@@ -954,6 +953,7 @@ impl Client {
         Ok(Some((guard, ownership)))
     }
 
+    #[inline(never)]
     async fn learn_lid_pn_mappings_owned_inner(
         &self,
         mappings: Vec<(String, String)>,

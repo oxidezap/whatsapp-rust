@@ -93,6 +93,7 @@ impl Client {
         Box::pin(self.presence_target_inner(jid, fetch_missing))
     }
 
+    #[inline(never)]
     async fn presence_target_inner(&self, jid: &Jid, fetch_missing: bool) -> PresenceTarget {
         if jid.server.is_lid_family() {
             return PresenceTarget::user(Jid::lid(jid.user.as_str()), None);

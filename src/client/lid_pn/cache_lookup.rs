@@ -541,6 +541,7 @@ impl Client {
         Box::pin(self.get_lid_pn_entry_by_user_inner(user, is_lid))
     }
 
+    #[inline(never)]
     async fn get_lid_pn_entry_by_user_inner(
         &self,
         user: &str,
