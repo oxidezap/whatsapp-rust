@@ -494,8 +494,20 @@ async fn reconnect_does_not_follow_a_recorded_lid_without_mapping() {
     assert_presence(sent.get(), "subscribe", &phone);
     assert_eq!(sent_token(sent.get()), None);
     client.presence().unsubscribe(&phone).await.unwrap();
-    let sent = decode_sent_iq(&transport, 1).await;
-    assert_presence(sent.get(), "unsubscribe", &phone);
+    // Both addressees subscribed this generation stay owned, so both
+    // are cancelled (order is set iteration order).
+    assert_eq!(transport.sent_count(), 3);
+    let mut cancelled = Vec::new();
+    for index in 1..3 {
+        let sent = decode_sent_iq(&transport, index).await;
+        assert_eq!(
+            sent.get().attrs().optional_string("type").as_deref(),
+            Some("unsubscribe")
+        );
+        cancelled.push(sent.get().attrs().optional_jid("to").unwrap());
+    }
+    cancelled.sort_by(|a, b| a.user.cmp(&b.user));
+    assert_eq!(cancelled, vec![phone, lid]);
     client.signal_shutdown_sync();
 }
 

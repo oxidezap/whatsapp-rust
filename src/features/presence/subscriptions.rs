@@ -55,6 +55,7 @@ pub(super) struct PresenceSendClaim<'a> {
     client: &'a Client,
     caller: Option<Jid>,
     targets: Vec<Jid>,
+    claimed: Vec<Jid>,
     in_flight: Option<Jid>,
     action: PresenceClaimAction,
     accepted: Arc<AtomicBool>,
@@ -70,6 +71,7 @@ impl<'a> PresenceSendClaim<'a> {
         Self {
             client,
             caller: Some(caller),
+            claimed: targets.clone(),
             targets,
             in_flight: None,
             action,
@@ -89,8 +91,11 @@ impl<'a> PresenceSendClaim<'a> {
     /// may never have transmitted, so the subscription stays ours.
     pub(super) fn restore_now(&mut self) {
         if let Some(caller) = self.caller.take() {
-            self.client
-                .restore_presence_subscription(caller, std::mem::take(&mut self.targets));
+            self.client.restore_presence_subscription(
+                caller,
+                std::mem::take(&mut self.targets),
+                std::mem::take(&mut self.claimed),
+            );
         }
     }
 
@@ -130,7 +135,11 @@ impl Drop for PresenceSendClaim<'_> {
                 if remaining.is_empty() {
                     self.client.finish_presence_unsubscribe(&caller);
                 } else {
-                    self.client.restore_presence_subscription(caller, remaining);
+                    self.client.restore_presence_subscription(
+                        caller,
+                        remaining,
+                        std::mem::take(&mut self.claimed),
+                    );
                 }
             }
             _ => {}
@@ -236,6 +245,7 @@ impl Client {
         if entry.state != PresenceSubscriptionState::Active {
             return None;
         }
+        let generation = self.presence_generation();
         let targets: Vec<Jid> = entry
             .targets
             .iter()
@@ -243,6 +253,7 @@ impl Client {
                 !subscriptions.iter().any(|(caller, other)| {
                     caller != jid
                         && other.state == PresenceSubscriptionState::Active
+                        && other.generation == generation
                         && other.targets.contains(*target)
                 })
             })
@@ -269,7 +280,12 @@ impl Client {
 
     /// Undo a claim whose unsubscribe failed or was cancelled before
     /// acceptance, keeping the targets that never transmitted.
-    pub(crate) fn restore_presence_subscription(&self, jid: Jid, targets: Vec<Jid>) {
+    pub(crate) fn restore_presence_subscription(
+        &self,
+        jid: Jid,
+        remaining: Vec<Jid>,
+        claimed: Vec<Jid>,
+    ) {
         let generation = self.presence_generation();
         let mut subscriptions = self.lock_presence_subscriptions();
         let entry = subscriptions
@@ -280,17 +296,22 @@ impl Client {
                 state: PresenceSubscriptionState::Active,
             });
         entry.state = PresenceSubscriptionState::Active;
-        entry.targets = targets.into_iter().collect();
+        // Targets shared with an alias were never claimed; they stay
+        // owned alongside the ones that failed to cancel.
+        entry.targets.retain(|target| !claimed.contains(target));
+        entry.targets.extend(remaining);
     }
 
     /// Whether a different tracked caller holds the same server
     /// subscription, so dropping `jid` must not cancel it.
     pub(crate) fn presence_subscription_shared_with_alias(&self, jid: &Jid, target: &Jid) -> bool {
+        let generation = self.presence_generation();
         self.lock_presence_subscriptions()
             .iter()
             .any(|(caller, entry)| {
                 caller != jid
                     && entry.state == PresenceSubscriptionState::Active
+                    && entry.generation == generation
                     && entry.targets.contains(target)
             })
     }
@@ -337,12 +358,23 @@ impl Client {
             .collect()
     }
 
-    /// Whether `jid` is still active with exactly the snapshot targets.
-    fn presence_subscription_unchanged(&self, jid: &Jid, targets: &HashSet<Jid>) -> bool {
+    /// Whether the walk stanza is still due for `jid`: active with
+    /// exactly the snapshot targets, or with a subset left by a
+    /// partially successful unsubscribe rollback that still owns the
+    /// resolved addressee. Anything added since the snapshot is a
+    /// newer direct subscribe the stale stanza must not overwrite.
+    fn presence_subscription_unchanged(
+        &self,
+        jid: &Jid,
+        targets: &HashSet<Jid>,
+        addressee: &Jid,
+    ) -> bool {
         self.lock_presence_subscriptions()
             .get(jid)
             .is_some_and(|entry| {
-                entry.state == PresenceSubscriptionState::Active && &entry.targets == targets
+                entry.state == PresenceSubscriptionState::Active
+                    && (&entry.targets == targets
+                        || (entry.targets.is_subset(targets) && entry.targets.contains(addressee)))
             })
     }
 
@@ -440,7 +472,7 @@ impl Client {
                     let active: Vec<Jid> = callers
                         .into_iter()
                         .filter(|(jid, recorded)| {
-                            self.presence_subscription_unchanged(jid, recorded)
+                            self.presence_subscription_unchanged(jid, recorded, &target.addressee)
                         })
                         .map(|(jid, _)| jid)
                         .collect();

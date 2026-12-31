@@ -60,10 +60,25 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         .as_ref()
         .and_then(|from| client.presence_subscription_targets(from));
 
+    // A delayed notification from a former LID must not overwrite the
+    // live mapping or switch the subscription back. Check before
+    // learning: the learn policy may accept an unseen former pair.
+    let current_lid = match &from_jid {
+        Some(from) if from.server.is_pn_family() => {
+            client.lid_pn_cache.get_current_lid(&from.user).await
+        }
+        _ => None,
+    };
+    let stale_sender = match (&sender_lid_jid, &current_lid) {
+        (Some(lid), Some(current)) => current.as_str() != lid.user.as_str(),
+        _ => false,
+    };
+
     // The notification proves the PN-to-LID pair; learn it so later
     // resolution (reconnect included) follows the mapping, and a retired
     // mapping stops resolving instead of a recorded target resurrecting it.
-    if let (Some(from), Some(lid)) = (&from_jid, &sender_lid_jid)
+    if !stale_sender
+        && let (Some(from), Some(lid)) = (&from_jid, &sender_lid_jid)
         && from.server.is_pn_family()
         && lid.server.is_lid_family()
         && let Err(e) = client
@@ -100,19 +115,6 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         }
     }
 
-    // A delayed notification from a former LID must not switch the
-    // subscription back: when the current mapping names a different
-    // LID, this sender identity is stale.
-    let current_lid = match &from_jid {
-        Some(from) if from.server.is_pn_family() => {
-            client.lid_pn_cache.get_current_lid(&from.user).await
-        }
-        _ => None,
-    };
-    let stale_sender = match (&sender_lid_jid, &current_lid) {
-        (Some(lid), Some(current)) => current.as_str() != lid.user.as_str(),
-        _ => false,
-    };
     let addressee_changed = match (&recorded_targets, &sender_lid_jid) {
         (Some(recorded), Some(lid)) => {
             !recorded.contains(&wacore_binary::Jid::lid(lid.user.as_str()))
@@ -122,7 +124,12 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
 
     // Re-subscribe presence with the updated token, or to the newly
     // proven addressee when the token itself did not change.
-    if !stale_sender
+    // A direct subscription to the sender LID still refreshes: only
+    // the PN caller's subscription is protected from switching back.
+    let direct_lid_tracked = sender_lid_jid
+        .as_ref()
+        .is_some_and(|lid| client.is_presence_subscription_tracked(lid));
+    if (!stale_sender || direct_lid_tracked)
         && (token_stored || addressee_changed)
         && let Some(from) = &from_jid
     {
