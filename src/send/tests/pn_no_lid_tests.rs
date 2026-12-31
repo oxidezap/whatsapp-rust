@@ -926,6 +926,30 @@ async fn request_id_of(
         .into_owned()
 }
 
+/// Id of the first usync IQ at or after `from_index`, skipping unrelated
+/// frames such as a background tc-token issuance IQ spawned by an earlier
+/// send in the same test.
+async fn lid_request_id_of(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    from_index: usize,
+) -> String {
+    let mut index = from_index;
+    loop {
+        let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+        let node = frame.get();
+        if node.tag.as_ref() == "iq"
+            && node.attrs().optional_string("xmlns").as_deref() == Some("usync")
+        {
+            return node
+                .attrs()
+                .optional_string("id")
+                .expect("the IQ carries an id")
+                .into_owned();
+        }
+        index += 1;
+    }
+}
+
 async fn dm_roster_query_at(
     transport: &Arc<crate::transport::mock::CapturingMockTransport>,
     index: usize,
@@ -1469,7 +1493,7 @@ async fn concurrent_public_sends_share_one_cold_lid_query() {
     // Sequential send: the flight is gone, so the lookup runs again.
     let index = transport.sent_count();
     let send3 = spawn_public_send(&client, peer_pn.clone(), "CONC_LID_3");
-    let request_id = request_id_of(&transport, index).await;
+    let request_id = lid_request_id_of(&transport, index).await;
     crate::test_utils::answer_iq(
         &client,
         &request_id,
@@ -1716,7 +1740,7 @@ async fn lid_sends_stop_on_account_replacement_without_learning() {
     crate::test_utils::seed_peer_session(&client, &peer_lid).await;
     let index = transport.sent_count();
     let send3 = spawn_public_send(&client, peer_pn.clone(), "LID_ACCT_NEW");
-    let fresh_query = request_id_of(&transport, index).await;
+    let fresh_query = lid_request_id_of(&transport, index).await;
     crate::test_utils::answer_iq(
         &client,
         &fresh_query,
@@ -1839,7 +1863,7 @@ async fn lid_flight_map_returns_to_steady_state_after_two_bursts() {
     for burst in ["A", "B"] {
         let index = transport.sent_count();
         let send1 = spawn_public_send(&client, peer_pn.clone(), &format!("LID_RETAIN_{burst}1"));
-        let request_id = request_id_of(&transport, index).await;
+        let request_id = lid_request_id_of(&transport, index).await;
         let send2 = spawn_public_send(&client, peer_pn.clone(), &format!("LID_RETAIN_{burst}2"));
         wait_for_lid_joiner(&client).await;
         crate::test_utils::answer_iq(
@@ -2158,7 +2182,7 @@ async fn queued_lid_worker_drops_write_when_scope_moves_before_admission() {
         }
         let index = transport.sent_count();
         let fresh = spawn_public_send(&client, peer_pn.clone(), "LID_QUEUE_FRESH");
-        let fresh_query = request_id_of(&transport, index).await;
+        let fresh_query = lid_request_id_of(&transport, index).await;
         crate::test_utils::answer_iq(
             &client,
             &fresh_query,
@@ -3610,7 +3634,7 @@ async fn dm_send_binds_lookup_to_branch_snapshot_not_live_account() {
         .unwrap();
     let index = transport.sent_count();
     let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_SNAP_2");
-    let fresh_query = request_id_of(&transport, index).await;
+    let fresh_query = lid_request_id_of(&transport, index).await;
     crate::test_utils::answer_iq(
         &client,
         &fresh_query,

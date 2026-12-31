@@ -10767,10 +10767,12 @@ mod tests {
 
     /// Drive one unschedule call until its fresh device-resolution IQ
     /// reaches the transport, then drop it pending. A cache replay would
-    /// settle with no new frame and fails the drive. The frame at the
-    /// index the transport held before this call must be that IQ, naming
-    /// `expected_user` as the device query subject. Any early settlement
-    /// fails.
+    /// settle with no new frame and fails the drive. The first usync IQ at
+    /// or after the index the transport held before this call must be that
+    /// IQ, naming `expected_user` as the device query subject. Other IQ
+    /// traffic (for example a background tc-token issuance spawned by the
+    /// original cancel send) may reach the transport first and is skipped
+    /// by the filter. Any early settlement fails.
     async fn unschedule_attempts_fresh_send(
         client: &Arc<Client>,
         transport: &Arc<crate::transport::mock::CapturingMockTransport>,
@@ -10779,7 +10781,8 @@ mod tests {
         expected_user: &Jid,
     ) {
         let frames_before = transport.sent_count();
-        let capture = client.wait_for_sent_node(crate::client::NodeFilter::tag("iq"));
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("iq").attr("xmlns", "usync"));
         let scheduled = client.scheduled();
         let mut future: UnscheduleFuture<'_> =
             Box::pin(scheduled.unschedule(target, reveal_key_id));
@@ -10805,7 +10808,16 @@ mod tests {
             }
             Ok(FreshSend::Frame(Ok(node))) => node,
         };
-        let at_index = crate::test_utils::decode_sent_iq(transport, frames_before).await;
+        let captured_id = captured.attrs().optional_string("id");
+        let mut found = None;
+        for index in frames_before..transport.sent_count() {
+            let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+            if frame.get().attrs().optional_string("id") == captured_id {
+                found = Some(frame);
+                break;
+            }
+        }
+        let at_index = found.expect("captured usync frame should be in the transport log");
         let node = at_index.get();
         assert_eq!(node.tag.as_ref(), "iq");
         assert_eq!(
@@ -10813,10 +10825,7 @@ mod tests {
             Some("usync")
         );
         assert_eq!(node.attrs().optional_string("type").as_deref(), Some("get"));
-        assert_eq!(
-            node.attrs().optional_string("id"),
-            captured.attrs().optional_string("id")
-        );
+        assert_eq!(node.attrs().optional_string("id"), captured_id);
         let user = node
             .get_optional_child("usync")
             .and_then(|usync| usync.get_optional_child("list"))
