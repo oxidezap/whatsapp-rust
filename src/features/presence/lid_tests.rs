@@ -653,7 +653,7 @@ async fn walk_recheck_accepts_older_generation_superset() {
     let generation = client.connection_generation.load(Ordering::SeqCst);
     client.track_presence_subscription_at(phone.clone(), lid_a.clone(), generation);
     client.track_presence_subscription_at(phone.clone(), lid_b.clone(), generation);
-    let snapshot: std::collections::HashSet<Jid> = [lid_a].into_iter().collect();
+    let snapshot = vec![lid_a];
     assert!(client.presence_subscription_unchanged(
         &phone,
         &snapshot,

@@ -2,7 +2,7 @@ use super::target;
 use super::{Presence, RESUBSCRIBE_WINDOW};
 use crate::client::{Client, ClientError};
 use log::{debug, warn};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wacore_binary::{Jid, Node};
@@ -56,7 +56,7 @@ impl PresenceState {
                 .iter()
                 .map(|(jid, entry)| {
                     jid.heap_bytes()
-                        + entry.targets.capacity() * (size_of::<Jid>() + 1)
+                        + entry.targets.capacity() * size_of::<Jid>()
                         + entry
                             .targets
                             .iter()
@@ -73,14 +73,32 @@ impl PresenceState {
 /// subscribed for one caller; both stay owned here until unsubscribe
 /// cancels them or a new generation makes them moot.
 pub(super) struct PresenceSubscription {
-    targets: HashSet<Jid>,
+    // One addressee, two across a remap: a deduped Vec beats a
+    // per-caller hash table in code and retained bytes.
+    targets: Vec<Jid>,
     generation: u64,
     state: PresenceSubscriptionState,
 }
 
 /// One reconnect-walk group: aliases sharing an addressee, with the
 /// recorded targets each alias had at snapshot time.
-type PresenceWalkEntry = (Vec<(Jid, HashSet<Jid>, u64)>, target::PresenceTarget);
+type PresenceWalkEntry = (Vec<(Jid, Vec<Jid>, u64)>, target::PresenceTarget);
+
+impl PresenceSubscription {
+    fn new(generation: u64) -> Self {
+        Self {
+            targets: Vec::new(),
+            generation,
+            state: PresenceSubscriptionState::Active,
+        }
+    }
+
+    fn insert_target(&mut self, target: Jid) {
+        if !self.targets.contains(&target) {
+            self.targets.push(target);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresenceSubscriptionState {
@@ -377,17 +395,13 @@ impl Client {
         let mut subscriptions = self.lock_presence_subscriptions_or_init();
         let entry = subscriptions
             .entry(jid)
-            .or_insert_with(|| PresenceSubscription {
-                targets: HashSet::new(),
-                generation,
-                state: PresenceSubscriptionState::Active,
-            });
+            .or_insert_with(|| PresenceSubscription::new(generation));
         if entry.generation != generation {
             entry.targets.clear();
             entry.generation = generation;
         }
         entry.state = PresenceSubscriptionState::Active;
-        entry.targets.insert(target);
+        entry.insert_target(target);
     }
 
     pub(crate) fn is_presence_subscription_tracked(&self, jid: &Jid) -> bool {
@@ -399,7 +413,7 @@ impl Client {
             })
     }
 
-    pub(crate) fn presence_subscription_targets(&self, jid: &Jid) -> Option<HashSet<Jid>> {
+    pub(crate) fn presence_subscription_targets(&self, jid: &Jid) -> Option<Vec<Jid>> {
         self.lock_presence_subscriptions()
             .and_then(|subscriptions| {
                 subscriptions
@@ -460,17 +474,15 @@ impl Client {
         let mut subscriptions = self.lock_presence_subscriptions_or_init();
         let entry = subscriptions
             .entry(jid)
-            .or_insert_with(|| PresenceSubscription {
-                targets: HashSet::new(),
-                generation,
-                state: PresenceSubscriptionState::Active,
-            });
+            .or_insert_with(|| PresenceSubscription::new(generation));
         entry.state = PresenceSubscriptionState::Active;
         entry.generation = generation;
         // Targets shared with an alias were never claimed; they stay
         // owned alongside the ones that failed to cancel.
         entry.targets.retain(|target| !claimed.contains(target));
-        entry.targets.extend(remaining);
+        for target in remaining {
+            entry.insert_target(target);
+        }
     }
 
     /// Whether a different tracked caller holds the same server
@@ -505,7 +517,7 @@ impl Client {
                 entry.targets.clear();
                 entry.generation = generation;
             }
-            entry.targets.insert(target);
+            entry.insert_target(target);
         }
     }
 
@@ -523,7 +535,7 @@ impl Client {
 
     /// Snapshot for the reconnect walk, claimed entries included with
     /// their recorded targets for the stale-write recheck.
-    fn presence_subscription_snapshot(&self) -> Vec<(Jid, HashSet<Jid>, u64)> {
+    fn presence_subscription_snapshot(&self) -> Vec<(Jid, Vec<Jid>, u64)> {
         self.lock_presence_subscriptions()
             .map_or_else(Vec::new, |subscriptions| {
                 subscriptions
@@ -544,7 +556,7 @@ impl Client {
     pub(super) fn presence_subscription_unchanged(
         &self,
         jid: &Jid,
-        targets: &HashSet<Jid>,
+        targets: &[Jid],
         generation: u64,
         addressee: &Jid,
         expected_generation: u64,
@@ -554,8 +566,9 @@ impl Client {
                 subscriptions.get(jid).is_some_and(|entry| {
                     entry.state == PresenceSubscriptionState::Active
                         && entry.generation == generation
-                        && (&entry.targets == targets
-                            || (entry.targets.is_subset(targets)
+                        && ((entry.targets.len() == targets.len()
+                            && entry.targets.iter().all(|t| targets.contains(t)))
+                            || (entry.targets.iter().all(|t| targets.contains(t))
                                 && entry.targets.contains(addressee))
                             || (generation < expected_generation
                                 && entry.targets.contains(addressee)))

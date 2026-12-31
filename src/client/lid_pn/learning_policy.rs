@@ -56,8 +56,28 @@ pub(super) fn lid_pn_write_policy(
 }
 
 impl Client {
+    /// Boxed: the steady-state skip answers before this runs, so the
+    /// allocation lands only on an actual record; one outlined poll
+    /// keeps the record state machine out of its two callers.
     #[inline(never)]
-    pub(super) async fn record_lid_pn_in_memory_guarded(
+    pub(super) fn record_lid_pn_in_memory_guarded<'a>(
+        &'a self,
+        lid: &'a str,
+        phone_number: &'a str,
+        source: LearningSource,
+        kind: LearnKind,
+        guard: &'a LidPnMutationGuard<'a>,
+    ) -> wacore::runtime::BoxFuture<'a, RecordOutcome> {
+        Box::pin(self.record_lid_pn_in_memory_guarded_inner(
+            lid,
+            phone_number,
+            source,
+            kind,
+            guard,
+        ))
+    }
+
+    async fn record_lid_pn_in_memory_guarded_inner(
         &self,
         lid: &str,
         phone_number: &str,
