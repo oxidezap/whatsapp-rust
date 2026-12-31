@@ -516,6 +516,7 @@ impl Client {
     /// Cache hits answer inline; only hydration is boxed, so its state
     /// machine stays out of the dozens of callers without allocating a
     /// future for every hit (secret-envelope alias lookups included).
+    #[inline(never)]
     pub(crate) async fn get_lid_pn_entry_by_user(
         &self,
         user: &str,

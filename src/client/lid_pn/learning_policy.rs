@@ -250,53 +250,14 @@ impl Client {
                     }
                     None => false,
                 };
-            // A remap with no migration owed leaves the PN token row's
-            // provenance ambiguous (former owner's legacy row vs the new
-            // owner's): delete it rather than let a later hydration mark
-            // the new pair legacy-pending and reuse the former token.
-            // The token is refreshable via privacy notification.
             if !migration_owed
                 && (current_lid.as_deref().is_some_and(|current| current != lid)
                     || (current_lid.is_none() && !discovery))
+                && let Err(error) = self
+                    .drop_ambiguous_pn_token(phone_number, current_lid.as_deref())
+                    .await
             {
-                // Bare-digit key: a same-digit LID of another contact
-                // owns this row; never delete theirs. Cached owner
-                // decides first, tokenless remap never blocks its batch
-                // on storage, stored owner checked only if a row exists.
-                let backend = self.persistence_manager.backend();
-                let cached_owner = self.lid_pn_cache.get_phone_number(phone_number).await;
-                let has_token_row = if cached_owner
-                    .as_deref()
-                    .is_some_and(|owner| owner != phone_number)
-                {
-                    false
-                } else {
-                    match backend.get_tc_token(phone_number).await {
-                        Ok(row) => row.is_some(),
-                        Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
-                    }
-                };
-                let digit_owner = match cached_owner {
-                    Some(owner) => Some(owner),
-                    None if !has_token_row => None,
-                    None => match backend.get_lid_mapping(phone_number).await {
-                        Ok(row) => row.map(|row| row.phone_number),
-                        // Provenance undecidable: fail the learn so it
-                        // retries instead of committing past the row.
-                        Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
-                    },
-                };
-                if has_token_row
-                    && digit_owner.is_none_or(|owner| owner == phone_number)
-                    && let Err(error) = backend.delete_tc_token(phone_number).await
-                {
-                    log::warn!("dropping ambiguous PN tc token on remap failed: {error}");
-                }
-                if let Some(current) = current_lid.as_deref() {
-                    self.lid_pn_cache
-                        .set_legacy_token_pending(phone_number, current, false)
-                        .await;
-                }
+                return RecordOutcome::Failed(error);
             }
             let wall_time = self.runtime.wall_time_secs();
             let created_at = if fresh_authority {
@@ -346,6 +307,61 @@ impl Client {
             return RecordOutcome::NeedsUsync;
         }
         RecordOutcome::Skipped
+    }
+
+    /// A remap with no migration owed leaves the PN token row's
+    /// provenance ambiguous (former owner's legacy row vs the new
+    /// owner's): delete it rather than let a later hydration mark the
+    /// new pair legacy-pending and reuse the former token. The token
+    /// is refreshable via privacy notification. Boxed: remap-only
+    /// cleanup stays out of the record state machine.
+    #[inline(never)]
+    fn drop_ambiguous_pn_token<'a>(
+        &'a self,
+        phone_number: &'a str,
+        current_lid: Option<&'a str>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), MappingLearningError>> {
+        Box::pin(async move {
+            // Bare-digit key: a same-digit LID of another contact
+            // owns this row; never delete theirs. Cached owner
+            // decides first, tokenless remap never blocks its batch
+            // on storage, stored owner checked only if a row exists.
+            let backend = self.persistence_manager.backend();
+            let cached_owner = self.lid_pn_cache.get_phone_number(phone_number).await;
+            let has_token_row = if cached_owner
+                .as_deref()
+                .is_some_and(|owner| owner != phone_number)
+            {
+                false
+            } else {
+                match backend.get_tc_token(phone_number).await {
+                    Ok(row) => row.is_some(),
+                    Err(error) => return Err(mapping_read_error(error)),
+                }
+            };
+            let digit_owner = match cached_owner {
+                Some(owner) => Some(owner),
+                None if !has_token_row => None,
+                None => match backend.get_lid_mapping(phone_number).await {
+                    Ok(row) => row.map(|row| row.phone_number),
+                    // Provenance undecidable: fail the learn so it
+                    // retries instead of committing past the row.
+                    Err(error) => return Err(mapping_read_error(error)),
+                },
+            };
+            if has_token_row
+                && digit_owner.is_none_or(|owner| owner == phone_number)
+                && let Err(error) = backend.delete_tc_token(phone_number).await
+            {
+                log::warn!("dropping ambiguous PN tc token on remap failed: {error}");
+            }
+            if let Some(current) = current_lid.as_deref() {
+                self.lid_pn_cache
+                    .set_legacy_token_pending(phone_number, current, false)
+                    .await;
+            }
+            Ok(())
+        })
     }
 
     pub(super) async fn rank_fresh_phone_owner(
