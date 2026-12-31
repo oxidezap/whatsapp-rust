@@ -20,36 +20,27 @@ pub(super) struct PresenceTarget {
     /// Non-user addressees (group, newsletter, ...) carry no token at
     /// all, matching WhatsApp Web's group subscription, which sends no
     /// tctoken.
-    has_token: bool,
     fallback_key: Option<String>,
 }
 
 impl PresenceTarget {
-    fn user(addressee: Jid, fallback_key: Option<String>) -> Self {
+    fn new(addressee: Jid, fallback_key: Option<String>) -> Self {
         Self {
             addressee,
-            has_token: true,
             fallback_key,
-        }
-    }
-
-    fn bare(addressee: Jid) -> Self {
-        Self {
-            addressee,
-            has_token: false,
-            fallback_key: None,
         }
     }
 
     /// An addressee proven outside the mapping: a notification's sender
     /// LID.
     pub(super) fn proven_lid(lid: &Jid, fallback_key: Option<String>) -> Self {
-        Self::user(Jid::lid(lid.user.as_str()), fallback_key)
+        Self::new(Jid::lid(lid.user.as_str()), fallback_key)
     }
 
     pub(super) fn token_keys(&self) -> impl Iterator<Item = &str> {
         [
-            self.has_token.then_some(self.addressee.user.as_str()),
+            (self.addressee.server.is_pn_family() || self.addressee.server.is_lid_family())
+                .then_some(self.addressee.user.as_str()),
             self.fallback_key.as_deref(),
         ]
         .into_iter()
@@ -96,23 +87,23 @@ impl Client {
     #[inline(never)]
     async fn presence_target_inner(&self, jid: &Jid, fetch_missing: bool) -> PresenceTarget {
         if jid.server.is_lid_family() {
-            return PresenceTarget::user(Jid::lid(jid.user.as_str()), None);
+            return PresenceTarget::new(Jid::lid(jid.user.as_str()), None);
         }
         if !jid.server.is_pn_family() {
-            return PresenceTarget::bare(jid.clone());
+            return PresenceTarget::new(jid.clone(), None);
         }
         if let Some((lid, legacy_row)) = self.known_presence_lid(jid).await {
             let fallback = legacy_row.then(|| jid.user.to_string());
-            return PresenceTarget::user(Jid::lid(lid), fallback);
+            return PresenceTarget::new(Jid::lid(lid), fallback);
         }
         if fetch_missing
             && self.is_socket_connected()
             && let Some((lid, legacy_row)) = self.fetch_presence_lid(jid).await
         {
             let fallback = legacy_row.then(|| jid.user.to_string());
-            return PresenceTarget::user(Jid::lid(lid), fallback);
+            return PresenceTarget::new(Jid::lid(lid), fallback);
         }
-        PresenceTarget::user(jid.clone(), None)
+        PresenceTarget::new(jid.clone(), None)
     }
 
     /// Whether the legacy PN token row may still be this contact's.
