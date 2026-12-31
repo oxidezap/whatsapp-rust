@@ -68,13 +68,7 @@ impl Client {
         kind: LearnKind,
         guard: &'a LidPnMutationGuard<'a>,
     ) -> wacore::runtime::BoxFuture<'a, RecordOutcome> {
-        Box::pin(self.record_lid_pn_in_memory_guarded_inner(
-            lid,
-            phone_number,
-            source,
-            kind,
-            guard,
-        ))
+        Box::pin(self.record_lid_pn_in_memory_guarded_inner(lid, phone_number, source, kind, guard))
     }
 
     async fn record_lid_pn_in_memory_guarded_inner(
