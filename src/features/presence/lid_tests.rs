@@ -575,3 +575,45 @@ async fn mapping_learn_does_not_move_a_known_lid_token_row() {
     assert!(backend.get_tc_token(&lid.user).await.unwrap().is_none());
     client.signal_shutdown_sync();
 }
+
+/// Re-subscribing after a remap keeps ownership of the previous
+/// addressee: unsubscribe cancels both.
+#[tokio::test]
+async fn resubscribe_after_remap_cancels_both_addressees() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550192");
+    let lid_a = Jid::lid("100000000000292");
+    let lid_b = Jid::lid("100000000000293");
+    client
+        .add_lid_pn_mapping(
+            &lid_a.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    client
+        .add_lid_pn_mapping(
+            &lid_b.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    client.presence().unsubscribe(&phone).await.unwrap();
+    assert_eq!(transport.sent_count(), 4);
+    let mut cancelled = Vec::new();
+    for index in 2..4 {
+        let sent = decode_sent_iq(&transport, index).await;
+        assert_eq!(
+            sent.get().attrs().optional_string("type").as_deref(),
+            Some("unsubscribe")
+        );
+        cancelled.push(sent.get().attrs().optional_jid("to").unwrap());
+    }
+    cancelled.sort_by(|a, b| a.user.cmp(&b.user));
+    assert_eq!(cancelled, vec![lid_a, lid_b]);
+    client.signal_shutdown_sync();
+}

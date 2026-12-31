@@ -174,10 +174,12 @@ impl<'a> Presence<'a> {
         let mut claim = PresenceSendClaim::new(
             self.client,
             jid.clone(),
-            target.clone(),
+            vec![target.clone()],
             PresenceClaimAction::Track,
         );
-        self.client.send_presence_claimed(node, &mut claim).await?;
+        self.client
+            .send_presence_claimed(node, &mut claim, &target)
+            .await?;
         self.client.track_presence_subscription(jid.clone(), target);
         Ok(())
     }
@@ -241,10 +243,12 @@ impl<'a> Presence<'a> {
         let mut claim = PresenceSendClaim::new(
             self.client,
             jid.clone(),
-            target.addressee.clone(),
+            vec![target.addressee.clone()],
             PresenceClaimAction::Update,
         );
-        self.client.send_presence_claimed(node, &mut claim).await?;
+        self.client
+            .send_presence_claimed(node, &mut claim, &target.addressee)
+            .await?;
         self.client
             .update_presence_subscription_target(jid, target.addressee);
         Ok(())
@@ -266,14 +270,11 @@ impl<'a> Presence<'a> {
         debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
         let _op = self.client.presence_state.ops.lock().await;
         // Claim the entry atomically: concurrent alias unsubscribes must
-        // leave exactly one caller responsible for the stanza, not zero.
-        let (target, claimed) = match self.client.claim_presence_unsubscribe(jid) {
-            Some((target, shared)) => {
-                if shared {
-                    return Ok(());
-                }
-                (target, true)
-            }
+        // leave exactly one caller responsible for the stanzas, not zero.
+        // Every addressee this caller subscribed this generation and no
+        // alias still holds gets its own cancellation.
+        let (targets, claimed) = match self.client.claim_presence_unsubscribe(jid) {
+            Some(targets) => (targets, true),
             None => {
                 let target = self.client.presence_target(jid, false).await.addressee;
                 if self
@@ -282,21 +283,31 @@ impl<'a> Presence<'a> {
                 {
                     return Ok(());
                 }
-                (target, false)
+                (vec![target], false)
             }
         };
         let mut claim = claimed.then(|| {
             PresenceSendClaim::new(
                 self.client,
                 jid.clone(),
-                target.clone(),
+                targets.clone(),
                 PresenceClaimAction::Restore,
             )
         });
-        let node = self.build_unsubscription_node(&target);
-        match claim.as_mut() {
-            Some(claim) => self.client.send_presence_claimed(node, claim).await?,
-            None => self.client.send_node(node).await?,
+        for target in &targets {
+            let node = self.build_unsubscription_node(target);
+            match claim.as_mut() {
+                Some(claim) => {
+                    self.client
+                        .send_presence_claimed(node, claim, target)
+                        .await?
+                }
+                None => self.client.send_node(node).await?,
+            }
+        }
+        if let Some(claim) = claim.as_mut() {
+            self.client.finish_presence_unsubscribe(jid);
+            claim.disarm();
         }
         Ok(())
     }

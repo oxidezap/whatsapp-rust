@@ -2,7 +2,7 @@ use super::target;
 use super::{Presence, RESUBSCRIBE_WINDOW};
 use crate::client::{Client, ClientError};
 use log::{debug, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wacore_binary::{Jid, Node};
@@ -11,8 +11,26 @@ use wacore_binary::{Jid, Node};
 /// subscribe/unsubscribe/retry sends against tracking updates.
 #[derive(Default)]
 pub(crate) struct PresenceState {
-    pub(super) map: std::sync::Mutex<HashMap<Jid, Jid>>,
+    pub(super) map: std::sync::Mutex<HashMap<Jid, PresenceSubscription>>,
     pub(super) ops: async_lock::Mutex<()>,
+}
+
+/// One caller's server subscriptions: every addressee subscribed on
+/// the current connection generation. A remap can leave two addressees
+/// subscribed for one caller; both stay owned here until unsubscribe
+/// cancels them or a new generation makes them moot.
+pub(super) struct PresenceSubscription {
+    targets: HashSet<Jid>,
+    generation: u64,
+    state: PresenceSubscriptionState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresenceSubscriptionState {
+    Active,
+    /// Claimed by an in-flight unsubscribe; retained so a reconnect
+    /// snapshot still sees the caller and settles after the claim.
+    Unsubscribing,
 }
 
 /// What a presence send must record once the sender has accepted it.
@@ -32,7 +50,8 @@ pub(super) enum PresenceClaimAction {
 pub(super) struct PresenceSendClaim<'a> {
     client: &'a Client,
     caller: Option<Jid>,
-    target: Jid,
+    targets: Vec<Jid>,
+    in_flight: Option<Jid>,
     action: PresenceClaimAction,
     accepted: Arc<AtomicBool>,
 }
@@ -41,13 +60,14 @@ impl<'a> PresenceSendClaim<'a> {
     pub(super) fn new(
         client: &'a Client,
         caller: Jid,
-        target: Jid,
+        targets: Vec<Jid>,
         action: PresenceClaimAction,
     ) -> Self {
         Self {
             client,
             caller: Some(caller),
-            target,
+            targets,
+            in_flight: None,
             action,
             accepted: Arc::new(AtomicBool::new(false)),
         }
@@ -66,8 +86,14 @@ impl<'a> PresenceSendClaim<'a> {
     pub(super) fn restore_now(&mut self) {
         if let Some(caller) = self.caller.take() {
             self.client
-                .restore_presence_subscription(caller, self.target.clone());
+                .restore_presence_subscription(caller, std::mem::take(&mut self.targets));
         }
+    }
+
+    fn mark_sent(&mut self, target: &Jid) {
+        self.targets.retain(|known| known != target);
+        self.in_flight = None;
+        self.accepted.store(false, Ordering::Release);
     }
 }
 
@@ -79,16 +105,29 @@ impl Drop for PresenceSendClaim<'_> {
         let accepted = self.accepted.load(Ordering::Acquire);
         match self.action {
             PresenceClaimAction::Track if accepted => {
-                self.client
-                    .track_presence_subscription(caller, self.target.clone());
+                for target in std::mem::take(&mut self.targets) {
+                    self.client
+                        .track_presence_subscription(caller.clone(), target);
+                }
             }
             PresenceClaimAction::Update if accepted => {
-                self.client
-                    .update_presence_subscription_target(&caller, self.target.clone());
+                for target in std::mem::take(&mut self.targets) {
+                    self.client
+                        .update_presence_subscription_target(&caller, target);
+                }
             }
-            PresenceClaimAction::Restore if !accepted => {
-                self.client
-                    .restore_presence_subscription(caller, self.target.clone());
+            PresenceClaimAction::Restore => {
+                // The accepted stanza will transmit; targets never
+                // attempted stay owned and tracked.
+                let mut remaining = std::mem::take(&mut self.targets);
+                if accepted && let Some(sent) = &self.in_flight {
+                    remaining.retain(|known| known != sent);
+                }
+                if remaining.is_empty() {
+                    self.client.finish_presence_unsubscribe(&caller);
+                } else {
+                    self.client.restore_presence_subscription(caller, remaining);
+                }
             }
             _ => {}
         }
@@ -115,11 +154,17 @@ impl Client {
         &self,
         node: Node,
         claim: &mut PresenceSendClaim<'_>,
+        target: &Jid,
     ) -> Result<(), ClientError> {
+        claim.in_flight = Some(target.clone());
         let accepted = claim.accepted();
         match self.send_presence_node(node, &accepted).await {
             Ok(()) => {
-                claim.disarm();
+                if matches!(claim.action, PresenceClaimAction::Restore) {
+                    claim.mark_sent(target);
+                } else {
+                    claim.disarm();
+                }
                 Ok(())
             }
             Err(err) => {
@@ -133,47 +178,106 @@ impl Client {
         }
     }
 
-    /// Caller JID -> addressee actually subscribed. Recording the sent
-    /// target is what lets unsubscribe cancel the right address after a
-    /// mapping change, and lets PN/LID aliases of one contact share a
-    /// single server subscription instead of cancelling each other.
-    fn lock_presence_subscriptions(&self) -> std::sync::MutexGuard<'_, HashMap<Jid, Jid>> {
+    fn lock_presence_subscriptions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<Jid, PresenceSubscription>> {
         self.presence_state
             .map
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
 
+    fn presence_generation(&self) -> u64 {
+        self.connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn track_presence_subscription(&self, jid: Jid, target: Jid) {
-        self.lock_presence_subscriptions().insert(jid, target);
+        let generation = self.presence_generation();
+        let mut subscriptions = self.lock_presence_subscriptions();
+        let entry = subscriptions
+            .entry(jid)
+            .or_insert_with(|| PresenceSubscription {
+                targets: HashSet::new(),
+                generation,
+                state: PresenceSubscriptionState::Active,
+            });
+        if entry.generation != generation {
+            entry.targets.clear();
+            entry.generation = generation;
+        }
+        entry.state = PresenceSubscriptionState::Active;
+        entry.targets.insert(target);
     }
 
     pub(crate) fn is_presence_subscription_tracked(&self, jid: &Jid) -> bool {
-        self.lock_presence_subscriptions().contains_key(jid)
-    }
-
-    pub(crate) fn presence_subscription_target(&self, jid: &Jid) -> Option<Jid> {
-        self.lock_presence_subscriptions().get(jid).cloned()
-    }
-
-    /// Remove `jid`'s entry and report its target plus whether another
-    /// alias still holds that server subscription. Atomic under the lock,
-    /// so concurrent alias unsubscribes elect exactly one sender.
-    pub(crate) fn claim_presence_unsubscribe(&self, jid: &Jid) -> Option<(Jid, bool)> {
-        let mut subscriptions = self.lock_presence_subscriptions();
-        let target = subscriptions.remove(jid)?;
-        let shared = subscriptions
-            .values()
-            .any(|subscribed| *subscribed == target);
-        Some((target, shared))
-    }
-
-    /// Undo a claim whose unsubscribe stanza failed to send, without
-    /// overwriting a subscription made in the meantime.
-    pub(crate) fn restore_presence_subscription(&self, jid: Jid, target: Jid) {
         self.lock_presence_subscriptions()
+            .get(jid)
+            .is_some_and(|entry| entry.state == PresenceSubscriptionState::Active)
+    }
+
+    pub(crate) fn presence_subscription_targets(&self, jid: &Jid) -> Option<HashSet<Jid>> {
+        self.lock_presence_subscriptions()
+            .get(jid)
+            .filter(|entry| entry.state == PresenceSubscriptionState::Active)
+            .map(|entry| entry.targets.clone())
+    }
+
+    /// Claim `jid`'s entry for unsubscribe and report the addressees
+    /// no other alias still holds. The entry stays, marked
+    /// unsubscribing, so a reconnect snapshot taken mid-claim settles
+    /// against the outcome instead of missing the caller.
+    pub(crate) fn claim_presence_unsubscribe(&self, jid: &Jid) -> Option<Vec<Jid>> {
+        let mut subscriptions = self.lock_presence_subscriptions();
+        let entry = subscriptions.get(jid)?;
+        if entry.state != PresenceSubscriptionState::Active {
+            return None;
+        }
+        let targets: Vec<Jid> = entry
+            .targets
+            .iter()
+            .filter(|target| {
+                !subscriptions.iter().any(|(caller, other)| {
+                    caller != jid
+                        && other.state == PresenceSubscriptionState::Active
+                        && other.targets.contains(*target)
+                })
+            })
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            subscriptions.remove(jid);
+        } else if let Some(entry) = subscriptions.get_mut(jid) {
+            entry.state = PresenceSubscriptionState::Unsubscribing;
+        }
+        Some(targets)
+    }
+
+    /// Drop a claimed entry whose unsubscribe stanzas all sent.
+    pub(crate) fn finish_presence_unsubscribe(&self, jid: &Jid) {
+        let mut subscriptions = self.lock_presence_subscriptions();
+        if subscriptions
+            .get(jid)
+            .is_some_and(|entry| entry.state == PresenceSubscriptionState::Unsubscribing)
+        {
+            subscriptions.remove(jid);
+        }
+    }
+
+    /// Undo a claim whose unsubscribe failed or was cancelled before
+    /// acceptance, keeping the targets that never transmitted.
+    pub(crate) fn restore_presence_subscription(&self, jid: Jid, targets: Vec<Jid>) {
+        let generation = self.presence_generation();
+        let mut subscriptions = self.lock_presence_subscriptions();
+        let entry = subscriptions
             .entry(jid)
-            .or_insert(target);
+            .or_insert_with(|| PresenceSubscription {
+                targets: HashSet::new(),
+                generation,
+                state: PresenceSubscriptionState::Active,
+            });
+        entry.state = PresenceSubscriptionState::Active;
+        entry.targets = targets.into_iter().collect();
     }
 
     /// Whether a different tracked caller holds the same server
@@ -181,23 +285,76 @@ impl Client {
     pub(crate) fn presence_subscription_shared_with_alias(&self, jid: &Jid, target: &Jid) -> bool {
         self.lock_presence_subscriptions()
             .iter()
-            .any(|(caller, subscribed)| caller != jid && subscribed == target)
+            .any(|(caller, entry)| {
+                caller != jid
+                    && entry.state == PresenceSubscriptionState::Active
+                    && entry.targets.contains(target)
+            })
     }
 
-    /// Record a re-subscription's addressee, without resurrecting a caller
-    /// that unsubscribed while the stanza was in flight.
+    /// Record a re-subscription's addressee alongside any previous
+    /// ones still subscribed this generation, without resurrecting a
+    /// caller that unsubscribed while the stanza was in flight.
     pub(crate) fn update_presence_subscription_target(&self, jid: &Jid, target: Jid) {
-        if let Some(recorded) = self.lock_presence_subscriptions().get_mut(jid) {
-            *recorded = target;
+        let generation = self.presence_generation();
+        let mut subscriptions = self.lock_presence_subscriptions();
+        if let Some(entry) = subscriptions.get_mut(jid)
+            && entry.state == PresenceSubscriptionState::Active
+        {
+            if entry.generation != generation {
+                entry.targets.clear();
+                entry.generation = generation;
+            }
+            entry.targets.insert(target);
         }
     }
 
     pub(crate) fn presence_subscription_count(&self) -> usize {
-        self.lock_presence_subscriptions().len()
+        self.lock_presence_subscriptions()
+            .values()
+            .filter(|entry| entry.state == PresenceSubscriptionState::Active)
+            .count()
     }
 
     pub(crate) fn tracked_presence_subscriptions(&self) -> Vec<Jid> {
-        self.lock_presence_subscriptions().keys().cloned().collect()
+        self.lock_presence_subscriptions()
+            .iter()
+            .filter(|(_, entry)| entry.state == PresenceSubscriptionState::Active)
+            .map(|(jid, _)| jid.clone())
+            .collect()
+    }
+
+    /// Snapshot for the reconnect walk, claimed entries included with
+    /// their recorded targets for the stale-write recheck.
+    fn presence_subscription_snapshot(&self) -> Vec<(Jid, HashSet<Jid>)> {
+        self.lock_presence_subscriptions()
+            .iter()
+            .map(|(jid, entry)| (jid.clone(), entry.targets.clone()))
+            .collect()
+    }
+
+    /// Whether `jid` is still active with exactly the snapshot targets.
+    fn presence_subscription_unchanged(&self, jid: &Jid, targets: &HashSet<Jid>) -> bool {
+        self.lock_presence_subscriptions()
+            .get(jid)
+            .is_some_and(|entry| {
+                entry.state == PresenceSubscriptionState::Active && &entry.targets == targets
+            })
+    }
+
+    /// Record the walk's addressee: a newer generation replaces the
+    /// previous connection's targets, the same generation adds.
+    fn record_walk_presence_target(&self, jid: &Jid, target: Jid, generation: u64) {
+        let mut subscriptions = self.lock_presence_subscriptions();
+        if let Some(entry) = subscriptions.get_mut(jid)
+            && entry.state == PresenceSubscriptionState::Active
+        {
+            if generation > entry.generation {
+                entry.targets.clear();
+                entry.generation = generation;
+            }
+            entry.targets.insert(target);
+        }
     }
 
     /// Re-subscribe to every tracked contact's presence, a window at a time.
@@ -220,23 +377,20 @@ impl Client {
     /// so they share one stanza even when they would fall in different
     /// windows.
     pub(crate) async fn resubscribe_presence_subscriptions(&self, expected_generation: u64) {
-        let subscribed_jids = self.tracked_presence_subscriptions();
-        if subscribed_jids.is_empty() {
+        let snapshot = self.presence_subscription_snapshot();
+        if snapshot.is_empty() {
             return;
         }
 
         debug!(
             "Re-subscribing to {} tracked presence subscriptions",
-            subscribed_jids.len()
+            snapshot.len()
         );
 
         // Resolve and group every caller first: alias grouping must not
         // depend on where a window boundary happens to fall.
-        let mut entries: Vec<(Vec<Jid>, target::PresenceTarget)> = Vec::new();
-        for jid in subscribed_jids
-            .iter()
-            .filter(|jid| self.is_presence_subscription_tracked(jid))
-        {
+        let mut entries: Vec<(Vec<(Jid, HashSet<Jid>)>, target::PresenceTarget)> = Vec::new();
+        for (jid, recorded) in &snapshot {
             let target = self.presence_target(jid, false).await;
             match entries
                 .iter_mut()
@@ -245,12 +399,12 @@ impl Client {
                 // Prefer the alias whose token keys include the legacy
                 // PN-row fallback, so sharing a stanza loses no token.
                 Some((callers, known)) => {
-                    callers.push(jid.clone());
+                    callers.push((jid.clone(), recorded.clone()));
                     if known.token_keys().count() < target.token_keys().count() {
                         *known = target;
                     }
                 }
-                None => entries.push((vec![jid.clone()], target)),
+                None => entries.push((vec![(jid.clone(), recorded.clone())], target)),
             }
         }
 
@@ -273,18 +427,22 @@ impl Client {
                 .drain(..RESUBSCRIBE_WINDOW.min(entries.len()))
                 .collect();
             let tokens = self.presence_tokens(&window).await;
+            // Settle each window under the op lock: a claimed
+            // unsubscribe either finished (entry gone), restored
+            // (active again), or is still sending and this window
+            // waits for it. The snapshot recheck also keeps a stale
+            // walk stanza from overwriting a newer direct subscribe.
+            let _op = self.presence_state.ops.lock().await;
             let sends = window
                 .into_iter()
                 .zip(tokens)
                 .filter_map(|((callers, target), token)| {
-                    // Re-read after the lookups, which awaited. An
-                    // `unsubscribe` landing in that window has already sent
-                    // its own stanza, so subscribing now would leave the
-                    // peer subscribed while we no longer track it. The
-                    // stanza is due while any alias remains tracked.
                     let active: Vec<Jid> = callers
                         .into_iter()
-                        .filter(|jid| self.is_presence_subscription_tracked(jid))
+                        .filter(|(jid, recorded)| {
+                            self.presence_subscription_unchanged(jid, recorded)
+                        })
+                        .map(|(jid, _)| jid)
                         .collect();
                     (!active.is_empty()).then(|| {
                         let node = Presence::subscription_node_with_token(&target.addressee, token);
@@ -292,9 +450,10 @@ impl Client {
                             match self.send_node(node).await {
                                 Ok(()) => {
                                     for caller in &active {
-                                        self.update_presence_subscription_target(
+                                        self.record_walk_presence_target(
                                             caller,
                                             target.addressee.clone(),
+                                            expected_generation,
                                         );
                                     }
                                 }
@@ -316,7 +475,7 @@ impl Client {
     /// backend call, then legacy PN-row fallbacks for the misses in another.
     async fn presence_tokens(
         &self,
-        entries: &[(Vec<Jid>, target::PresenceTarget)],
+        entries: &[(Vec<(Jid, HashSet<Jid>)>, target::PresenceTarget)],
     ) -> Vec<Option<wacore::types::byte_roles::TcToken>> {
         let mut tokens: Vec<Option<wacore::types::byte_roles::TcToken>> = vec![None; entries.len()];
         for round in 0..2 {
