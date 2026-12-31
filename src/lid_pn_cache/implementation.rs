@@ -627,8 +627,8 @@ impl LidPnCache {
             .map(|entry| CompactString::from(entry.lid.as_ref())))
     }
 
-    /// Current LID, persisted?, owed work pending? (registry,
-    /// discovery migration, legacy token) for send-path resume.
+    /// Current LID, persisted?, owed work pending? for send resume.
+    #[inline(never)]
     pub(crate) async fn get_current_lid_and_persisted(
         &self,
         phone: &str,

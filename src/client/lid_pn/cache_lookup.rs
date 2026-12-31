@@ -513,6 +513,21 @@ impl Client {
             .await
     }
 
+    /// Phone owning the LID spelled by `phone`'s digits, cached or
+    /// stored: bare-digit tcToken rows belong to that contact.
+    #[inline(never)]
+    pub(crate) async fn digit_lid_owner(&self, phone: &str) -> StoreResult<Option<String>> {
+        if let Some(owner) = self.lid_pn_cache.get_phone_number(phone).await {
+            return Ok(Some(owner));
+        }
+        Ok(self
+            .persistence_manager
+            .backend()
+            .get_lid_mapping(phone)
+            .await?
+            .map(|row| row.phone_number))
+    }
+
     /// Cache hits answer inline; only hydration is boxed, so its state
     /// machine stays out of the dozens of callers without allocating a
     /// future for every hit (secret-envelope alias lookups included).

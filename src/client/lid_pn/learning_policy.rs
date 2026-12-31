@@ -342,8 +342,8 @@ impl Client {
             let digit_owner = match cached_owner {
                 Some(owner) => Some(owner),
                 None if !has_token_row => None,
-                None => match backend.get_lid_mapping(phone_number).await {
-                    Ok(row) => row.map(|row| row.phone_number),
+                None => match self.digit_lid_owner(phone_number).await {
+                    Ok(owner) => owner,
                     // Provenance undecidable: fail the learn so it
                     // retries instead of committing past the row.
                     Err(error) => return Err(mapping_read_error(error)),

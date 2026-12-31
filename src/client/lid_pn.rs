@@ -1364,19 +1364,13 @@ impl Client {
             return true;
         }
         let backend = self.persistence_manager.backend();
-        // PN digits may be another contact's LID (cached or stored);
-        // its token row shares this key and must not move.
-        match self.lid_pn_cache.get_phone_number(pn).await {
-            Some(owner) if owner != pn => return true,
-            Some(_) => {}
-            None => match backend.get_lid_mapping(pn).await {
-                Ok(Some(row)) if row.phone_number != pn => return true,
-                Ok(_) => {}
-                Err(error) => {
-                    warn!("tc token migration: digit-LID check failed: {error}");
-                    return false;
-                }
-            },
+        match self.digit_lid_owner(pn).await {
+            Ok(Some(owner)) if owner != pn => return true,
+            Ok(_) => {}
+            Err(error) => {
+                warn!("tc token migration: digit-LID check failed: {error}");
+                return false;
+            }
         }
         let entry = match backend.get_tc_token(pn).await {
             Ok(Some(entry)) => entry,
