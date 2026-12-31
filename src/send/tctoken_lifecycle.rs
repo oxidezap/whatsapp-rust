@@ -431,7 +431,7 @@ impl Client {
     fn live_tc_token(
         entry: Option<wacore::store::traits::TcTokenEntry>,
         tc_config: &wacore::iq::tctoken::TcTokenConfig,
-        now: u64,
+        now: i64,
     ) -> Option<wacore::types::byte_roles::TcToken> {
         entry
             .filter(|entry| {
