@@ -177,12 +177,18 @@ impl<'a> Presence<'a> {
         Ok(())
     }
 
-    /// Re-subscribe presence if the JID has an active subscription, after a
-    /// privacy-token notification stored a token under `storage_key`.
-    ///
-    /// The check is re-read per JID rather than taken from a snapshot: an
-    /// `unsubscribe` landing mid-resubscribe must not be undone.
-    pub(crate) async fn re_subscribe_when_active(
+    /// Re-subscribe if tracked, after a privacy-token notification stored
+    /// a token under `storage_key`; re-read per JID, not from a snapshot.
+    #[inline(never)]
+    pub(crate) fn re_subscribe_when_active<'a>(
+        &'a self,
+        jid: &'a Jid,
+        storage_key: &'a Jid,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), PresenceError>> {
+        Box::pin(self.re_subscribe_when_active_inner(jid, storage_key))
+    }
+
+    async fn re_subscribe_when_active_inner(
         &self,
         jid: &Jid,
         storage_key: &Jid,

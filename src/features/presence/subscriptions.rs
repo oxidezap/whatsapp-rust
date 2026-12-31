@@ -130,7 +130,11 @@ impl<'a> PresenceSendClaim<'a> {
             client,
             caller: Some(caller),
             aliases: Vec::new(),
-            claimed: targets.clone(),
+            claimed: if matches!(action, PresenceClaimAction::Restore) {
+                targets.clone()
+            } else {
+                Vec::new()
+            },
             targets,
             generation: client.presence_generation(),
             in_flight: None,
@@ -269,6 +273,22 @@ impl Presence<'_> {
     }
 }
 
+
+#[inline(never)]
+fn held_by_alias(
+    subscriptions: &HashMap<Jid, PresenceSubscription>,
+    jid: &Jid,
+    target: &Jid,
+    generation: u64,
+) -> bool {
+    subscriptions.iter().any(|(caller, entry)| {
+        caller != jid
+            && entry.state == PresenceSubscriptionState::Active
+            && entry.generation == generation
+            && entry.targets.contains(target)
+    })
+}
+
 impl Client {
     /// Send a presence stanza, setting `accepted` once the sender has
     /// taken the job (see [`PresenceSendClaim`]).
@@ -394,14 +414,7 @@ impl Client {
         let targets: Vec<Jid> = entry
             .targets
             .iter()
-            .filter(|target| {
-                !subscriptions.iter().any(|(caller, other)| {
-                    caller != jid
-                        && other.state == PresenceSubscriptionState::Active
-                        && other.generation == generation
-                        && other.targets.contains(*target)
-                })
-            })
+            .filter(|target| !held_by_alias(&subscriptions, jid, target, generation))
             .cloned()
             .collect();
         let entry_generation = entry.generation;
@@ -456,14 +469,7 @@ impl Client {
     pub(crate) fn presence_subscription_shared_with_alias(&self, jid: &Jid, target: &Jid) -> bool {
         let generation = self.presence_generation();
         self.lock_presence_subscriptions()
-            .is_some_and(|subscriptions| {
-                subscriptions.iter().any(|(caller, entry)| {
-                    caller != jid
-                        && entry.state == PresenceSubscriptionState::Active
-                        && entry.generation == generation
-                        && entry.targets.contains(target)
-                })
-            })
+            .is_some_and(|subscriptions| held_by_alias(&subscriptions, jid, target, generation))
     }
 
     /// Record a re-subscription's addressee alongside any previous
@@ -475,11 +481,24 @@ impl Client {
         target: Jid,
         generation: u64,
     ) {
+        self.record_existing_presence_target(jid, target, generation, false);
+    }
+
+    /// Record on an existing active entry. A retry replaces targets
+    /// from another generation; the reconnect walk only replaces a
+    /// previous connection's, adding alongside a newer direct record.
+    fn record_existing_presence_target(
+        &self,
+        jid: &Jid,
+        target: Jid,
+        generation: u64,
+        walk: bool,
+    ) {
         if let Some(mut subscriptions) = self.lock_presence_subscriptions()
             && let Some(entry) = subscriptions.get_mut(jid)
             && entry.state == PresenceSubscriptionState::Active
         {
-            if entry.generation != generation {
+            if entry.generation != generation && (!walk || generation > entry.generation) {
                 entry.targets.clear();
                 entry.generation = generation;
             }
@@ -544,16 +563,7 @@ impl Client {
     /// Record the walk's addressee: a newer generation replaces the
     /// previous connection's targets, the same generation adds.
     fn record_walk_presence_target(&self, jid: &Jid, target: Jid, generation: u64) {
-        if let Some(mut subscriptions) = self.lock_presence_subscriptions()
-            && let Some(entry) = subscriptions.get_mut(jid)
-            && entry.state == PresenceSubscriptionState::Active
-        {
-            if generation > entry.generation {
-                entry.targets.clear();
-                entry.generation = generation;
-            }
-            entry.targets.insert(target);
-        }
+        self.record_existing_presence_target(jid, target, generation, true);
     }
 
     /// Re-subscribe to every tracked contact's presence, a window at a time.

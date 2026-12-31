@@ -20,22 +20,24 @@ pub(super) struct PresenceTarget {
     /// Non-user addressees (group, newsletter, ...) carry no token at
     /// all, matching WhatsApp Web's group subscription, which sends no
     /// tctoken.
-    token_keys: [Option<String>; 2],
+    has_token: bool,
+    fallback_key: Option<String>,
 }
 
 impl PresenceTarget {
     fn user(addressee: Jid, fallback_key: Option<String>) -> Self {
-        let primary = addressee.user.to_string();
         Self {
             addressee,
-            token_keys: [Some(primary), fallback_key],
+            has_token: true,
+            fallback_key,
         }
     }
 
     fn bare(addressee: Jid) -> Self {
         Self {
             addressee,
-            token_keys: [None, None],
+            has_token: false,
+            fallback_key: None,
         }
     }
 
@@ -46,7 +48,12 @@ impl PresenceTarget {
     }
 
     pub(super) fn token_keys(&self) -> impl Iterator<Item = &str> {
-        self.token_keys.iter().flatten().map(String::as_str)
+        [
+            self.has_token.then_some(self.addressee.user.as_str()),
+            self.fallback_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub(super) async fn token(

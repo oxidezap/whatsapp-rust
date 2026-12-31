@@ -513,7 +513,18 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn get_lid_pn_entry_by_user(
+    /// Boxed: hydration is awaited from dozens of callers; one
+    /// outlined poll keeps its state machine out of each of them.
+    #[inline(never)]
+    pub(crate) fn get_lid_pn_entry_by_user<'a>(
+        &'a self,
+        user: &'a str,
+        is_lid: bool,
+    ) -> wacore::runtime::BoxFuture<'a, wacore::store::error::Result<Option<LidPnEntry>>> {
+        Box::pin(self.get_lid_pn_entry_by_user_inner(user, is_lid))
+    }
+
+    async fn get_lid_pn_entry_by_user_inner(
         &self,
         user: &str,
         is_lid: bool,
