@@ -10809,15 +10809,22 @@ mod tests {
             Ok(FreshSend::Frame(Ok(node))) => node,
         };
         let captured_id = captured.attrs().optional_string("id");
-        let mut found = None;
-        for index in frames_before..transport.sent_count() {
-            let frame = crate::test_utils::decode_sent_iq(transport, index).await;
-            if frame.get().attrs().optional_string("id") == captured_id {
-                found = Some(frame);
-                break;
+        // The captured node can be delivered by the sent-frame tap during
+        // marshalling, before the socket writer runs: scan frame indices
+        // forward (each decode waits for its frame) until the captured
+        // IQ's own frame lands, skipping unrelated frames in between.
+        let at_index = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut index = frames_before;
+            loop {
+                let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+                if frame.get().attrs().optional_string("id") == captured_id {
+                    return frame;
+                }
+                index += 1;
             }
-        }
-        let at_index = found.expect("captured usync frame should be in the transport log");
+        })
+        .await
+        .expect("captured usync frame should reach the transport");
         let node = at_index.get();
         assert_eq!(node.tag.as_ref(), "iq");
         assert_eq!(
