@@ -259,11 +259,18 @@ impl Client {
                 && (current_lid.as_deref().is_some_and(|current| current != lid)
                     || (current_lid.is_none() && !discovery))
             {
+                // No PN token row: nothing ambiguous, never block the
+                // remap (or its batch) on the digit-LID lookup.
+                let backend = self.persistence_manager.backend();
+                let has_token_row = match backend.get_tc_token(phone_number).await {
+                    Ok(row) => row.is_some(),
+                    Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
+                };
                 // Bare-digit key: a same-digit LID of another contact
                 // (cached or stored) owns this row; never delete theirs.
-                let backend = self.persistence_manager.backend();
                 let digit_owner = match self.lid_pn_cache.get_phone_number(phone_number).await {
                     Some(owner) => Some(owner),
+                    None if !has_token_row => None,
                     None => match backend.get_lid_mapping(phone_number).await {
                         Ok(row) => row.map(|row| row.phone_number),
                         // Provenance undecidable: fail the learn so it
@@ -271,7 +278,8 @@ impl Client {
                         Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
                     },
                 };
-                if digit_owner.is_none_or(|owner| owner == phone_number)
+                if has_token_row
+                    && digit_owner.is_none_or(|owner| owner == phone_number)
                     && let Err(error) = backend.delete_tc_token(phone_number).await
                 {
                     log::warn!("dropping ambiguous PN tc token on remap failed: {error}");
