@@ -335,7 +335,6 @@ impl Client {
     /// never asked for could not be sent.
     pub(crate) async fn send_automatic_available(&self) -> Result<bool, PresenceError> {
         if self.presence_policy() == PresencePolicy::Manual {
-            debug!("Automatic available presence suppressed by the manual policy");
             return Ok(false);
         }
         self.presence().set_available().await?;

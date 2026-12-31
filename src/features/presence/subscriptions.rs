@@ -46,24 +46,14 @@ impl PresenceState {
             return (0, 0);
         };
         let subscriptions = inner.map.lock().unwrap_or_else(|p| p.into_inner());
-        let count = subscriptions
-            .values()
-            .filter(|entry| entry.state == PresenceSubscriptionState::Active)
-            .count();
-        let bytes = size_of::<PresenceInner>()
-            + subscriptions.capacity() * (size_of::<(Jid, PresenceSubscription)>() + 1)
-            + subscriptions
-                .iter()
-                .map(|(jid, entry)| {
-                    jid.heap_bytes()
-                        + entry.targets.capacity() * size_of::<Jid>()
-                        + entry
-                            .targets
-                            .iter()
-                            .map(|target| target.heap_bytes())
-                            .sum::<usize>()
-                })
-                .sum::<usize>();
+        let mut count = 0;
+        let mut bytes = size_of::<PresenceInner>()
+            + subscriptions.capacity() * (size_of::<(Jid, PresenceSubscription)>() + 1);
+        for (jid, entry) in subscriptions.iter() {
+            count += usize::from(entry.state == PresenceSubscriptionState::Active);
+            bytes += jid.heap_bytes() + entry.targets.capacity() * size_of::<Jid>();
+            bytes += entry.targets.iter().map(|t| t.heap_bytes()).sum::<usize>();
+        }
         (count, u64::try_from(bytes).unwrap_or(u64::MAX))
     }
 }
