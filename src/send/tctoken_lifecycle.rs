@@ -460,9 +460,7 @@ impl Client {
     ///
     /// One backend call and one AB-props read for the whole set, where
     /// [`lookup_tc_token_for_jid`](Self::lookup_tc_token_for_jid) does both
-    /// per JID. Callers that resolved an addressee from a mapping read pass
-    /// that same resolution's key, so no second mapping read can pair the
-    /// stanza with another contact's token.
+    /// per JID.
     pub(crate) async fn lookup_tc_tokens_for_keys(
         &self,
         token_keys: &[String],

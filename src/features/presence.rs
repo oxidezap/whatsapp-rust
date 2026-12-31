@@ -187,8 +187,8 @@ impl<'a> Presence<'a> {
         // A notification that proved the sender LID also proves the
         // addressee, even when no mapping is learned yet. Otherwise the
         // addressee is resolved once and the token keys follow it.
-        let target = if jid.server.is_pn_family() && storage_key.server.is_lid_family() {
-            target::PresenceTarget::proven_lid(storage_key)
+        let mut target = if jid.server.is_pn_family() && storage_key.server.is_lid_family() {
+            target::PresenceTarget::proven_lid(storage_key, None)
         } else {
             self.client.presence_target(jid, false).await
         };
@@ -198,14 +198,20 @@ impl<'a> Presence<'a> {
             .await;
         if token.is_none() && !storage_key.server.is_lid_family() {
             // A legacy PN row can be moved after the notification's write
-            // ACK. Only that storage namespace may follow the mapping the
-            // addressee was resolved from; an expired LID token must not
-            // fall back to an unrelated PN row, and no second mapping read
-            // may pair this addressee with another LID's token.
+            // ACK, possibly after the addressee above was resolved. Only
+            // that storage namespace may follow the mapping; an expired
+            // LID token must not fall back to an unrelated PN row.
             for key in target.token_keys().filter(|key| *key != storage_key.user) {
                 token = self.client.lookup_tc_token_for_key(jid, key).await;
                 if token.is_some() {
                     break;
+                }
+            }
+            if token.is_none() {
+                let resolved = self.client.presence_target(jid, false).await;
+                if resolved.addressee != target.addressee {
+                    token = resolved.token(self.client).await;
+                    target = resolved;
                 }
             }
         }
@@ -239,20 +245,34 @@ impl<'a> Presence<'a> {
     /// ```
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
         debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
-        let target = match self.client.presence_subscription_target(jid) {
-            Some(target) => target,
-            None => self.client.presence_target(jid, false).await.addressee,
+        // Claim the entry atomically: concurrent alias unsubscribes must
+        // leave exactly one caller responsible for the stanza, not zero.
+        let (target, claimed) = match self.client.claim_presence_unsubscribe(jid) {
+            Some((target, shared)) => {
+                if shared {
+                    return Ok(());
+                }
+                (target, true)
+            }
+            None => {
+                let target = self.client.presence_target(jid, false).await.addressee;
+                if self
+                    .client
+                    .presence_subscription_shared_with_alias(jid, &target)
+                {
+                    return Ok(());
+                }
+                (target, false)
+            }
         };
-        if self
-            .client
-            .presence_subscription_shared_with_alias(jid, &target)
-        {
-            self.client.untrack_presence_subscription(jid);
-            return Ok(());
-        }
         let node = self.build_unsubscription_node(&target);
-        self.client.send_node(node).await?;
-        self.client.untrack_presence_subscription(jid);
+        if let Err(err) = self.client.send_node(node).await {
+            if claimed {
+                self.client
+                    .restore_presence_subscription(jid.clone(), target);
+            }
+            return Err(err.into());
+        }
         Ok(())
     }
 }

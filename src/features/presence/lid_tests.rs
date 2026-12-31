@@ -420,3 +420,104 @@ async fn token_key_follows_the_resolved_addressee() {
     client.presence().unsubscribe(&bare_phone).await.unwrap();
     client.signal_shutdown_sync();
 }
+
+/// Concurrent alias unsubscribes elect exactly one sender: the shared
+/// subscription is cancelled once, not left active with no local owner.
+#[tokio::test]
+async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550190");
+    let lid = Jid::lid("100000000000290");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    client.presence().subscribe(lid.clone()).await.unwrap();
+
+    let (by_phone, by_lid) = tokio::join!(
+        client.presence().unsubscribe(&phone),
+        client.presence().unsubscribe(&lid),
+    );
+    by_phone.unwrap();
+    by_lid.unwrap();
+    assert_eq!(transport.sent_count(), 3);
+    let sent = decode_sent_iq(&transport, 2).await;
+    assert_presence(sent.get(), "unsubscribe", &lid);
+    assert!(!client.is_presence_subscription_tracked(&phone));
+    assert!(!client.is_presence_subscription_tracked(&lid));
+    client.signal_shutdown_sync();
+}
+
+/// A LID proven by an earlier cycle and recorded as the subscribed target
+/// survives reconnect even with no PN-to-LID mapping anywhere, token
+/// included.
+#[tokio::test]
+async fn reconnect_keeps_a_proven_recorded_lid_without_mapping() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550191");
+    let lid = Jid::lid("100000000000291");
+    store_token(&client, &lid.user, b"synthetic-proven-lid-token").await;
+    client.track_presence_subscription(phone.clone(), lid.clone());
+
+    client
+        .resubscribe_presence_subscriptions(client.connection_generation.load(Ordering::SeqCst))
+        .await;
+    let sent = decode_sent_iq(&transport, 0).await;
+    assert_presence(sent.get(), "subscribe", &lid);
+    assert_eq!(
+        sent_token(sent.get()).as_deref(),
+        Some(&b"synthetic-proven-lid-token"[..])
+    );
+    client.presence().unsubscribe(&phone).await.unwrap();
+    let sent = decode_sent_iq(&transport, 1).await;
+    assert_presence(sent.get(), "unsubscribe", &lid);
+    client.signal_shutdown_sync();
+}
+
+/// Alias grouping does not depend on window boundaries: with more tracked
+/// callers than one resubscribe window, PN+LID aliases still share one
+/// stanza, and it carries the legacy PN-row token.
+#[tokio::test]
+async fn reconnect_groups_aliases_across_windows() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550192");
+    let lid = Jid::lid("100000000000292");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    store_token(&client, &phone.user, b"synthetic-window-pn-token").await;
+    client.track_presence_subscription(phone.clone(), lid.clone());
+    client.track_presence_subscription(lid.clone(), lid.clone());
+    for i in 0..RESUBSCRIBE_WINDOW {
+        let filler = Jid::lid(format!("1000000000003{i:02}"));
+        client.track_presence_subscription(filler.clone(), filler);
+    }
+
+    client
+        .resubscribe_presence_subscriptions(client.connection_generation.load(Ordering::SeqCst))
+        .await;
+    assert_eq!(transport.sent_count(), RESUBSCRIBE_WINDOW + 1);
+    let mut alias_stanzas = 0;
+    for index in 0..transport.sent_count() {
+        let sent = decode_sent_iq(&transport, index).await;
+        if sent.get().attrs().optional_jid("to") == Some(lid.clone()) {
+            alias_stanzas += 1;
+            assert_eq!(
+                sent_token(sent.get()).as_deref(),
+                Some(&b"synthetic-window-pn-token"[..])
+            );
+        }
+    }
+    assert_eq!(alias_stanzas, 1);
+    client.signal_shutdown_sync();
+}

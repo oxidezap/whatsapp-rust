@@ -35,9 +35,10 @@ impl PresenceTarget {
         }
     }
 
-    /// The addressee a privacy-token notification proved: its sender LID.
-    pub(super) fn proven_lid(lid: &Jid) -> Self {
-        Self::user(Jid::lid(lid.user.as_str()), None)
+    /// An addressee proven outside the mapping: a notification's sender
+    /// LID, or the target an earlier subscription actually reached.
+    pub(super) fn proven_lid(lid: &Jid, fallback_key: Option<String>) -> Self {
+        Self::user(Jid::lid(lid.user.as_str()), fallback_key)
     }
 
     pub(super) fn token_keys(&self) -> impl Iterator<Item = &str> {
@@ -83,6 +84,15 @@ impl Client {
             && let Some(lid) = self.fetch_presence_lid(jid).await
         {
             return PresenceTarget::user(Jid::lid(lid), Some(jid.user.to_string()));
+        }
+        // No mapping is known, but an earlier cycle may have proven the LID
+        // (a sender_lid notification) and recorded it as the subscribed
+        // target. That proof outranks falling back to the PN form, which
+        // would also strand the token stored under the LID.
+        if let Some(recorded) = self.presence_subscription_target(jid)
+            && recorded.server.is_lid_family()
+        {
+            return PresenceTarget::proven_lid(&recorded, Some(jid.user.to_string()));
         }
         PresenceTarget::user(jid.clone(), None)
     }

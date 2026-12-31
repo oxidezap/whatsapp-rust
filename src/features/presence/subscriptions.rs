@@ -33,6 +33,26 @@ impl Client {
         self.lock_presence_subscriptions().get(jid).cloned()
     }
 
+    /// Remove `jid`'s entry and report its target plus whether another
+    /// alias still holds that server subscription. Atomic under the lock,
+    /// so concurrent alias unsubscribes elect exactly one sender.
+    pub(crate) fn claim_presence_unsubscribe(&self, jid: &Jid) -> Option<(Jid, bool)> {
+        let mut subscriptions = self.lock_presence_subscriptions();
+        let target = subscriptions.remove(jid)?;
+        let shared = subscriptions
+            .values()
+            .any(|subscribed| *subscribed == target);
+        Some((target, shared))
+    }
+
+    /// Undo a claim whose unsubscribe stanza failed to send, without
+    /// overwriting a subscription made in the meantime.
+    pub(crate) fn restore_presence_subscription(&self, jid: Jid, target: Jid) {
+        self.lock_presence_subscriptions()
+            .entry(jid)
+            .or_insert(target);
+    }
+
     /// Whether a different tracked caller holds the same server
     /// subscription, so dropping `jid` must not cancel it.
     pub(crate) fn presence_subscription_shared_with_alias(&self, jid: &Jid, target: &Jid) -> bool {
@@ -69,11 +89,9 @@ impl Client {
     /// generation / connection checks run per window, so a reconnect landing
     /// mid-walk still stops it within one window rather than after the lot.
     ///
-    /// Addressees are resolved before tokens are read, and each token key
-    /// comes from that same resolution: a mapping that exists only in
-    /// storage still yields its LID token, and a mapping change mid-walk
-    /// cannot pair an addressee with another LID's token. Aliases of one
-    /// contact resolve to one addressee and share one stanza.
+    /// Aliases of one contact are grouped by addressee before windowing,
+    /// so they share one stanza even when they would fall in different
+    /// windows.
     pub(crate) async fn resubscribe_presence_subscriptions(&self, expected_generation: u64) {
         let subscribed_jids = self.tracked_presence_subscriptions();
         if subscribed_jids.is_empty() {
@@ -85,7 +103,31 @@ impl Client {
             subscribed_jids.len()
         );
 
-        for window in subscribed_jids.chunks(RESUBSCRIBE_WINDOW) {
+        // Resolve and group every caller first: alias grouping must not
+        // depend on where a window boundary happens to fall.
+        let mut entries: Vec<(Vec<Jid>, target::PresenceTarget)> = Vec::new();
+        for jid in subscribed_jids
+            .iter()
+            .filter(|jid| self.is_presence_subscription_tracked(jid))
+        {
+            let target = self.presence_target(jid, false).await;
+            match entries
+                .iter_mut()
+                .find(|(_, known)| known.addressee == target.addressee)
+            {
+                // Prefer the alias whose token keys include the legacy
+                // PN-row fallback, so sharing a stanza loses no token.
+                Some((callers, known)) => {
+                    callers.push(jid.clone());
+                    if known.token_keys().count() < target.token_keys().count() {
+                        *known = target;
+                    }
+                }
+                None => entries.push((vec![jid.clone()], target)),
+            }
+        }
+
+        while !entries.is_empty() {
             if self
                 .connection_generation
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -100,37 +142,11 @@ impl Client {
                 return;
             }
 
-            // An `unsubscribe` may land at any point in the walk, so the
-            // tracking set is re-read here and again after the lookups —
-            // never taken from the snapshot above, which would let this
-            // undo it.
-            let mut entries: Vec<(Vec<Jid>, target::PresenceTarget)> = Vec::new();
-            for jid in window
-                .iter()
-                .filter(|jid| self.is_presence_subscription_tracked(jid))
-            {
-                let target = self.presence_target(jid, false).await;
-                match entries
-                    .iter_mut()
-                    .find(|(_, known)| known.addressee == target.addressee)
-                {
-                    // Prefer the alias whose token keys include the legacy
-                    // PN-row fallback, so sharing a stanza loses no token.
-                    Some((callers, known)) => {
-                        callers.push(jid.clone());
-                        if known.token_keys().count() < target.token_keys().count() {
-                            *known = target;
-                        }
-                    }
-                    None => entries.push((vec![jid.clone()], target)),
-                }
-            }
-            if entries.is_empty() {
-                continue;
-            }
-
-            let tokens = self.presence_tokens(&entries).await;
-            let sends = entries
+            let window: Vec<_> = entries
+                .drain(..RESUBSCRIBE_WINDOW.min(entries.len()))
+                .collect();
+            let tokens = self.presence_tokens(&window).await;
+            let sends = window
                 .into_iter()
                 .zip(tokens)
                 .filter_map(|((callers, target), token)| {
