@@ -464,10 +464,8 @@ async fn concurrent_alias_unsubscribes_cancel_exactly_once() {
     client.presence().subscribe(lid.clone()).await.unwrap();
 
     let presence = client.presence();
-    let (by_phone, by_lid) = tokio::join!(
-        presence.unsubscribe(&phone),
-        presence.unsubscribe(&lid),
-    );
+    let (by_phone, by_lid) =
+        tokio::join!(presence.unsubscribe(&phone), presence.unsubscribe(&lid),);
     by_phone.unwrap();
     by_lid.unwrap();
     assert_eq!(transport.sent_count(), 3);
