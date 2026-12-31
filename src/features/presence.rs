@@ -81,14 +81,11 @@ impl<'a> Presence<'a> {
         jid: &Jid,
         token: Option<wacore::types::byte_roles::TcToken>,
     ) -> Node {
-        let builder = NodeBuilder::new("presence")
+        NodeBuilder::new("presence")
             .attr("type", "subscribe")
-            .attr("to", jid);
-
-        match token {
-            Some(token) => builder.children([build_tc_token_node(&token)]).build(),
-            None => builder.build(),
-        }
+            .attr("to", jid)
+            .children(token.iter().map(build_tc_token_node))
+            .build()
     }
 
     fn build_unsubscription_node(&self, jid: &Jid) -> Node {
