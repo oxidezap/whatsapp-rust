@@ -25,6 +25,10 @@ pub(super) struct PresenceSubscription {
     state: PresenceSubscriptionState,
 }
 
+/// One reconnect-walk group: aliases sharing an addressee, with the
+/// recorded targets each alias had at snapshot time.
+type PresenceWalkEntry = (Vec<(Jid, HashSet<Jid>)>, target::PresenceTarget);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresenceSubscriptionState {
     Active,
@@ -188,8 +192,7 @@ impl Client {
     }
 
     fn presence_generation(&self) -> u64 {
-        self.connection_generation
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.connection_generation.load(Ordering::SeqCst)
     }
 
     pub(crate) fn track_presence_subscription(&self, jid: Jid, target: Jid) {
@@ -316,6 +319,7 @@ impl Client {
             .count()
     }
 
+    #[cfg(test)]
     pub(crate) fn tracked_presence_subscriptions(&self) -> Vec<Jid> {
         self.lock_presence_subscriptions()
             .iter()
@@ -389,7 +393,7 @@ impl Client {
 
         // Resolve and group every caller first: alias grouping must not
         // depend on where a window boundary happens to fall.
-        let mut entries: Vec<(Vec<(Jid, HashSet<Jid>)>, target::PresenceTarget)> = Vec::new();
+        let mut entries: Vec<PresenceWalkEntry> = Vec::new();
         for (jid, recorded) in &snapshot {
             let target = self.presence_target(jid, false).await;
             match entries
@@ -409,11 +413,7 @@ impl Client {
         }
 
         while !entries.is_empty() {
-            if self
-                .connection_generation
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != expected_generation
-            {
+            if self.connection_generation.load(Ordering::SeqCst) != expected_generation {
                 debug!("Stopping presence re-subscribe: connection generation changed");
                 return;
             }
@@ -475,7 +475,7 @@ impl Client {
     /// backend call, then legacy PN-row fallbacks for the misses in another.
     async fn presence_tokens(
         &self,
-        entries: &[(Vec<(Jid, HashSet<Jid>)>, target::PresenceTarget)],
+        entries: &[PresenceWalkEntry],
     ) -> Vec<Option<wacore::types::byte_roles::TcToken>> {
         let mut tokens: Vec<Option<wacore::types::byte_roles::TcToken>> = vec![None; entries.len()];
         for round in 0..2 {
