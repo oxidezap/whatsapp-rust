@@ -2620,7 +2620,7 @@ pub struct Client {
     /// task each; the queue also gives them FIFO order, which the spawns did
     /// not guarantee.
     pub(crate) inbound_queues: std::sync::OnceLock<Box<crate::inbound_queue::QueueBudgets>>,
-    pub(crate) presence_state: crate::features::presence::PresenceState,
+    pub(crate) presence_state: crate::features::PresenceState,
     /// Metrics for granular offline sync logging
     pub(crate) offline_sync_metrics: Arc<OfflineSyncMetrics>,
     /// Drives the WA Web pull-batch loop for offline backlog delivery.

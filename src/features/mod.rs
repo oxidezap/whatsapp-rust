@@ -166,6 +166,7 @@ pub use pictures::{
 pub use polls::{CreatedPoll, PollError, PollOptionResult, PollRef, PollVoteCiphertext, Polls};
 
 pub use presence::{Presence, PresenceError, PresencePolicy, PresenceStatus};
+pub(crate) use presence::PresenceState;
 
 pub use profile::{
     Profile, ProfileError, PushNameOutcome, SetProfilePictureResponse, TextStatusExpiry,
