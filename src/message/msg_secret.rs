@@ -1110,7 +1110,6 @@ impl Client {
             wacore_binary::Server::Pn => false,
             _ => return Ok(None),
         };
-        // Cache hit first: no boxed-future allocation when warm.
         let entry = match self
             .lid_pn_cache
             .get_entry(&primary_sender.user, is_lid)

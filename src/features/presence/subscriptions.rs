@@ -631,11 +631,7 @@ impl Client {
                 .drain(..RESUBSCRIBE_WINDOW.min(entries.len()))
                 .collect();
             let tokens = self.presence_tokens(&window).await;
-            // Settle each window under the op lock: a claimed
-            // unsubscribe either finished (entry gone), restored
-            // (active again), or is still sending and this window
-            // waits for it. The snapshot recheck also keeps a stale
-            // walk stanza from overwriting a newer direct subscribe.
+            // Settle each window under the op lock.
             let _op = self.presence_state.ops().lock().await;
             let sends = window
                 .into_iter()
