@@ -56,7 +56,7 @@ async fn known_mapping_addresses_every_presence_subscription_to_lid() {
         .await;
     client
         .presence()
-        .re_subscribe_when_active(&phone, &lid.user, false)
+        .re_subscribe_when_active(&phone, &lid)
         .await
         .unwrap();
     client.presence().unsubscribe(&phone).await.unwrap();
@@ -142,5 +142,281 @@ async fn lid_and_group_presence_subscriptions_are_not_rewritten() {
         assert_presence(sent.get(), "unsubscribe", target);
     }
     assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
+async fn store_token(client: &Client, key: &str, bytes: &[u8]) {
+    client
+        .persistence_manager
+        .backend()
+        .store_received_tc_token(
+            key,
+            &wacore::types::byte_roles::TcToken::from_vec(bytes.to_vec()),
+            client.runtime.wall_time_secs(),
+        )
+        .await
+        .unwrap();
+}
+
+fn sent_token(node: &wacore_binary::NodeRef<'_>) -> Option<Vec<u8>> {
+    node.get_optional_child("tctoken")
+        .and_then(|child| child.content_bytes())
+        .map(<[u8]>::to_vec)
+}
+
+/// PN and LID aliases share one server subscription: dropping one alias
+/// sends nothing while the other remains, across repeated cycles.
+#[tokio::test]
+async fn pn_and_lid_aliases_share_one_subscription() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550180");
+    let lid = Jid::lid("100000000000280");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    client.presence().subscribe(lid.clone()).await.unwrap();
+    client.presence().unsubscribe(&phone).await.unwrap();
+    assert_eq!(
+        transport.sent_count(),
+        2,
+        "unsubscribing one alias must not cancel the shared subscription"
+    );
+    assert!(!client.is_presence_subscription_tracked(&phone));
+    assert!(client.is_presence_subscription_tracked(&lid));
+
+    // Reconnect re-subscribes the surviving alias exactly once.
+    client
+        .resubscribe_presence_subscriptions(client.connection_generation.load(Ordering::SeqCst))
+        .await;
+    assert_eq!(transport.sent_count(), 3);
+    let sent = decode_sent_iq(&transport, 2).await;
+    assert_presence(sent.get(), "subscribe", &lid);
+
+    client.presence().unsubscribe(&lid).await.unwrap();
+    let sent = decode_sent_iq(&transport, 3).await;
+    assert_presence(sent.get(), "unsubscribe", &lid);
+
+    // A fresh cycle through the PN alone cancels on its own unsubscribe.
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    client.presence().unsubscribe(&phone).await.unwrap();
+    let sent = decode_sent_iq(&transport, 4).await;
+    assert_presence(sent.get(), "subscribe", &lid);
+    let sent = decode_sent_iq(&transport, 5).await;
+    assert_presence(sent.get(), "unsubscribe", &lid);
+    assert_eq!(transport.sent_count(), 6);
+    client.signal_shutdown_sync();
+}
+
+/// Unsubscribe cancels the addressee that was actually subscribed, even
+/// when the mapping is learned or changes between subscribe and
+/// unsubscribe; the next cycle follows the new mapping.
+#[tokio::test]
+async fn unsubscribe_cancels_the_subscribed_addressee_after_mapping_changes() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550181");
+    let lid = Jid::lid("100000000000281");
+    let remapped = Jid::lid("100000000000282");
+
+    // No mapping anywhere: USync answers empty and the PN is subscribed.
+    let task = {
+        let client = client.clone();
+        let phone = phone.clone();
+        tokio::spawn(async move { client.presence().subscribe(phone).await })
+    };
+    let query = decode_sent_iq(&transport, 0).await;
+    let id = query
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &id, &lid_answer(&id, &phone, None)).await;
+    task.await.unwrap().unwrap();
+    let sent = decode_sent_iq(&transport, 1).await;
+    assert_presence(sent.get(), "subscribe", &phone);
+
+    // Learning the mapping must not retarget the pending unsubscribe.
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    client.presence().unsubscribe(&phone).await.unwrap();
+    let sent = decode_sent_iq(&transport, 2).await;
+    assert_presence(sent.get(), "unsubscribe", &phone);
+
+    // The next cycle subscribes the LID; a remap after that must not
+    // retarget its unsubscribe either.
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    let sent = decode_sent_iq(&transport, 3).await;
+    assert_presence(sent.get(), "subscribe", &lid);
+    client
+        .add_lid_pn_mapping(
+            &remapped.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    client.presence().unsubscribe(&phone).await.unwrap();
+    let sent = decode_sent_iq(&transport, 4).await;
+    assert_presence(sent.get(), "unsubscribe", &lid);
+
+    client.presence().subscribe(phone.clone()).await.unwrap();
+    let sent = decode_sent_iq(&transport, 5).await;
+    assert_presence(sent.get(), "subscribe", &remapped);
+    client.presence().unsubscribe(&phone).await.unwrap();
+    let sent = decode_sent_iq(&transport, 6).await;
+    assert_presence(sent.get(), "unsubscribe", &remapped);
+    client.signal_shutdown_sync();
+}
+
+/// Hosted PN callers resolve like PN callers, hosted-LID callers address
+/// the bare LID, and a group subscription never carries a contact token
+/// whose digits happen to match the group id.
+#[tokio::test]
+async fn hosted_callers_resolve_and_group_carries_no_token() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550183");
+    let hosted = Jid::new(phone.user.as_str(), wacore_binary::Server::Hosted);
+    let lid = Jid::lid("100000000000283");
+    let hosted_lid = Jid::new(lid.user.as_str(), wacore_binary::Server::HostedLid);
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    store_token(&client, &lid.user, b"synthetic-lid-token").await;
+    store_token(&client, &phone.user, b"synthetic-pn-token").await;
+
+    client.presence().subscribe(hosted.clone()).await.unwrap();
+    let sent = decode_sent_iq(&transport, 0).await;
+    assert_presence(sent.get(), "subscribe", &lid);
+    assert_eq!(
+        sent_token(sent.get()).as_deref(),
+        Some(&b"synthetic-lid-token"[..])
+    );
+    client.presence().unsubscribe(&hosted).await.unwrap();
+    let sent = decode_sent_iq(&transport, 1).await;
+    assert_presence(sent.get(), "unsubscribe", &lid);
+
+    client
+        .presence()
+        .subscribe(hosted_lid.clone())
+        .await
+        .unwrap();
+    let sent = decode_sent_iq(&transport, 2).await;
+    assert_presence(sent.get(), "subscribe", &lid);
+    client.presence().unsubscribe(&hosted_lid).await.unwrap();
+    let sent = decode_sent_iq(&transport, 3).await;
+    assert_presence(sent.get(), "unsubscribe", &lid);
+
+    let group = Jid::group(phone.user.as_str());
+    client.presence().subscribe(group.clone()).await.unwrap();
+    let sent = decode_sent_iq(&transport, 4).await;
+    assert_presence(sent.get(), "subscribe", &group);
+    assert_eq!(sent_token(sent.get()), None);
+    client.presence().unsubscribe(&group).await.unwrap();
+    let sent = decode_sent_iq(&transport, 5).await;
+    assert_presence(sent.get(), "unsubscribe", &group);
+    client.signal_shutdown_sync();
+}
+
+/// The token follows the same resolution as the addressee: a mapping that
+/// exists only in storage still yields its LID token on reconnect, a
+/// legacy PN-row token is still sent to the resolved LID, and another
+/// LID's token is never paired with this addressee.
+#[tokio::test]
+async fn token_key_follows_the_resolved_addressee() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550184");
+    let lid = Jid::lid("100000000000284");
+    client
+        .persistence_manager
+        .backend()
+        .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+            lid: lid.user.to_string(),
+            phone_number: phone.user.to_string(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: crate::lid_pn_cache::LearningSource::Usync.as_str().into(),
+        })
+        .await
+        .unwrap();
+    store_token(&client, &lid.user, b"synthetic-stored-lid-token").await;
+    client.track_presence_subscription(phone.clone(), phone.clone());
+    client
+        .resubscribe_presence_subscriptions(client.connection_generation.load(Ordering::SeqCst))
+        .await;
+    let sent = decode_sent_iq(&transport, 0).await;
+    assert_presence(sent.get(), "subscribe", &lid);
+    assert_eq!(
+        sent_token(sent.get()).as_deref(),
+        Some(&b"synthetic-stored-lid-token"[..])
+    );
+    client.presence().unsubscribe(&phone).await.unwrap();
+    client.signal_shutdown_sync();
+
+    let (client, transport) = create_iq_test_client().await;
+    let legacy_phone = Jid::pn("12025550185");
+    let legacy_lid = Jid::lid("100000000000285");
+    let other_lid = Jid::lid("100000000000286");
+    client
+        .add_lid_pn_mapping(
+            &legacy_lid.user,
+            &legacy_phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    store_token(&client, &legacy_phone.user, b"synthetic-legacy-pn-token").await;
+    client
+        .presence()
+        .subscribe(legacy_phone.clone())
+        .await
+        .unwrap();
+    let sent = decode_sent_iq(&transport, 0).await;
+    assert_presence(sent.get(), "subscribe", &legacy_lid);
+    assert_eq!(
+        sent_token(sent.get()).as_deref(),
+        Some(&b"synthetic-legacy-pn-token"[..])
+    );
+    client.presence().unsubscribe(&legacy_phone).await.unwrap();
+
+    // Only another LID's token exists: the stanza goes bare rather than
+    // carrying a token stored for a different contact identity.
+    let bare_phone = Jid::pn("12025550186");
+    let bare_lid = Jid::lid("100000000000287");
+    client
+        .add_lid_pn_mapping(
+            &bare_lid.user,
+            &bare_phone.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    store_token(&client, &other_lid.user, b"synthetic-other-lid-token").await;
+    client
+        .presence()
+        .subscribe(bare_phone.clone())
+        .await
+        .unwrap();
+    let sent = decode_sent_iq(&transport, 2).await;
+    assert_presence(sent.get(), "subscribe", &bare_lid);
+    assert_eq!(sent_token(sent.get()), None);
+    client.presence().unsubscribe(&bare_phone).await.unwrap();
     client.signal_shutdown_sync();
 }

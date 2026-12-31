@@ -456,37 +456,34 @@ impl Client {
         }
     }
 
-    /// The live tcTokens for several JIDs at once, in the order asked.
+    /// The live tcTokens for already-chosen storage keys, in the order asked.
     ///
     /// One backend call and one AB-props read for the whole set, where
-    /// [`lookup_tc_token_for_jid`](Self::lookup_tc_token_for_jid) does both per
-    /// JID. The reconnect presence re-subscribe walks the entire tracked
-    /// contact set, so per-JID is a query per contact against one store.
-    pub(crate) async fn lookup_tc_tokens_for_jids(
+    /// [`lookup_tc_token_for_jid`](Self::lookup_tc_token_for_jid) does both
+    /// per JID. Callers that resolved an addressee from a mapping read pass
+    /// that same resolution's key, so no second mapping read can pair the
+    /// stanza with another contact's token.
+    pub(crate) async fn lookup_tc_tokens_for_keys(
         &self,
-        jids: &[Jid],
+        token_keys: &[String],
     ) -> Vec<Option<wacore::types::byte_roles::TcToken>> {
         use wacore::iq::tctoken::is_tc_token_expired_with_at;
 
-        if jids.is_empty() {
+        if token_keys.is_empty() {
             return Vec::new();
         }
 
-        let mut token_keys = Vec::with_capacity(jids.len());
-        for jid in jids {
-            token_keys.push(self.resolve_tc_token_key(jid).await);
-        }
         let tc_config = self.tc_token_config().await;
         let entries = match self
             .persistence_manager
             .backend()
-            .get_tc_tokens(&token_keys)
+            .get_tc_tokens(token_keys)
             .await
         {
             Ok(entries) => entries,
             Err(e) => {
                 log::warn!(target: "Client/TcToken", "Failed to get {} tc_tokens: {e}", token_keys.len());
-                return vec![None; jids.len()];
+                return vec![None; token_keys.len()];
             }
         };
 

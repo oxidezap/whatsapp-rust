@@ -98,7 +98,7 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
             .unwrap_or(from);
         if let Err(e) = client
             .presence()
-            .re_subscribe_when_active(target, &storage_key.user, !storage_key.is_lid())
+            .re_subscribe_when_active(target, &storage_key)
             .await
         {
             debug!(target: "Client/TcToken", "Failed to re-subscribe presence for {}: {e}", target.observe());
@@ -233,7 +233,7 @@ mod tests {
         let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
         let phone = Jid::pn("12025550160");
         let lid = Jid::lid("100000000000260");
-        client.track_presence_subscription(phone.clone());
+        client.track_presence_subscription(phone.clone(), phone.clone());
         let token =
             wacore::types::byte_roles::TcToken::from_vec(b"synthetic-legacy-token".to_vec());
         let timestamp = client.runtime.wall_time_secs();
@@ -289,7 +289,14 @@ mod tests {
             .unwrap();
         let sent = decode_sent_iq(&transport, 0).await;
         assert_eq!(sent.get().tag, "presence");
-        assert_eq!(sent.get().attrs().optional_jid("to"), Some(phone.clone()));
+        // The mapping lands concurrently with the retry, so either addressee
+        // is correct — but the token must be the one stored for that same
+        // contact, never another LID's.
+        let to = sent.get().attrs().optional_jid("to");
+        assert!(
+            to == Some(phone.clone()) || to == Some(lid.clone()),
+            "retry addressed to {to:?}, expected the phone or its LID"
+        );
         assert_eq!(
             sent.get().attrs().optional_string("type").as_deref(),
             Some("subscribe")
@@ -459,7 +466,7 @@ mod tests {
                     )
                     .await;
             }
-            client.track_presence_subscription(lid.clone());
+            client.track_presence_subscription(lid.clone(), lid.clone());
             let token = wacore::types::byte_roles::TcToken::from_vec(
                 b"synthetic-tracked-lid-token".to_vec(),
             );
@@ -513,7 +520,7 @@ mod tests {
         let (client, transport) = create_iq_test_client().await;
         let phone = Jid::pn("12025550161");
         let lid = Jid::lid("100000000000261");
-        client.track_presence_subscription(phone.clone());
+        client.track_presence_subscription(phone.clone(), phone.clone());
         client
             .persistence_manager
             .backend()
@@ -538,6 +545,9 @@ mod tests {
             .build();
         handle_privacy_token_notification(&client, &notification.as_node_ref()).await;
         let sent = decode_sent_iq(&transport, 0).await;
+        // The notification proved the sender LID, so the retry is addressed
+        // to it even though the subscription was tracked under the phone.
+        assert_eq!(sent.get().attrs().optional_jid("to"), Some(lid));
         assert!(sent.get().get_optional_child("tctoken").is_none());
         client.signal_shutdown_sync();
     }
