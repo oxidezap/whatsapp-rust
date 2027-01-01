@@ -19,8 +19,12 @@
 //! reason to make those two numbers agree, and for the packets the MLow decoder accepts today it is
 //! arithmetically impossible for them to. See `opus_packet::tests`.
 
-use super::audio::AudioCodec;
+use super::audio::{AudioCodec, AudioFormat};
 use super::opus_packet::opus_packet_shape;
+use super::rtp::RtpHeader;
+use std::collections::VecDeque;
+
+pub(super) const WINDOW: u16 = super::session::SRTP_REPLAY_WINDOW_BITS as u16;
 
 /// Consecutive agreeing packets required before switching.
 ///
@@ -30,8 +34,152 @@ use super::opus_packet::opus_packet_shape;
 /// plausible explanation.
 const AGREEING_PACKETS_TO_SWITCH: u8 = 3;
 
+/// RTCP records arrivals. Codec detection consumes padding in sequence
+/// order, so a late speech packet cannot erase a later padding timestamp.
+pub(super) struct SpeechTiming {
+    pub ssrc: u32,
+    pub sequence: u16,
+    media: u32,
+    previous: u32,
+    latest: u32,
+    skipped: VecDeque<Option<u32>>,
+}
+
+impl SpeechTiming {
+    pub fn new(header: RtpHeader) -> Self {
+        Self {
+            ssrc: header.ssrc,
+            sequence: header.sequence_number,
+            media: header.timestamp,
+            previous: header.timestamp,
+            latest: header.timestamp,
+            skipped: VecDeque::new(),
+        }
+    }
+
+    pub fn accepts_repair(&self, header: RtpHeader, payload: &[u8]) -> bool {
+        self.ssrc != header.ssrc
+            || (header.sequence_number.wrapping_sub(self.sequence) as i16 > 0
+                && (payload.is_empty() || header.timestamp.wrapping_sub(self.media) as i32 > 0))
+    }
+
+    fn record(&mut self, timestamp: u32) {
+        if timestamp.wrapping_sub(self.latest) as i32 > 0 {
+            self.previous = self.latest;
+            self.latest = timestamp;
+        }
+    }
+
+    fn advance(&mut self, sequence: u16) {
+        let distance = usize::from(sequence.wrapping_sub(self.sequence));
+        for _ in 0..distance.min(self.skipped.len()) {
+            if let Some(Some(timestamp)) = self.skipped.pop_front() {
+                self.record(timestamp);
+            }
+        }
+        self.sequence = sequence;
+    }
+
+    fn skip_contiguous(&mut self) {
+        while let Some(Some(timestamp)) = self.skipped.front().copied() {
+            self.sequence = self.sequence.wrapping_add(1);
+            self.record(timestamp);
+            self.skipped.pop_front();
+        }
+    }
+
+    #[cfg(feature = "voip-mlow")]
+    pub fn is_skipped(&self, sequence: u16) -> bool {
+        let offset = sequence.wrapping_sub(self.sequence.wrapping_add(1));
+        matches!(self.skipped.get(usize::from(offset)), Some(Some(_)))
+    }
+
+    pub fn expire_before(&mut self, sequence: u16) {
+        // A long mute must not pin the cursor behind a hole SRTP can no longer fill.
+        if sequence.wrapping_sub(self.sequence) as i16 > WINDOW as i16 {
+            self.advance(sequence.wrapping_sub(WINDOW));
+            self.skip_contiguous();
+        }
+    }
+
+    pub fn mark_skipped(&mut self, header: RtpHeader) {
+        self.expire_before(header.sequence_number);
+        let offset = usize::from(
+            header
+                .sequence_number
+                .wrapping_sub(self.sequence.wrapping_add(1)),
+        );
+        if offset >= usize::from(WINDOW) {
+            return;
+        }
+        if offset == 0 && self.skipped.is_empty() {
+            self.sequence = header.sequence_number;
+            self.record(header.timestamp);
+            return;
+        }
+        if self.skipped.len() <= offset {
+            self.skipped.resize(offset + 1, None);
+        }
+        self.skipped[offset] = Some(header.timestamp);
+        self.skip_contiguous();
+    }
+
+    #[cfg(feature = "voip-mlow")]
+    pub fn conceal(&mut self, header: RtpHeader) {
+        self.advance(header.sequence_number);
+        self.record(header.timestamp);
+        self.skip_contiguous();
+    }
+
+    pub fn speech(&mut self, header: RtpHeader, format: AudioFormat) -> Option<u32> {
+        if header.sequence_number.wrapping_sub(self.sequence) as i16 <= 0 {
+            return None;
+        }
+        self.advance(header.sequence_number);
+        let timestamp = header.timestamp;
+        let media = timestamp.wrapping_sub(self.media);
+        let previous = if self.latest == timestamp {
+            self.previous
+        } else {
+            self.latest
+        };
+        let slot = timestamp.wrapping_sub(previous);
+        if media as i32 > 0 {
+            self.media = timestamp;
+            self.latest = timestamp;
+            self.previous = timestamp;
+        }
+        self.skip_contiguous();
+        // Prefer an exact speech interval. Padding can subdivide it or
+        // explain a longer gap, including a timestamp shared with speech.
+        let span = if media != format.rtp_timestamp_step && slot > 0 && slot < media {
+            slot
+        } else {
+            media
+        };
+        (media as i32 > 0 && span <= format.rtp_clock_rate).then_some(span)
+    }
+
+    /// Read the same padding in sequence order without consuming the repair window.
+    #[cfg(feature = "voip-mlow")]
+    pub fn preview(&self, format: AudioFormat) -> impl FnMut(RtpHeader) -> Option<u32> + '_ {
+        let mut timing = Self {
+            skipped: VecDeque::new(),
+            ..*self
+        };
+        let mut skipped = self.skipped.iter();
+        move |header| {
+            let distance = header.sequence_number.wrapping_sub(timing.sequence);
+            for &timestamp in skipped.by_ref().take(usize::from(distance)).flatten() {
+                timing.record(timestamp);
+            }
+            timing.speech(header, format)
+        }
+    }
+}
+
 /// Watches inbound payloads for evidence the peer negotiated one grammar and is sending another.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct InboundCodecProbe {
     /// Consecutive packets whose declared Opus duration matched the observed timestamp step.
     agreeing: u8,
@@ -42,6 +190,34 @@ pub(crate) struct InboundCodecProbe {
 }
 
 impl InboundCodecProbe {
+    /// Only a batch with enough possible agreements can change the grammar.
+    #[cfg(feature = "voip-mlow")]
+    pub fn can_decide<'a>(
+        &self,
+        packets: impl Iterator<Item = &'a [u8]>,
+        format: AudioFormat,
+    ) -> bool {
+        if self.decided || format.codec != AudioCodec::Mlow {
+            return false;
+        }
+        let needed = usize::from(AGREEING_PACKETS_TO_SWITCH - self.agreeing);
+        if packets.size_hint().1.is_some_and(|max| max < needed) {
+            return false;
+        }
+        packets
+            .filter(|payload| {
+                Self::matches_duration(payload, format.rtp_clock_rate, format.rtp_timestamp_step)
+            })
+            .nth(needed - 1)
+            .is_some()
+    }
+
+    fn matches_duration(payload: &[u8], rate: u32, step: u32) -> bool {
+        opus_packet_shape(payload)
+            .and_then(|shape| shape.total_samples(rate))
+            .is_some_and(|declared| declared == step)
+    }
+
     /// Feed one authenticated inbound payload. Returns the codec to switch to, once.
     ///
     /// `frame_span` is the RTP timestamp difference between the last two packets of this stream, in
@@ -72,10 +248,7 @@ impl InboundCodecProbe {
             self.agreeing = 0;
             return None;
         }
-        let agrees = opus_packet_shape(payload)
-            .and_then(|shape| shape.total_samples(clock_rate))
-            .is_some_and(|declared| declared == span);
-        if !agrees {
+        if !Self::matches_duration(payload, clock_rate, span) {
             self.agreeing = 0;
             return None;
         }

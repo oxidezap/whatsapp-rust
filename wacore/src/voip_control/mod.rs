@@ -582,6 +582,14 @@ pub struct MediaStats {
     pub outbound_frames_without_encoder: u32,
     #[builder(default)]
     pub playout_trimmed_samples: u32,
+    /// Output samples synthesized during direct MLow underruns at 16 kHz.
+    #[cfg(feature = "voip-mlow")]
+    #[builder(default)]
+    pub playout_concealed_samples: u32,
+    /// Packets discarded before decoding by the direct PCM receiver.
+    #[cfg(feature = "voip-mlow")]
+    #[builder(default)]
+    pub audio_reorder_dropped: u32,
     #[builder(default)]
     pub inbound_pipe_dropped: u32,
     #[builder(default)]

@@ -407,18 +407,22 @@ pub fn split_whatsapp_audio_piggyback(packet: &[u8], payload: &mut Vec<u8>) -> O
 /// Returns `false` if the P bit is set but the padding length byte is missing,
 /// zero, or exceeds `payload.len()`.
 pub(crate) fn strip_rtp_padding(packet: &[u8], payload: &mut Vec<u8>) -> bool {
-    if !packet.first().is_some_and(|byte| byte & 0x20 != 0) {
-        return true;
-    }
-    let Some(&padding) = payload.last() else {
+    let Some(len) = unpadded_len(packet, payload) else {
         return false;
     };
-    let padding = usize::from(padding);
-    if padding == 0 || padding > payload.len() {
-        return false;
-    }
-    payload.truncate(payload.len() - padding);
+    payload.truncate(len);
     true
+}
+
+fn unpadded_len(packet: &[u8], payload: &[u8]) -> Option<usize> {
+    if !packet.first().is_some_and(|byte| byte & 0x20 != 0) {
+        return Some(payload.len());
+    }
+    let padding = usize::from(*payload.last()?);
+    if padding == 0 {
+        return None;
+    }
+    payload.len().checked_sub(padding)
 }
 
 /// Bytes attributed to this stream by RTCP. Embedded audio belongs to its own
@@ -427,33 +431,23 @@ pub(crate) fn received_payload_len(packet: &[u8], payload: &[u8]) -> usize {
     let media_end = parse_whatsapp_audio_piggyback_offset(packet)
         .filter(|&offset| offset > 0 && offset < payload.len())
         .unwrap_or(payload.len());
-    let padding = if packet.first().is_some_and(|byte| byte & 0x20 != 0) {
-        payload
-            .get(..media_end)
-            .and_then(|media| media.last())
-            .copied()
-            .map(usize::from)
-            .filter(|&padding| padding <= media_end)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    media_end - padding
+    unpadded_len(packet, &payload[..media_end]).unwrap_or(media_end)
 }
 
 /// The payload of a plain (unprotected) RTP packet: after the fixed header, CSRCs and extension
 /// block, and without RTP padding. `None` for a packet with no payload left.
 pub fn plain_rtp_payload(packet: &[u8]) -> Option<&[u8]> {
-    let header_len = rtp_header_byte_length(packet)?;
-    let mut payload = packet.get(header_len..)?;
-    if packet[0] & 0x20 != 0 {
-        let padding = usize::from(*payload.last()?);
-        if padding == 0 {
-            return None;
-        }
-        payload = payload.get(..payload.len().checked_sub(padding)?)?;
+    carried_rtp_payload(packet).filter(|payload| !payload.is_empty())
+}
+
+/// A padding-only packet occupies an RTP sequence slot. A bare header or
+/// invalid padding must not claim that slot in the receiver's replay window.
+pub(crate) fn carried_rtp_payload(packet: &[u8]) -> Option<&[u8]> {
+    let payload = packet.get(rtp_header_byte_length(packet)?..)?;
+    if payload.is_empty() {
+        return None;
     }
-    (!payload.is_empty()).then_some(payload)
+    payload.get(..unpadded_len(packet, payload)?)
 }
 
 /// Decode the exact outgoing WhatsApp video extension set. Other 0xdebe layouts,
@@ -1414,6 +1408,12 @@ mod tests {
             video_extension: None,
         });
         assert_eq!(plain_rtp_payload(&header_only), None);
+        assert_eq!(carried_rtp_payload(&header_only), None);
+        let mut keepalive = header_only;
+        keepalive[0] |= 0x20;
+        keepalive.extend([0, 2]);
+        assert_eq!(plain_rtp_payload(&keepalive), None);
+        assert_eq!(carried_rtp_payload(&keepalive), Some([].as_slice()));
 
         // RFC 3550 §5.1: padding count includes itself, so zero is invalid when P is set.
         let mut zero_padding = encode_rtp_header(&RtpHeader {
