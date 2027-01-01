@@ -835,6 +835,8 @@ async fn run_call_with_clock_and_wallclock(
     now_ms: impl Fn() -> engine::Millis,
     wallclock_ms: u64,
 ) -> MediaCloseReason {
+    #[cfg(feature = "voip-neteq")]
+    eng.enable_neteq();
     eng.start(now_ms(), wallclock_ms);
 
     #[cfg(feature = "tracing")]

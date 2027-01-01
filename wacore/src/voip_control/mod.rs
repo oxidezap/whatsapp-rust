@@ -582,6 +582,33 @@ pub struct MediaStats {
     pub outbound_frames_without_encoder: u32,
     #[builder(default)]
     pub playout_trimmed_samples: u32,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_pulls: u32,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_errors: u32,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_resets: u32,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_concealed_samples: u64,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_accelerated_samples: u64,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_expanded_samples: u64,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_discarded_packets: u64,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_target_ms: u32,
+    #[cfg(feature = "voip-neteq")]
+    #[builder(default)]
+    pub neteq_buffer_ms: u32,
     #[builder(default)]
     pub inbound_pipe_dropped: u32,
     #[builder(default)]

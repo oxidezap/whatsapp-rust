@@ -755,6 +755,8 @@ struct MediaState {
 }
 
 struct PcmAudioState {
+    #[cfg(feature = "voip-neteq")]
+    adaptive: Option<Box<super::adaptive::Receiver>>,
     #[cfg(feature = "voip-mlow")]
     encoder: mlow::MlowEncoder,
     #[cfg(feature = "voip-mlow")]
@@ -786,6 +788,40 @@ struct PcmAudioState {
     /// Latency ceiling in force, tracked rather than recomputed so it can lag a shrinking packet
     /// until the backlog drains; see [`effective_playout_cap`].
     playout_cap: usize,
+}
+
+impl PcmAudioState {
+    /// Both MLow and its native Opus escape must feed the same playout
+    /// timeline. A content probe can take several packets to switch codecs.
+    fn queue_pcm(
+        &mut self,
+        samples: impl ExactSizeIterator<Item = i16>,
+        packet_samps: usize,
+        stats: &mut CallMediaStats,
+        #[cfg(feature = "voip-neteq")] timing: (Millis, super::rtp::RtpHeader),
+    ) -> bool {
+        #[cfg(feature = "voip-neteq")]
+        if let Some(rx) = &mut self.adaptive {
+            let (now, header) = timing;
+            if !rx.insert(now, header, samples, stats) {
+                return false;
+            }
+            self.packet_samps = packet_samps;
+            return true;
+        }
+        self.packet_samps = packet_samps;
+        self.jitter.extend(samples);
+        // Preserve the FIFO feed-side cap for builds and streams without NetEq.
+        self.playout_cap =
+            effective_playout_cap(self.playout_cap, self.packet_samps, self.jitter.len());
+        if self.jitter.len() > self.playout_cap {
+            let excess = self.jitter.len() - self.playout_cap;
+            self.jitter.drain(..excess);
+            stats.playout_trimmed_samples =
+                stats.playout_trimmed_samples.saturating_add(excess as u32);
+        }
+        true
+    }
 }
 
 /// The video half of the media plane. No jitter buffer or playout tick: an AU is handed to the
@@ -1433,6 +1469,8 @@ impl CallEngine {
                     decoder: mlow::MlowDecoder::new(),
                     #[cfg(feature = "voip-mlow")]
                     encoded: Vec::with_capacity(MLOW_ENCODED_CAPACITY),
+                    #[cfg(feature = "voip-neteq")]
+                    adaptive: None,
                     jitter: VecDeque::new(),
                     priming: true,
                     last_packet_decoded: false,
@@ -1727,6 +1765,12 @@ impl CallEngine {
                 .install_app_data_recv_state(device_jid, state);
         }
 
+        #[cfg(feature = "voip-neteq")]
+        if let Some(pcm) = self.media.as_mut().and_then(|media| media.pcm.as_mut()) {
+            pcm.adaptive = None;
+            self.media_stats.neteq_buffer_ms = 0;
+            self.media_stats.neteq_target_ms = 0;
+        }
         self.group = Some(group);
         self.commit_group_allocate(now, relay_refresh, true)?;
         self.sync_group_epoch()?;
@@ -2900,6 +2944,25 @@ impl CallEngine {
             .map_or(0, |pcm| pcm.jitter.len())
     }
 
+    /// The resident driver opts in before media starts. Manually driven engines
+    /// keep their original timing unless explicitly enabled by their driver.
+    #[cfg(feature = "voip-neteq")]
+    pub(super) fn enable_neteq(&mut self) {
+        if self.group.is_none()
+            && let Some(media) = self.media.as_mut()
+            && media.active_format.codec == AudioCodec::Mlow
+            && media.active_format.sample_rate == 16_000
+            && media.active_format.rtp_clock_rate == 16_000
+            && media.active_format.channels == 1
+            && let Some(pcm) = media.pcm.as_mut()
+        {
+            pcm.adaptive = super::adaptive::Receiver::new();
+            if pcm.adaptive.is_none() {
+                self.media_stats.neteq_errors = self.media_stats.neteq_errors.saturating_add(1);
+            }
+        }
+    }
+
     fn on_timeout(&mut self, now: Millis) {
         // The relay never acked the allocate: surface a terminal timeout exactly once, then go inert.
         if self.allocate_pending
@@ -2948,13 +3011,16 @@ impl CallEngine {
                 frame
             });
             if let Some(m) = self.media.as_mut() {
-                let frame = if let Some(frame) = group_frame {
-                    frame
-                } else if let Some(pcm) = m.pcm.as_mut() {
-                    // NOT recomputed here. The ceiling gives up one packet's worth per PACKET --
-                    // its own contract -- and the arriving-packet sites are what maintain it.
-                    // Recomputing on the 20ms tick as well is a second caller of a per-packet
-                    // decision, which is inconsistent whether or not a fixture can catch it.
+                let frame = group_frame.unwrap_or_else(|| {
+                    let Some(pcm) = m.pcm.as_mut() else {
+                        return Vec::new();
+                    };
+                    #[cfg(feature = "voip-neteq")]
+                    if let Some(rx) = &mut pcm.adaptive {
+                        return rx.render(now, &mut self.media_stats);
+                    }
+                    // The FIFO ceiling advances once per arriving packet. Recomputing
+                    // it on the speaker tick would count the same packet twice.
                     drain_playout(
                         &mut pcm.jitter,
                         &mut pcm.priming,
@@ -2962,9 +3028,7 @@ impl CallEngine {
                         pcm.packet_samps,
                         pcm.playout_cap,
                     )
-                } else {
-                    Vec::new()
-                };
+                });
                 m.playout_deadline = next_tick(m.playout_deadline, now, PLAYOUT_MS);
                 self.outbox.push_back(Output::Playout(frame));
             }
@@ -3089,6 +3153,16 @@ impl CallEngine {
             // built from the other codec's bytes is not a starting point for this one.
             #[cfg(feature = "voip-mlow")]
             pcm.decoder.reset();
+            // The outgoing driver starts before the peer selects a codec. Match
+            // incoming Opus calls without tearing down an active PCM timeline.
+            #[cfg(feature = "voip-neteq")]
+            if source == CodecDecisionSource::Negotiated
+                && to == AudioCodec::Opus
+                && let Some(rx) = &pcm.adaptive
+                && !rx.started()
+            {
+                pcm.adaptive = None;
+            }
             // A switch the CONTENT forced is one the probe only asks for after packets stopped
             // becoming audio, so what is queued is the concealment those packets produced -- up to
             // the playout cap of it, a quarter second of manufactured silence sitting in front of
@@ -3096,6 +3170,10 @@ impl CallEngine {
             // own failure is not a rescue. A negotiated switch keeps its buffer: nothing there
             // failed, and it is real audio the peer sent.
             if source == CodecDecisionSource::Content && !pcm.last_packet_decoded {
+                #[cfg(feature = "voip-neteq")]
+                if let Some(rx) = &mut pcm.adaptive {
+                    rx.flush(&mut self.media_stats);
+                }
                 pcm.jitter.clear();
                 pcm.priming = true;
                 pcm.priming_ticks = 0;
@@ -4070,39 +4148,10 @@ impl CallEngine {
         payload: Vec<u8>,
         payload_len: usize,
     ) {
-        // Set by the content probe below and applied once the media borrow has ended: the switch
-        // needs the whole engine, and holding both borrows would be a borrow-checker fight for no
-        // behavioural gain. The encoded path keeps its own, since it returns before the tail. Not
-        // gated on the built-in codec: the standard-Opus PCM path asks too, and it exists in a build
-        // that has no MLOW decoder at all.
-        let mut probe_verdict: Option<AudioCodec> = None;
         let Some(m) = self.media.as_mut() else {
             return;
         };
         self.media_stats.rtp_received = self.media_stats.rtp_received.saturating_add(1);
-        // A renumbered stream restarts the timestamp sequence, so differences across the change are
-        // not comparable and the probe's streak has to start over. Its decision does not: a peer
-        // must not be able to reopen the codec question by changing its SSRC.
-        if m.audio_reception.ssrc() != Some(header.ssrc) {
-            m.codec_probe.stream_restarted();
-        }
-        m.audio_reception.observe(
-            header.ssrc,
-            header.sequence_number,
-            header.timestamp,
-            now,
-            m.audio.format.rtp_clock_rate,
-        );
-        m.audio_reception
-            .count_payload(header.ssrc, payload_len, now);
-        if payload.is_empty() {
-            // An authenticated padding-only keepalive. Reception above already counted the
-            // arrival for RTCP; record the packet here as the benign no-media arrival it
-            // is, so the watchdog neither alarms on it nor credits it as produced audio.
-            // Decoder and sink still see nothing.
-            self.health.on_padding_only_keepalive();
-            return;
-        }
         // Set when the payload reaching the codec is ciphertext whose tag did not authenticate. Such
         // bytes are passed through by contract but they are NOT evidence about anything: they are
         // whatever the wrong key produced, and three of them structurally resembling 60ms Opus would
@@ -4128,111 +4177,139 @@ impl CallEngine {
             // has authenticated lands here too -- see `sframe_authenticated`.
             Some(SframeIn::AuthFailed | SframeIn::Plaintext) | None => payload,
         };
-        let codec = m.active_format.inbound_codec(header.payload_type, &encoded);
-        // Asked HERE, before the Opus branch returns. That branch decodes inbound audio perfectly
-        // well without the call-wide format ever moving, which leaves `on_mic` encoding MLOW at a
-        // peer that speaks native Opus: inbound fine, outbound silent, and no counter describing it
-        // because nothing failed. Native CELT reaching this point is confidently native -- the
-        // escape discriminator just said so -- and it agrees with the negotiated cadence, which is
-        // exactly the corroboration the probe wants. Unauthenticated bytes are excluded as
-        // everywhere else: they are not evidence.
-        //
-        // PCM only: the encoded branch below asks for itself, and the probe must be asked ONCE per
-        // packet. Asked twice, three consecutive agreements are reached in two packets and the whole
-        // requirement is halved.
-        if m.audio.io == AudioIo::Pcm
-            && !unauthenticated
-            && codec == AudioCodec::Opus
-            && m.active_format.codec == AudioCodec::Mlow
-            && !m.active_format.payload_is_mlow_escape(&encoded)
-        {
-            probe_verdict = observe_codec_content(m, &encoded);
+        if encoded.is_empty() {
+            self.health.on_padding_only_keepalive();
         }
+        // Validate a handover before it can replace the active RTCP history.
+        // Native Opus can look like a malformed MLow envelope.
+        #[cfg(feature = "voip-neteq")]
+        if let Some(pcm) = m.pcm.as_mut()
+            && let Some(rx) = pcm.adaptive.as_mut()
+            && rx.changes_source(header.ssrc)
+        {
+            if unauthenticated || encoded.is_empty() {
+                return;
+            }
+            let red = header.payload_type == RTP_PAYLOAD_TYPE_MLOW_RED;
+            let mlow = m.active_format.rtp_profile == AudioRtpProfile::Mlow;
+            let valid_mlow = mlow && {
+                pcm.decoder.set_redundancy(i32::from(red));
+                !pcm.decoder.prepare(&encoded).malformed()
+            };
+            if !valid_mlow
+                && (red
+                    || super::opus_packet_shape(&encoded).is_none_or(|shape| {
+                        mlow && shape.total_samples(m.active_format.rtp_clock_rate)
+                            != Some(m.active_format.rtp_timestamp_step)
+                    }))
+            {
+                rx.count_drop(&mut self.media_stats);
+                return;
+            }
+            if rx.reject_retired(now, header, &mut self.media_stats) {
+                return;
+            }
+        }
+        // A renumbered stream restarts the timestamp sequence, so differences across the change are
+        // not comparable and the probe's streak has to start over. Its decision does not: a peer
+        // must not be able to reopen the codec question by changing its SSRC.
+        if m.audio_reception.ssrc() != Some(header.ssrc) {
+            m.codec_probe.stream_restarted();
+        }
+        m.audio_reception.observe(
+            header.ssrc,
+            header.sequence_number,
+            header.timestamp,
+            now,
+            m.audio.format.rtp_clock_rate,
+        );
+        m.audio_reception
+            .count_payload(header.ssrc, payload_len, now);
+        if encoded.is_empty() {
+            return;
+        }
+        #[cfg(feature = "voip-neteq")]
+        if unauthenticated && m.pcm.as_ref().is_some_and(|pcm| pcm.adaptive.is_some()) {
+            return;
+        }
+        let codec = m.active_format.inbound_codec(header.payload_type, &encoded);
         if m.audio.io == AudioIo::Pcm && codec == AudioCodec::Opus {
-            // The peer speaks a codec the core does not implement. With a platform decoder the
-            // samples join the SAME jitter buffer the MLow path feeds, so there is one playout
-            // schedule regardless of which grammar produced the audio.
-            if let Some(foreign) = m.foreign_audio.as_mut() {
+            // A valid native CELT packet can confirm the outbound codec even
+            // when the decoder or playout queue rejects its PCM.
+            let escape = m.active_format.payload_is_mlow_escape(&encoded);
+            let verdict =
+                if !unauthenticated && m.active_format.codec == AudioCodec::Mlow && !escape {
+                    observe_codec_content(m, &encoded)
+                } else {
+                    None
+                };
+            'playout: {
+                let Some(foreign) = m.foreign_audio.as_mut() else {
+                    self.media_stats.audio_frames_without_decoder = self
+                        .media_stats
+                        .audio_frames_without_decoder
+                        .saturating_add(1);
+                    self.outbox
+                        .push_back(Output::Event(CallEvent::ForeignAudio(Bytes::from(encoded))));
+                    break 'playout;
+                };
                 m.foreign_pcm.clear();
-                // Two different things reach here and only one of them is an RFC 6716 packet.
-                //
-                // Inside the MLOW profile, `(b & 0xC0) == 0xC0` is MLOW's in-profile escape, and its
-                // first byte is NOT an Opus TOC: this crate writes it as
-                // `0xC0 | mode << 2 | stereo << 1 | multi` (see `packetize_opus_for_mlow`). Handing
-                // it to a stock decoder reads the duration, the stereo flag and the frame count out
-                // of the wrong bits. Restore the RFC header first, exactly as the consumer-side
-                // `decode_mlow_escape` used to before the engine took this over.
                 let mut encoded = encoded;
-                if m.active_format.payload_is_mlow_escape(&encoded)
-                    && let Err(e) = depacketize_opus_from_mlow(&mut encoded)
-                {
+                if escape && let Err(e) = depacketize_opus_from_mlow(&mut encoded) {
                     log::debug!("voip: malformed MLOW Opus escape: {e}");
                     self.media_stats.audio_frames_concealed =
                         self.media_stats.audio_frames_concealed.saturating_add(1);
-                    return;
+                    break 'playout;
                 }
                 let samples = super::opus_packet_shape(&encoded)
                     .and_then(|shape| shape.total_samples(m.active_format.rtp_clock_rate))
                     .unwrap_or(m.active_format.samples_per_frame)
                     as usize;
-                let mut decoded_ok = false;
-                match foreign.decode(&encoded, &mut m.foreign_pcm) {
-                    Ok(()) => {
-                        decoded_ok = true;
-                        // Not credited when the tag did not authenticate, for the reason the other
-                        // production sites are not: these bytes are whatever the wrong key produced,
-                        // and a decoder succeeding on them says nothing about the peer. The samples
-                        // still reach playout -- silencing them is a behaviour change this finding
-                        // did not ask for -- but they must not reset the silence window or count
-                        // toward `audio_produced()`, which is what let a sustained tag failure
-                        // suppress the alarm that names it.
-                        if !unauthenticated {
-                            self.media_stats.foreign_frames_decoded =
-                                self.media_stats.foreign_frames_decoded.saturating_add(1);
-                            self.health.on_audio_produced();
-                        }
-                    }
+                #[cfg(feature = "voip-neteq")]
+                if let Some(rx) = m.pcm.as_mut().and_then(|pcm| pcm.adaptive.as_mut())
+                    && rx.reject_late(now, header, samples, &mut self.media_stats)
+                {
+                    break 'playout;
+                }
+                let decoded_ok = match foreign.decode(&encoded, &mut m.foreign_pcm) {
+                    Ok(()) => true,
                     Err(e) => {
                         log::debug!("voip: foreign audio decode failed: {e}");
                         m.foreign_pcm.clear();
                         foreign.conceal(samples, &mut m.foreign_pcm);
                         self.media_stats.audio_frames_concealed =
                             self.media_stats.audio_frames_concealed.saturating_add(1);
+                        false
                     }
-                }
+                };
                 if let Some(pcm) = m.pcm.as_mut() {
-                    pcm.packet_samps = samples.max(1);
-                    pcm.last_packet_decoded = decoded_ok;
-                    pcm.jitter.extend(m.foreign_pcm.iter().copied());
-                    // Same feed-side ceiling the MLOW path enforces below. A rescued stream is
-                    // still a stream: a burst arriving between two playout ticks must not grow the
-                    // buffer without bound just because the samples came from another codec.
-                    pcm.playout_cap =
-                        effective_playout_cap(pcm.playout_cap, pcm.packet_samps, pcm.jitter.len());
-                    if pcm.jitter.len() > pcm.playout_cap {
-                        let drop_n = pcm.jitter.len() - pcm.playout_cap;
-                        pcm.jitter.drain(..drop_n);
-                        self.media_stats.playout_trimmed_samples = self
-                            .media_stats
-                            .playout_trimmed_samples
-                            .saturating_add(drop_n as u32);
+                    #[cfg(feature = "voip-neteq")]
+                    let handover = pcm
+                        .adaptive
+                        .as_ref()
+                        .is_some_and(|rx| rx.changes_source(header.ssrc));
+                    if !pcm.queue_pcm(
+                        m.foreign_pcm.iter().copied(),
+                        samples.max(1),
+                        &mut self.media_stats,
+                        #[cfg(feature = "voip-neteq")]
+                        (now, header),
+                    ) {
+                        break 'playout;
                     }
+                    #[cfg(feature = "voip-neteq")]
+                    if handover {
+                        pcm.decoder.reset();
+                    }
+                    pcm.last_packet_decoded = decoded_ok;
                 }
-                // This branch returns before the tail that normally applies it, and a verdict
-                // dropped here is the outbound half of the call staying on the wrong codec.
-                self.apply_codec_verdict(probe_verdict);
-                return;
+                if decoded_ok && !unauthenticated {
+                    self.media_stats.foreign_frames_decoded =
+                        self.media_stats.foreign_frames_decoded.saturating_add(1);
+                    self.health.on_audio_produced();
+                }
             }
-            // No decoder for it. Surface the payload so a shell that has one can play it, and let
-            // the health watchdog report the call as silent rather than have it look like a peer
-            // who is not speaking.
-            self.media_stats.audio_frames_without_decoder = self
-                .media_stats
-                .audio_frames_without_decoder
-                .saturating_add(1);
-            self.outbox
-                .push_back(Output::Event(CallEvent::ForeignAudio(Bytes::from(encoded))));
-            self.apply_codec_verdict(probe_verdict);
+            self.apply_codec_verdict(verdict);
             return;
         }
         if m.audio.io == AudioIo::Encoded {
@@ -4312,12 +4389,40 @@ impl CallEngine {
             .set_redundancy(i32::from(header.payload_type == RTP_PAYLOAD_TYPE_MLOW_RED));
         #[cfg(feature = "voip-mlow")]
         let decode_report = {
-            let decoded = pcm.decoder.decode(&encoded);
-            // Declared, not decoded; see `MlowDecoder::last_packet_samps`.
-            pcm.packet_samps = pcm.decoder.last_packet_samps();
-            for s in decoded {
-                pcm.jitter
-                    .push_back((s * 32767.0).clamp(-32768.0, 32767.0) as i16);
+            let packet = pcm.decoder.prepare(&encoded);
+            #[cfg(feature = "voip-neteq")]
+            let header = super::rtp::RtpHeader {
+                timestamp: header.timestamp.wrapping_sub(packet.backshift),
+                ..header
+            };
+            #[cfg(feature = "voip-neteq")]
+            if let Some(rx) = pcm.adaptive.as_mut() {
+                if rx.reject_late(now, header, packet.samples, &mut self.media_stats) {
+                    return;
+                }
+                if rx.changes_source(header.ssrc) {
+                    if packet.malformed() {
+                        // Native CELT can resemble a broken MLow envelope. Let the
+                        // cadence probe decide without disturbing queued speech.
+                        rx.count_drop(&mut self.media_stats);
+                        let verdict = observe_codec_content(m, &encoded);
+                        self.apply_codec_verdict(verdict);
+                        return;
+                    }
+                    pcm.decoder.reset();
+                }
+            }
+            let decoded = pcm.decoder.decode_prepared(packet);
+            if !pcm.queue_pcm(
+                decoded
+                    .into_iter()
+                    .map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16),
+                pcm.decoder.last_packet_samps(),
+                &mut self.media_stats,
+                #[cfg(feature = "voip-neteq")]
+                (now, header),
+            ) {
+                return;
             }
             pcm.decoder.take_frame_report()
         };
@@ -4365,24 +4470,6 @@ impl CallEngine {
             pcm.last_packet_decoded =
                 decode_report.decoded > 0 || decode_report.inactive_or_sid > 0;
         }
-        // Bound the buffer on the feed side too: a burst of inbound packets arriving between two 20ms
-        // playout ticks must not grow `jitter` without limit (drain_playout's cap only runs on a
-        // tick). Drop oldest past the same ceiling the drain path uses.
-        #[cfg(feature = "voip-mlow")]
-        {
-            pcm.playout_cap =
-                effective_playout_cap(pcm.playout_cap, pcm.packet_samps, pcm.jitter.len());
-            if pcm.jitter.len() > pcm.playout_cap {
-                let drop_n = pcm.jitter.len() - pcm.playout_cap;
-                pcm.jitter.drain(..drop_n);
-                // Trimming discards speech that was legally queued. Counted so a call that sounds
-                // chopped can be told apart from one that never decoded anything.
-                self.media_stats.playout_trimmed_samples = self
-                    .media_stats
-                    .playout_trimmed_samples
-                    .saturating_add(drop_n as u32);
-            }
-        }
         // Nothing became audio. Ask whether the peer's own two statements about this packet -- the
         // duration its Opus header would declare, and the step its RTP timestamps actually advance
         // by -- agree with each other. They cannot agree for any packet this decoder accepts (see
@@ -4392,10 +4479,9 @@ impl CallEngine {
             && !unauthenticated
             && let Some(m) = self.media.as_mut()
         {
-            probe_verdict = observe_codec_content(m, &encoded);
+            let verdict = observe_codec_content(m, &encoded);
+            self.apply_codec_verdict(verdict);
         }
-        #[cfg(feature = "voip-mlow")]
-        self.apply_codec_verdict(probe_verdict);
     }
 
     /// Act on what the content probe concluded, once the media borrow it needed has ended.
@@ -8026,6 +8112,9 @@ mod tests {
         assert_eq!(count_transmits(&outs), 2);
         assert_eq!(deadline, 2 * KEEPALIVE_MS);
     }
+
+    #[cfg(feature = "voip-neteq")]
+    mod neteq;
 
     #[test]
     fn playout_emits_silence_every_tick() {

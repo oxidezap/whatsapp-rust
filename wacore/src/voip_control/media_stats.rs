@@ -367,6 +367,32 @@ fn window_delta(now: &CallMediaStats, then: &CallMediaStats) -> CallMediaStats {
         outbound_frames_without_encoder: now
             .outbound_frames_without_encoder
             .saturating_sub(then.outbound_frames_without_encoder),
+        #[cfg(feature = "voip-neteq")]
+        neteq_pulls: now.neteq_pulls.saturating_sub(then.neteq_pulls),
+        #[cfg(feature = "voip-neteq")]
+        neteq_errors: now.neteq_errors.saturating_sub(then.neteq_errors),
+        #[cfg(feature = "voip-neteq")]
+        neteq_resets: now.neteq_resets.saturating_sub(then.neteq_resets),
+        #[cfg(feature = "voip-neteq")]
+        neteq_concealed_samples: now
+            .neteq_concealed_samples
+            .saturating_sub(then.neteq_concealed_samples),
+        #[cfg(feature = "voip-neteq")]
+        neteq_accelerated_samples: now
+            .neteq_accelerated_samples
+            .saturating_sub(then.neteq_accelerated_samples),
+        #[cfg(feature = "voip-neteq")]
+        neteq_expanded_samples: now
+            .neteq_expanded_samples
+            .saturating_sub(then.neteq_expanded_samples),
+        #[cfg(feature = "voip-neteq")]
+        neteq_discarded_packets: now
+            .neteq_discarded_packets
+            .saturating_sub(then.neteq_discarded_packets),
+        #[cfg(feature = "voip-neteq")]
+        neteq_target_ms: now.neteq_target_ms,
+        #[cfg(feature = "voip-neteq")]
+        neteq_buffer_ms: now.neteq_buffer_ms,
         playout_trimmed_samples: now
             .playout_trimmed_samples
             .saturating_sub(then.playout_trimmed_samples),

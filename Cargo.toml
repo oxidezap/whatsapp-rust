@@ -296,6 +296,8 @@ voip = ["voip-mlow", "voip-libopus", "voip-relay-native"]
 voip-encoded = ["voip-runtime"]
 # Explicit spelling for consumers that assemble feature sets instead of using `voip`.
 voip-mlow = ["voip-runtime", "wacore/voip-mlow"]
+# Opt-in adaptive playout for direct MLow calls.
+voip-neteq = ["voip-mlow", "wacore/voip-neteq"]
 # Optional PCM adapter for standard Opus, including MLOW's CELT escape. Encoded I/O needs no libopus.
 voip-libopus = ["voip-encoded", "dep:opus"]
 

@@ -8,6 +8,8 @@
 // RTC app-data envelope encoding moved to the neutral contract so the registry validates a
 // reaction without the engine. Re-exported for the historical path.
 pub use crate::voip_control::app_data;
+#[cfg(feature = "voip-neteq")]
+mod adaptive;
 pub mod audio;
 // The content corroborator is an internal decision, not API: exposing it would invite a consumer to
 // make codec choices from payload bytes, which is the reflex this whole module exists to avoid. Not

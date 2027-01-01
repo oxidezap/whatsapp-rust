@@ -30,7 +30,7 @@ pub(crate) struct MlowToc {
     pub stereo: bool,
 }
 
-/// Frame duration (ms) of the in-profile CELT escape.
+/// Duration of one CELT escape frame in 16 kHz samples.
 ///
 /// **This is not the RFC 6716 TOC layout**, and reading it as one was a live contradiction inside
 /// this crate: `packetize_opus_for_mlow` writes `0xC0 | mode << 2 | stereo << 1 | multi`, and
@@ -41,14 +41,8 @@ pub(crate) struct MlowToc {
 /// 5:2 are a CELT-only mode, its high two bits select the rate and its low two the duration from
 /// {2.5, 5, 10, 20} ms. Only CELT is reachable here, because the escape writer refuses anything
 /// else.
-///
-/// 2.5 ms rounds up to 3: the smpl path only needs a length for a slot it fills with silence, and
-/// rounding down would under-fill it.
-fn celt_escape_frame_ms(b: u8) -> i32 {
-    // Only the low two bits of the mode select the duration; the high two select the rate, which
-    // this path does not need because it emits a slot at the decoder's own 16 kHz. Masking the
-    // whole nibble first would be dead arithmetic, so the bits are taken directly.
-    [3, 5, 10, 20][((b >> 2) & 3) as usize]
+pub(super) fn celt_frame_samples(b: u8) -> usize {
+    [40, 80, 160, 320][((b >> 2) & 3) as usize]
 }
 
 /// Parse the smpl TOC byte. Emits a per-frame `trace!` while this parse is production-validated.
@@ -59,7 +53,7 @@ pub(crate) fn parse_mlow_toc(b: u8) -> MlowToc {
             sid: false,
             vad: false,
             sample_rate: 16000,
-            frame_ms: celt_escape_frame_ms(b),
+            frame_ms: celt_frame_samples(b).div_ceil(16) as i32,
             fec: false,
             active: false,
             low_rate: false,
@@ -123,7 +117,7 @@ mod tests {
             );
             // The escape range is deliberately NOT checked against this fixture. Its `ms` there
             // records the RFC 6716 reading (`config = b >> 3`), which is not the layout the escape
-            // uses; `celt_escape_frame_ms` and `escape_durations_agree_with_the_escape_writer`
+            // uses; `celt_frame_samples` and `escape_durations_agree_with_the_escape_writer`
             // cover it instead. Editing the fixture to agree with the code is what hid a decoder
             // bug in this module once already, so it is left alone and its stale range is named.
             if !t.std_opus {
