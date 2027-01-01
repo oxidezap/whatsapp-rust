@@ -795,16 +795,12 @@ impl Client {
 
         // Each count read into a local so no two guards are ever held at once.
         let response_waiters = self.response_waiters_guard().len();
-        let presence_subscriptions = self
-            .presence_subscriptions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len();
+        let (presence_subscriptions, presence_subscription_bytes) =
+            self.presence_state.memory_stats();
         let app_state_key_requests = self.app_state_key_requests.lock().await.len();
         let app_state_syncing = self.app_state_syncing.len();
         let app_state_pending_dispatch = self.app_state_syncing.pending_dispatch_mutations();
-        // `get()`, not the builder: a report must not be what constructs the
-        // processor, so an un-synced client still reports zero.
+        // `get()`, not the builder: reporting must not construct the processor.
         let (app_state_key_cache, app_state_recovery_requests) =
             match self.app_state_processor.get() {
                 Some(processor) => (
@@ -813,8 +809,7 @@ impl Client {
                 ),
                 None => (0, 0),
             };
-        // `get()` for the same reason: a client that never received a
-        // recovery reply has nothing queued and builds nothing here.
+        // `get()` for the same reason: nothing queued, nothing built here.
         let (
             app_state_unrequested_recoveries_queued,
             app_state_unrequested_recoveries_queued_bytes,
@@ -1047,6 +1042,7 @@ impl Client {
             pending_lid_refreshes: pending_lid_refreshes_count,
             history_payload_ids,
             presence_subscriptions,
+            presence_subscription_bytes,
             app_state_key_requests,
             app_state_key_cache,
             app_state_recovery_requests,

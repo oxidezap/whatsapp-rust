@@ -1,11 +1,18 @@
 use crate::client::{Client, ClientError};
-use log::{debug, warn};
+use log::warn;
 use thiserror::Error;
 use wacore::iq::tctoken::build_tc_token_node;
 pub use wacore::types::presence::PresenceStatus;
 use wacore_binary::Jid;
 use wacore_binary::Node;
 use wacore_binary::builder::NodeBuilder;
+
+#[path = "presence/subscriptions.rs"]
+mod subscriptions;
+pub(crate) use subscriptions::PresenceState;
+use subscriptions::{PresenceClaimAction, PresenceSendClaim};
+#[path = "presence/target.rs"]
+mod target;
 
 #[derive(Error)]
 #[non_exhaustive]
@@ -37,11 +44,7 @@ pub enum PresencePolicy {
     /// The client announces `available` at those points (default).
     #[default]
     Automatic,
-    /// The host owns every global presence transition. For a companion that
-    /// stays connected around the clock, the automatic announcements would
-    /// show the account online on every reconnect and, because the server
-    /// treats an available device as where the user reads, stop the phone
-    /// from being notified of new messages.
+    /// Host owns global presence; auto-announce would stop phone alerts.
     Manual,
 }
 
@@ -55,10 +58,23 @@ impl<'a> Presence<'a> {
         Self { client }
     }
 
-    async fn build_subscription_node(&self, jid: &Jid) -> Node {
-        // Include tctoken if available (no t attribute, matching WhatsApp Web)
-        let token = self.client.lookup_tc_token_for_jid(jid).await;
-        Self::subscription_node_with_token(jid, token)
+    /// Build subscribe stanza; report actual addressee for tracking.
+    #[inline(never)]
+    fn build_subscription_node<'b>(
+        &'b self,
+        jid: &'b Jid,
+    ) -> wacore::runtime::BoxFuture<'b, (Node, Jid)> {
+        Box::pin(self.build_subscription_node_inner(jid))
+    }
+
+    async fn build_subscription_node_inner(&self, jid: &Jid) -> (Node, Jid) {
+        // Resolve first: a server lookup may also learn the mapping that the
+        // privacy token is stored under. The token keys come from that same
+        // resolution (no t attribute, matching WhatsApp Web).
+        let target = self.client.presence_target(jid, true).await;
+        let token = target.token(self.client).await;
+        let node = Self::subscription_node_with_token(&target.addressee, token);
+        (node, target.addressee)
     }
 
     fn subscription_node_with_token(
@@ -68,7 +84,6 @@ impl<'a> Presence<'a> {
         let builder = NodeBuilder::new("presence")
             .attr("type", "subscribe")
             .attr("to", jid);
-
         match token {
             Some(token) => builder.children([build_tc_token_node(&token)]).build(),
             None => builder.build(),
@@ -85,8 +100,6 @@ impl<'a> Presence<'a> {
     /// Set the presence status.
     pub async fn set(&self, status: PresenceStatus) -> Result<(), PresenceError> {
         let device_snapshot = self.client.persistence_manager().get_device_snapshot();
-
-        debug!("send_presence called");
 
         if device_snapshot.push_name.is_empty() {
             warn!("Cannot send presence: push_name is empty!");
@@ -109,11 +122,6 @@ impl<'a> Presence<'a> {
             .attr("name", &device_snapshot.push_name)
             .build();
 
-        // The stanza carries the push name, so log the type alone: reprinting
-        // the attribute puts the user's display name back in the log this
-        // module just took it out of.
-        debug!("Sending presence stanza: type={presence_type}");
-
         self.client.send_node(node).await?;
         Ok(())
     }
@@ -128,78 +136,180 @@ impl<'a> Presence<'a> {
         self.set(PresenceStatus::Unavailable).await
     }
 
-    /// Subscribe to a contact's presence updates.
+    /// Subscribe to a contact's presence updates, including a valid
+    /// tctoken when one is stored.
     ///
-    /// Sends a `<presence type="subscribe">` stanza to the target JID.
-    /// If a valid tctoken exists for the contact, it is included as a child node.
-    ///
-    /// ## Wire Format
-    /// ```xml
-    /// <presence type="subscribe" to="user@s.whatsapp.net">
-    ///   <tctoken><!-- raw token bytes --></tctoken>
-    /// </presence>
-    /// ```
+    /// A phone-number JID (including `@hosted`) resolves to the contact's
+    /// LID, which WhatsApp Web uses for presence subscriptions; with no
+    /// LID available the original JID is sent. Tracking records caller
+    /// plus subscribed addressee, so unsubscribe cancels it even if the
+    /// mapping changes; PN/LID aliases share one server subscription.
+    /// Wire: `<presence type="subscribe" to="user@lid">`, optional token.
+    #[inline(never)]
     pub async fn subscribe(&self, jid: impl Into<Jid>) -> Result<(), PresenceError> {
         let jid = &jid.into();
-        debug!("presence subscribe: subscribing to {}", jid.observe());
-        let node = self.build_subscription_node(jid).await;
-        self.client.send_node(node).await?;
-        self.client.track_presence_subscription(jid.clone());
+        let (node, target) = self.build_subscription_node(jid).await;
+        // Send and track under the op lock: an alias unsubscribe either
+        // runs entirely before this (and this subscribe re-establishes the
+        // subscription) or sees this alias tracked and leaves it alone.
+        let _op = self.client.presence_state.ops().lock().await;
+        let mut claim = PresenceSendClaim::new(
+            self.client,
+            jid.clone(),
+            vec![target.clone()],
+            PresenceClaimAction::Track,
+        );
+        self.client
+            .send_presence_claimed(node, &mut claim, &target)
+            .await?;
+        self.client
+            .track_presence_subscription_at(jid.clone(), target, claim.generation);
         Ok(())
     }
 
-    /// Re-subscribe presence if the JID has an active subscription.
-    /// Does not modify the tracking set.
-    ///
-    /// The check is re-read per JID rather than taken from the resubscribe
-    /// snapshot: an `unsubscribe` landing mid-resubscribe must not be undone.
-    pub(crate) async fn re_subscribe_when_active(
+    /// Re-subscribe if tracked, after a privacy-token notification stored
+    /// a token under `storage_key`; re-read per JID, not from a snapshot.
+    #[inline(never)]
+    pub(crate) fn re_subscribe_when_active<'b>(
+        &'b self,
+        jid: &'b Jid,
+        storage_key: &'b Jid,
+    ) -> wacore::runtime::BoxFuture<'b, Result<(), PresenceError>> {
+        Box::pin(self.re_subscribe_when_active_inner(jid, storage_key))
+    }
+
+    #[inline(never)]
+    async fn re_subscribe_when_active_inner(
         &self,
         jid: &Jid,
-        token_key: &str,
-        stored_under_pn: bool,
+        storage_key: &Jid,
     ) -> Result<(), PresenceError> {
         if !self.client.is_presence_subscription_tracked(jid) {
             return Ok(());
         }
 
-        let mut token = self.client.lookup_tc_token_for_key(jid, token_key).await;
-        if token.is_none() && stored_under_pn {
-            // A legacy PN row can be moved after the notification's write ACK.
-            // Only that storage namespace may follow a newly learned mapping;
-            // an expired LID token must not fall back to an unrelated PN row.
-            let current_key = self.client.resolve_tc_token_key(jid).await;
-            if current_key != token_key {
-                token = self.client.lookup_tc_token_for_key(jid, &current_key).await;
+        // A notification that proved the sender LID also proves the
+        // addressee, even when no mapping is learned yet. Otherwise the
+        // addressee is resolved once and the token keys follow it.
+        let mut target = if jid.server.is_pn_family() && storage_key.server.is_lid_family() {
+            target::PresenceTarget::proven_lid(storage_key, None)
+        } else {
+            self.client.presence_target(jid, false).await
+        };
+        let mut token = self
+            .client
+            .lookup_tc_token_for_key(jid, &storage_key.user)
+            .await;
+        if token.is_none() && !storage_key.server.is_lid_family() {
+            // A legacy PN row can be moved after the notification's write
+            // ACK, possibly after the addressee above was resolved. Only
+            // that storage namespace may follow the mapping; an expired
+            // LID token must not fall back to an unrelated PN row.
+            for key in target
+                .token_keys()
+                .into_iter()
+                .flatten()
+                .filter(|key| *key != storage_key.user)
+            {
+                token = self.client.lookup_tc_token_for_key(jid, key).await;
+                if token.is_some() {
+                    break;
+                }
+            }
+            if token.is_none() {
+                let resolved = self.client.presence_target(jid, false).await;
+                if resolved.addressee != target.addressee {
+                    token = resolved.token(self.client).await;
+                    target = resolved;
+                }
             }
         }
-        let node = Self::subscription_node_with_token(jid, token);
-        // Re-read after the token lookup, which awaits. An `unsubscribe` landing
-        // in that window has already sent its own stanza, so subscribing now
-        // would leave the peer subscribed while we no longer track it. This
-        // narrows the window rather than closing it — `send_node` awaits too —
-        // but the lookup is the wide half and the re-read costs an uncontended
-        // lock.
+        let aliases = self.presence_aliases(jid, &target.addressee).await;
+        let node = Self::subscription_node_with_token(&target.addressee, token);
+        // Re-read after the lookups, which await: an `unsubscribe` landing
+        // in that window has sent its own stanza, so subscribing now would
+        // leave the peer subscribed while we no longer track it.
+        let _op = self.client.presence_state.ops().lock().await;
         if !self.client.is_presence_subscription_tracked(jid) {
             return Ok(());
         }
-        self.client.send_node(node).await?;
+        // A remap landing during the lookups retires the proposed
+        // addressee: sending to it would switch the subscription back
+        // to a former LID. The current mapping's subscribe/reconnect
+        // owns the refresh then. No mapping yet keeps the proven LID.
+        if jid.server.is_pn_family() && target.addressee.server.is_lid_family() {
+            let current = self.client.presence_target(jid, false).await;
+            if current.addressee.server.is_lid_family() && current.addressee != target.addressee {
+                return Ok(());
+            }
+        }
+        let mut claim = PresenceSendClaim::new(
+            self.client,
+            jid.clone(),
+            vec![target.addressee.clone()],
+            PresenceClaimAction::Update,
+        )
+        .with_aliases(aliases.clone());
+        self.client
+            .send_presence_claimed(node, &mut claim, &target.addressee)
+            .await?;
+        for alias in std::iter::once(jid).chain(&aliases) {
+            self.client.update_presence_subscription_target_at(
+                alias,
+                target.addressee.clone(),
+                claim.generation,
+            );
+        }
         Ok(())
     }
 
-    /// Unsubscribe from a contact's presence updates.
-    ///
-    /// Sends a `<presence type="unsubscribe">` stanza to the target JID.
-    ///
-    /// ## Wire Format
-    /// ```xml
-    /// <presence type="unsubscribe" to="user@s.whatsapp.net"/>
-    /// ```
+    /// Unsubscribe: cancel the subscribed addressee; alias-shared
+    /// subscriptions send nothing while another alias remains.
+    #[inline(never)]
     pub async fn unsubscribe(&self, jid: &Jid) -> Result<(), PresenceError> {
-        debug!("presence unsubscribe: unsubscribing from {}", jid.observe());
-        let node = self.build_unsubscription_node(jid);
-        self.client.send_node(node).await?;
-        self.client.untrack_presence_subscription(jid);
+        let _op = self.client.presence_state.ops().lock().await;
+        // Claim the entry atomically: concurrent alias unsubscribes must
+        // leave exactly one caller responsible for the stanzas, not zero.
+        // Every addressee this caller subscribed this generation and no
+        // alias still holds gets its own cancellation.
+        let (targets, claimed_generation) = match self.client.claim_presence_unsubscribe(jid) {
+            Some((targets, generation)) => (targets, Some(generation)),
+            None => {
+                let target = self.client.presence_target(jid, false).await.addressee;
+                if self
+                    .client
+                    .presence_subscription_shared_with_alias(jid, &target)
+                {
+                    return Ok(());
+                }
+                (vec![target], None)
+            }
+        };
+        let mut claim = claimed_generation.map(|generation| {
+            let mut claim = PresenceSendClaim::new(
+                self.client,
+                jid.clone(),
+                targets.clone(),
+                PresenceClaimAction::Restore,
+            );
+            claim.generation = generation;
+            claim
+        });
+        for target in &targets {
+            let node = self.build_unsubscription_node(target);
+            match claim.as_mut() {
+                Some(claim) => {
+                    self.client
+                        .send_presence_claimed(node, claim, target)
+                        .await?
+                }
+                None => self.client.send_node(node).await?,
+            }
+        }
+        if let Some(claim) = claim.as_mut() {
+            self.client.finish_presence_unsubscribe(jid);
+            claim.disarm();
+        }
         Ok(())
     }
 }
@@ -209,108 +319,9 @@ impl<'a> Presence<'a> {
 /// Matched to the noise sender's own job channel (`bounded(8)`): the point of
 /// the window is to give that sender several frames to coalesce, and a window
 /// wider than its queue only blocks on it.
-const RESUBSCRIBE_WINDOW: usize = 8;
+pub(super) const RESUBSCRIBE_WINDOW: usize = 8;
 
 impl Client {
-    fn lock_presence_subscriptions(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashSet<Jid>> {
-        self.presence_subscriptions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-
-    pub(crate) fn track_presence_subscription(&self, jid: Jid) {
-        self.lock_presence_subscriptions().insert(jid);
-    }
-
-    pub(crate) fn untrack_presence_subscription(&self, jid: &Jid) {
-        self.lock_presence_subscriptions().remove(jid);
-    }
-
-    pub(crate) fn is_presence_subscription_tracked(&self, jid: &Jid) -> bool {
-        self.lock_presence_subscriptions().contains(jid)
-    }
-
-    pub(crate) fn tracked_presence_subscriptions(&self) -> Vec<Jid> {
-        self.lock_presence_subscriptions().iter().cloned().collect()
-    }
-
-    /// Re-subscribe to every tracked contact's presence, a window at a time.
-    ///
-    /// Two things make the window the right unit rather than the JID. The
-    /// tcToken lookup is one store read per contact, and the whole window's
-    /// worth collapses into a single backend call. And awaiting each
-    /// `send_node` in turn guarantees the noise sender never has more than one
-    /// job queued, so every stanza became its own transport write — one TLS
-    /// record, one WebSocket frame and one syscall per contact; issuing a
-    /// window at once is what lets the sender coalesce them, exactly as the
-    /// transport-ack worker does.
-    ///
-    /// The window is what bounds it: a client tracking hundreds of contacts
-    /// still has at most [`RESUBSCRIBE_WINDOW`] stanzas in flight, and the
-    /// generation / connection checks run per window, so a reconnect landing
-    /// mid-walk still stops it within one window rather than after the lot.
-    pub(crate) async fn resubscribe_presence_subscriptions(&self, expected_generation: u64) {
-        let subscribed_jids = self.tracked_presence_subscriptions();
-        if subscribed_jids.is_empty() {
-            return;
-        }
-
-        debug!(
-            "Re-subscribing to {} tracked presence subscriptions",
-            subscribed_jids.len()
-        );
-
-        for window in subscribed_jids.chunks(RESUBSCRIBE_WINDOW) {
-            if self
-                .connection_generation
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != expected_generation
-            {
-                debug!("Stopping presence re-subscribe: connection generation changed");
-                return;
-            }
-
-            if !self.is_socket_connected() {
-                debug!("Stopping presence re-subscribe: connection closed");
-                return;
-            }
-
-            // An `unsubscribe` may land at any point in the walk, so the
-            // tracking set is re-read here and again after the lookup — never
-            // taken from the snapshot above, which would let this undo it.
-            let pending: Vec<Jid> = window
-                .iter()
-                .filter(|jid| self.is_presence_subscription_tracked(jid))
-                .cloned()
-                .collect();
-            if pending.is_empty() {
-                continue;
-            }
-
-            let tokens = self.lookup_tc_tokens_for_jids(&pending).await;
-            let sends = pending.iter().zip(tokens).filter_map(|(jid, token)| {
-                // Re-read after the lookup, which awaited. An `unsubscribe`
-                // landing in that window has already sent its own stanza, so
-                // subscribing now would leave the peer subscribed while we no
-                // longer track it.
-                self.is_presence_subscription_tracked(jid).then(|| {
-                    let node = Presence::subscription_node_with_token(jid, token);
-                    async move {
-                        if let Err(err) = self.send_node(node).await {
-                            warn!(
-                                "Failed to re-subscribe to presence for {}: {err:?}",
-                                jid.observe()
-                            );
-                        }
-                    }
-                })
-            });
-            futures::future::join_all(sends).await;
-        }
-    }
-
     /// Access presence operations.
     #[allow(clippy::wrong_self_convention)]
     pub fn presence(&self) -> Presence<'_> {
@@ -324,7 +335,6 @@ impl Client {
     /// never asked for could not be sent.
     pub(crate) async fn send_automatic_available(&self) -> Result<bool, PresenceError> {
         if self.presence_policy() == PresencePolicy::Manual {
-            debug!("Automatic available presence suppressed by the manual policy");
             return Ok(false);
         }
         self.presence().set_available().await?;
@@ -562,8 +572,8 @@ mod tests {
         let client = bot.client();
         let jid = Jid::from_str("1234567890@s.whatsapp.net").expect("valid jid");
 
-        client.track_presence_subscription(jid.clone());
-        client.track_presence_subscription(jid.clone());
+        client.track_presence_subscription(jid.clone(), jid.clone());
+        client.track_presence_subscription(jid.clone(), jid.clone());
 
         let tracked = client.tracked_presence_subscriptions();
         assert_eq!(tracked, vec![jid]);
@@ -586,8 +596,8 @@ mod tests {
         let client = bot.client();
         let jid = Jid::from_str("1234567890@s.whatsapp.net").expect("valid jid");
 
-        client.track_presence_subscription(jid.clone());
-        client.untrack_presence_subscription(&jid);
+        client.track_presence_subscription(jid.clone(), jid.clone());
+        client.claim_presence_unsubscribe(&jid);
 
         assert!(
             client.tracked_presence_subscriptions().is_empty(),
@@ -639,7 +649,7 @@ mod tests {
             let jid: Jid = format!("1904555{i:04}@s.whatsapp.net")
                 .parse()
                 .expect("valid jid");
-            client.track_presence_subscription(jid);
+            client.track_presence_subscription(jid.clone(), jid);
         }
 
         let generation = client.connection_generation.load(Ordering::SeqCst);
@@ -719,7 +729,7 @@ mod tests {
             let jid: Jid = format!("1202555{i:04}@s.whatsapp.net")
                 .parse()
                 .expect("valid jid");
-            client.track_presence_subscription(jid);
+            client.track_presence_subscription(jid.clone(), jid);
         }
         // The set is not modified between this read and the walk's own, and a
         // `HashSet` iterates one state in one order, so this is the order the
@@ -734,7 +744,7 @@ mod tests {
         };
 
         started_rx.recv().await.expect("the first write is gated");
-        client.untrack_presence_subscription(&unsubscribed);
+        client.claim_presence_unsubscribe(&unsubscribed);
         release_tx.send(()).await.expect("gate released");
         resubscribe
             .await
@@ -773,3 +783,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "presence/lid_tests.rs"]
+mod lid_tests;

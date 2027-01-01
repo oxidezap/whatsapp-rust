@@ -1,7 +1,8 @@
 use super::{
-    BatchRecordOutcome, Client, LearnKind, LearningSource, LidPnEntry, LidPnMappingEntry,
-    MappingLearningError, MappingStoreError, MigrationWork, RecordOutcome, RecordReadFailure,
-    mapping_to_entry,
+    BatchRecordOutcome, Client, LearnKind, LearningAdmission, LearningSource, LidPnEntry,
+    LidPnMappingEntry, MappingCardinality, MappingLearningError, MappingLearningMode,
+    MappingStoreError, MigrationPlacement, MigrationWork, RecordOutcome, RecordReadFailure,
+    ScopedLearnError, TokenRepair, mapping_to_entry,
 };
 use crate::lid_pn_cache::{
     LidPnMutationGuard, PersistedPairState, is_historical_mapping, is_stale_source,
@@ -55,7 +56,22 @@ pub(super) fn lid_pn_write_policy(
 }
 
 impl Client {
-    pub(super) async fn record_lid_pn_in_memory_guarded(
+    /// Boxed: the steady-state skip answers before this runs, so the
+    /// allocation lands only on an actual record; one outlined poll
+    /// keeps the record state machine out of its two callers.
+    #[inline(never)]
+    pub(super) fn record_lid_pn_in_memory_guarded<'a>(
+        &'a self,
+        lid: &'a str,
+        phone_number: &'a str,
+        source: LearningSource,
+        kind: LearnKind,
+        guard: &'a LidPnMutationGuard<'a>,
+    ) -> wacore::runtime::BoxFuture<'a, RecordOutcome> {
+        Box::pin(self.record_lid_pn_in_memory_guarded_inner(lid, phone_number, source, kind, guard))
+    }
+
+    async fn record_lid_pn_in_memory_guarded_inner(
         &self,
         lid: &str,
         phone_number: &str,
@@ -99,6 +115,11 @@ impl Client {
             }
         }
         let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
+        if kind == LearnKind::ProvenSender
+            && current_lid.as_deref().is_some_and(|current| current != lid)
+        {
+            return RecordOutcome::NeedsUsync;
+        }
         if !fresh_authority
             && ((current_lid.is_none()
                 && self
@@ -158,9 +179,8 @@ impl Client {
                 PersistedPairState::Persisted => {
                     if self
                         .lid_pn_cache
-                        .get_current_lid_and_persisted(phone_number)
+                        .has_pending_migration_work(phone_number, lid)
                         .await
-                        .is_some_and(|(current, _, pending)| current == lid && pending)
                     {
                         MigrationWork::MigrationOnly
                     } else {
@@ -237,11 +257,23 @@ impl Client {
                     Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
                 };
             let migration_owed = discovery
-                || self
-                    .lid_pn_cache
-                    .get_current_lid_and_persisted(phone_number)
+                || match current_lid.as_deref() {
+                    Some(current) => {
+                        self.lid_pn_cache
+                            .has_pending_migration_work(phone_number, current)
+                            .await
+                    }
+                    None => false,
+                };
+            if !migration_owed
+                && (current_lid.as_deref().is_some_and(|current| current != lid)
+                    || (current_lid.is_none() && !discovery))
+                && let Err(error) = self
+                    .drop_ambiguous_pn_token(phone_number, current_lid.as_deref())
                     .await
-                    .is_some_and(|(_, _, pending)| pending);
+            {
+                return RecordOutcome::Failed(error);
+            }
             let wall_time = self.runtime.wall_time_secs();
             let created_at = if fresh_authority {
                 match self
@@ -290,6 +322,61 @@ impl Client {
             return RecordOutcome::NeedsUsync;
         }
         RecordOutcome::Skipped
+    }
+
+    /// A remap with no migration owed leaves the PN token row's
+    /// provenance ambiguous (former owner's legacy row vs the new
+    /// owner's): delete it rather than let a later hydration mark the
+    /// new pair legacy-pending and reuse the former token. The token
+    /// is refreshable via privacy notification. Boxed: remap-only
+    /// cleanup stays out of the record state machine.
+    #[inline(never)]
+    fn drop_ambiguous_pn_token<'a>(
+        &'a self,
+        phone_number: &'a str,
+        current_lid: Option<&'a str>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), MappingLearningError>> {
+        Box::pin(async move {
+            // Bare-digit key: a same-digit LID of another contact
+            // owns this row; never delete theirs. Cached owner
+            // decides first, tokenless remap never blocks its batch
+            // on storage, stored owner checked only if a row exists.
+            let backend = self.persistence_manager.backend();
+            let cached_owner = self.lid_pn_cache.get_phone_number(phone_number).await;
+            let has_token_row = if cached_owner
+                .as_deref()
+                .is_some_and(|owner| owner != phone_number)
+            {
+                false
+            } else {
+                match backend.get_tc_token(phone_number).await {
+                    Ok(row) => row.is_some(),
+                    Err(error) => return Err(mapping_read_error(error)),
+                }
+            };
+            let digit_owner = match cached_owner {
+                Some(owner) => Some(owner),
+                None if !has_token_row => None,
+                None => match self.digit_lid_owner(phone_number).await {
+                    Ok(owner) => owner,
+                    // Provenance undecidable: fail the learn so it
+                    // retries instead of committing past the row.
+                    Err(error) => return Err(mapping_read_error(error)),
+                },
+            };
+            if has_token_row
+                && digit_owner.is_none_or(|owner| owner == phone_number)
+                && let Err(error) = backend.delete_tc_token(phone_number).await
+            {
+                log::warn!("dropping ambiguous PN tc token on remap failed: {error}");
+            }
+            if let Some(current) = current_lid {
+                self.lid_pn_cache
+                    .set_legacy_token_pending(phone_number, current, false)
+                    .await;
+            }
+            Ok(())
+        })
     }
 
     pub(super) async fn rank_fresh_phone_owner(
@@ -652,6 +739,44 @@ impl Client {
         }
         cache.set_migration_pending(phone, lid, true).await;
         RecordOutcome::Written { entry, work }
+    }
+}
+
+impl Client {
+    /// Learn a pair proven by a privacy-token notification's sender
+    /// LID, durably, without ever replacing a different current LID
+    /// (see [`LearnKind::ProvenSender`]).
+    pub(crate) async fn learn_proven_sender_mapping(
+        &self,
+        lid: &str,
+        phone_number: &str,
+    ) -> Result<(), MappingLearningError> {
+        let client = self
+            .self_weak
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or(MappingLearningError::ClientUnavailable)?;
+        let mode = MappingLearningMode {
+            cardinality: MappingCardinality::Single,
+            migration: MigrationPlacement::Worker(TokenRepair::RepairExisting),
+            admission: LearningAdmission::Normal,
+            hook: crate::client::HookContext::OutsideHook,
+            kind: LearnKind::ProvenSender,
+        };
+        match client
+            .spawn_owned_lid_pn_learning(
+                vec![(lid.to_owned(), phone_number.to_owned())],
+                LearningSource::Other,
+                mode,
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(ScopedLearnError::Learn(error))) => Err(error),
+            Ok(Err(ScopedLearnError::Stale)) | Err(_) => Err(MappingLearningError::WorkerStopped),
+        }
     }
 }
 

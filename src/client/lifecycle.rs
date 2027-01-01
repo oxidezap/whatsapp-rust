@@ -828,7 +828,7 @@ impl Client {
             outbound_flush: Arc::new(crate::flush_scope::FlushScope::new()),
             delivery_receipt_queue: std::sync::OnceLock::new(),
             inbound_queues: std::sync::OnceLock::new(),
-            presence_subscriptions: std::sync::Mutex::new(HashSet::new()),
+            presence_state: Default::default(),
             socket_ready_notifier: event_listener::Event::new(),
             connected_notifier: event_listener::Event::new(),
             authenticated_generation: AtomicU64::new(NO_AUTHENTICATED_GENERATION),

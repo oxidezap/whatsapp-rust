@@ -50,8 +50,52 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
     };
 
     if received_tokens.is_empty() {
-        debug!(target: "Client/TcToken", "privacy_token notification had no trusted_contact tokens");
         return;
+    }
+
+    // Recorded before learning: a newly proven addressee needs a retry
+    // even when the delivered token is older than the stored one.
+    let recorded_targets = from_jid
+        .as_ref()
+        .and_then(|from| client.presence_subscription_targets(from));
+
+    // A delayed notification from a former LID must not overwrite the
+    // live mapping or switch the subscription back. Check before
+    // learning: the learn policy may accept an unseen former pair.
+    let current_lid = match &from_jid {
+        Some(from) if from.server.is_pn_family() => {
+            client.lid_pn_cache.get_current_lid(&from.user).await
+        }
+        _ => None,
+    };
+    let stale_sender = match (&sender_lid_jid, &current_lid) {
+        (Some(lid), Some(current)) => current.as_str() != lid.user.as_str(),
+        _ => false,
+    };
+
+    // The notification proves the PN-to-LID pair; learn it so later
+    // resolution (reconnect included) follows the mapping, and a retired
+    // mapping stops resolving instead of a recorded target resurrecting it.
+    // A conflicting pair whose reverse mapping is already known is a
+    // genuine remap candidate: let the learn policy queue USync
+    // reconciliation. An unseen former pair is never learned.
+    let reverse_known = match (&from_jid, &sender_lid_jid) {
+        (Some(from), Some(lid)) if stale_sender => client
+            .lid_pn_cache
+            .get_phone_number(&lid.user)
+            .await
+            .is_some_and(|owner| owner.as_str() == from.user.as_str()),
+        _ => false,
+    };
+    if (!stale_sender || reverse_known)
+        && let (Some(from), Some(lid)) = (&from_jid, &sender_lid_jid)
+        && from.server.is_pn_family()
+        && lid.server.is_lid_family()
+        && let Err(e) = client
+            .learn_proven_sender_mapping(&lid.user, &from.user)
+            .await
+    {
+        warn!(target: "Client/TcToken", "Failed to learn LID mapping from privacy_token notification: {e}");
     }
 
     let mut token_stored = false;
@@ -77,13 +121,44 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
         }
     }
 
-    // Re-subscribe presence with the updated token.
-    if token_stored && let Some(from) = &from_jid {
+    let addressee_changed = match (&recorded_targets, &sender_lid_jid) {
+        (Some(recorded), Some(lid)) => {
+            !recorded.contains(&wacore_binary::Jid::lid(lid.user.as_str()))
+        }
+        _ => false,
+    };
+
+    // Re-subscribe presence with the updated token, or to the newly
+    // proven addressee when the token itself did not change.
+    // A direct subscription to the sender LID still refreshes: only
+    // the PN caller's subscription is protected from switching back.
+    // The mapping may have moved while learning or storing; recheck
+    // before retrying the PN subscription to the sender LID.
+    let current_lid_after = match &from_jid {
+        Some(from) if from.server.is_pn_family() => {
+            client.lid_pn_cache.get_current_lid(&from.user).await
+        }
+        _ => None,
+    };
+    // The final mapping classifies the sender when known: USync may
+    // have confirmed it while the token stored. Unknown keeps the
+    // conservative initial verdict.
+    let stale_sender = match (&sender_lid_jid, &current_lid_after) {
+        (Some(lid), Some(current)) => current.as_str() != lid.user.as_str(),
+        _ => stale_sender,
+    };
+    let direct_lid_tracked = sender_lid_jid
+        .as_ref()
+        .is_some_and(|lid| client.is_presence_subscription_tracked(lid));
+    if (!stale_sender || direct_lid_tracked)
+        && (token_stored || addressee_changed)
+        && let Some(from) = &from_jid
+    {
         // The notification's PN and the active presence key can be different
         // namespaces. Prefer the tracked LID, retaining legacy PN subscriptions.
         let lid = if let Some(lid) = sender_lid_jid {
             Some(lid)
-        } else if storage_key.is_lid() {
+        } else if storage_key.server.is_lid_family() {
             Some(storage_key.clone())
         } else {
             client
@@ -96,13 +171,10 @@ pub(crate) async fn handle_privacy_token_notification(client: &Arc<Client>, node
             .as_ref()
             .filter(|lid| client.is_presence_subscription_tracked(lid))
             .unwrap_or(from);
-        if let Err(e) = client
+        let _ = client
             .presence()
-            .re_subscribe_when_active(target, &storage_key.user, !storage_key.is_lid())
-            .await
-        {
-            debug!(target: "Client/TcToken", "Failed to re-subscribe presence for {}: {e}", target.observe());
-        }
+            .re_subscribe_when_active(target, &storage_key)
+            .await;
     }
 }
 
@@ -233,7 +305,7 @@ mod tests {
         let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
         let phone = Jid::pn("12025550160");
         let lid = Jid::lid("100000000000260");
-        client.track_presence_subscription(phone.clone());
+        client.track_presence_subscription(phone.clone(), phone.clone());
         let token =
             wacore::types::byte_roles::TcToken::from_vec(b"synthetic-legacy-token".to_vec());
         let timestamp = client.runtime.wall_time_secs();
@@ -289,7 +361,14 @@ mod tests {
             .unwrap();
         let sent = decode_sent_iq(&transport, 0).await;
         assert_eq!(sent.get().tag, "presence");
-        assert_eq!(sent.get().attrs().optional_jid("to"), Some(phone.clone()));
+        // The mapping lands concurrently with the retry, so either addressee
+        // is correct — but the token must be the one stored for that same
+        // contact, never another LID's.
+        let to = sent.get().attrs().optional_jid("to");
+        assert!(
+            to == Some(phone.clone()) || to == Some(lid.clone()),
+            "retry addressed to {to:?}, expected the phone or its LID"
+        );
         assert_eq!(
             sent.get().attrs().optional_string("type").as_deref(),
             Some("subscribe")
@@ -459,7 +538,7 @@ mod tests {
                     )
                     .await;
             }
-            client.track_presence_subscription(lid.clone());
+            client.track_presence_subscription(lid.clone(), lid.clone());
             let token = wacore::types::byte_roles::TcToken::from_vec(
                 b"synthetic-tracked-lid-token".to_vec(),
             );
@@ -513,7 +592,7 @@ mod tests {
         let (client, transport) = create_iq_test_client().await;
         let phone = Jid::pn("12025550161");
         let lid = Jid::lid("100000000000261");
-        client.track_presence_subscription(phone.clone());
+        client.track_presence_subscription(phone.clone(), phone.clone());
         client
             .persistence_manager
             .backend()
@@ -538,7 +617,66 @@ mod tests {
             .build();
         handle_privacy_token_notification(&client, &notification.as_node_ref()).await;
         let sent = decode_sent_iq(&transport, 0).await;
-        assert!(sent.get().get_optional_child("tctoken").is_none());
+        // The notification proved the sender LID, so the retry is addressed
+        // to it even though the subscription was tracked under the phone.
+        assert_eq!(sent.get().attrs().optional_jid("to"), Some(lid.clone()));
+        // Learning the mapping migrated the fresh PN-row token to the
+        // LID row; the retry carries that, never the expired token.
+        assert_eq!(
+            sent.get()
+                .get_optional_child("tctoken")
+                .and_then(|child| child.content_bytes()),
+            Some(&b"synthetic-current-pn"[..])
+        );
+        // The notification proved the pair, so the mapping is learned and
+        // a reconnect resolves the LID from it.
+        let entry = client.get_lid_pn_entry(&phone).await.unwrap().unwrap();
+        assert_eq!(&*entry.lid, &*lid.user);
+        client
+            .resubscribe_presence_subscriptions(
+                client
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .await;
+        let sent = decode_sent_iq(&transport, 1).await;
+        assert_eq!(sent.get().attrs().optional_jid("to"), Some(lid));
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn delayed_former_lid_notification_does_not_switch_subscription() {
+        use crate::test_utils::create_iq_test_client;
+        use wacore_binary::Jid;
+        let (client, transport) = create_iq_test_client().await;
+        let phone = Jid::pn("12025550162");
+        let former = Jid::lid("100000000000262");
+        let current = Jid::lid("100000000000263");
+        client
+            .add_lid_pn_mapping(
+                &current.user,
+                &phone.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        client.track_presence_subscription(phone.clone(), current.clone());
+        let notification = NodeBuilder::new("notification")
+            .attr("type", "privacy_token")
+            .attr("from", phone.to_string())
+            .attr("sender_lid", former.to_string())
+            .children([NodeBuilder::new("tokens")
+                .children([NodeBuilder::new("token")
+                    .attr("type", "trusted_contact")
+                    .attr("t", client.runtime.wall_time_secs().to_string())
+                    .bytes(b"synthetic-former-lid".to_vec())
+                    .build()])
+                .build()])
+            .build();
+        handle_privacy_token_notification(&client, &notification.as_node_ref()).await;
+        assert_eq!(transport.sent_count(), 0);
+        let targets = client.presence_subscription_targets(&phone).unwrap();
+        assert!(targets.contains(&current) && !targets.contains(&former));
         client.signal_shutdown_sync();
     }
 

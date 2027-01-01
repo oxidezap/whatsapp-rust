@@ -1083,7 +1083,7 @@ async fn test_restricted_presence_subscribe_requires_tctoken() -> anyhow::Result
     let denied_waiter = client_b.client.wait_for_sent_node(
         NodeFilter::tag("presence")
             .attr("type", "subscribe")
-            .attr("to", jid_a.to_string()),
+            .attr("to", presence_from_a.to_string()),
     );
     client_b.client.presence().subscribe(&jid_a).await?;
     let denied_node = tokio::time::timeout(tokio::time::Duration::from_secs(10), denied_waiter)
@@ -1126,7 +1126,7 @@ async fn test_restricted_presence_subscribe_requires_tctoken() -> anyhow::Result
     let allowed_waiter = client_b.client.wait_for_sent_node(
         NodeFilter::tag("presence")
             .attr("type", "subscribe")
-            .attr("to", jid_a.to_string()),
+            .attr("to", presence_from_a.to_string()),
     );
     client_a
         .client

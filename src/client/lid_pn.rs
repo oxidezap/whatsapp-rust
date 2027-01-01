@@ -122,17 +122,13 @@ fn mapping_to_entry(m: LidPnMappingEntry) -> LidPnEntry {
 /// Outcome of recording one (lid, phone) pair against current cache state.
 enum RecordOutcome {
     Failed(MappingLearningError),
-    /// Already durable in both directions; nothing to do.
     Skipped,
-    /// Written to (or re-affirmed in) the cache; the caller should persist it.
-    /// `work` preserves the PN→LID migration until the mapping and
-    /// its registry move are both durable.
+    /// Written to cache; caller persists, `work` owed until durable.
     Written {
         entry: LidPnEntry,
         work: MigrationWork,
     },
-    /// An observational source conflicted with a known LID; the phone should be
-    /// re-resolved via a live LID query rather than trusting this pair.
+    /// Observational conflict: re-resolve via live LID query.
     NeedsUsync,
 }
 
@@ -201,10 +197,7 @@ enum MigrationPlacement {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LearningAdmission {
     Normal,
-    /// Resume-only repair of a cached pair: admission is nonblocking and
-    /// the pair must still be current and reciprocal under the mutation
-    /// guard, so a cached alias is never replayed as a new observation
-    /// over a newer mapping.
+    /// Resume-only repair: pair must stay current/reciprocal.
     ResumeOnly,
 }
 
@@ -220,9 +213,7 @@ struct MappingLearningMode {
 }
 
 /// What one owned learn may do with the pair it carries. The
-/// non-fresh kinds revalidate under the mutation guard, so a
-/// captured pair is never replayed over a newer mapping that
-/// landed between selection and admission.
+/// non-fresh kinds revalidate under the mutation guard.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LearnKind {
     /// New observation from the server or a caller.
@@ -233,6 +224,11 @@ enum LearnKind {
     /// Adoption of a durable pair a verdict selected: the durable
     /// row must still name it and still outrank the cache.
     AdoptDurable,
+    /// Pair proven by a privacy-token notification's sender LID:
+    /// never overwrites a different current LID, checked under the
+    /// mutation guard so a mapping committed after the caller's
+    /// stale check cannot be replaced by a former LID.
+    ProvenSender,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -756,10 +752,8 @@ impl Client {
         }
     }
 
-    /// Clear migration-pending marks for flagged entries whose
-    /// migration completed. Callers pass only completed work:
-    /// skipped, interrupted, or failed migration stays pending so
-    /// a later send or re-learn resumes it.
+    /// Clear pending marks for completed migrations only: skipped,
+    /// interrupted, or failed work stays pending for a later resume.
     async fn clear_migration_pending(&self, entries: &[LidPnEntry], completed: &[bool]) {
         if !completed.contains(&true) {
             return;
@@ -771,13 +765,15 @@ impl Client {
                 self.lid_pn_cache
                     .set_migration_pending(&entry.phone_number, &entry.lid, false)
                     .await;
+                self.lid_pn_cache
+                    .set_legacy_token_pending(&entry.phone_number, &entry.lid, false)
+                    .await;
             }
         }
     }
 
-    /// Record one pair in the in-memory cache under [`learning_policy::lid_pn_write_policy`].
-    /// Does not persist — the caller drives persistence/migration from the
-    /// returned [`RecordOutcome`].
+    /// Record one pair in cache under [`learning_policy::lid_pn_write_policy`];
+    /// the caller drives persistence/migration from the [`RecordOutcome`].
     async fn record_lid_pn_in_memory(
         &self,
         lid: &str,
@@ -906,13 +902,10 @@ impl Client {
     /// Admission for one owned learn: mutation guard first, then —
     /// when scoped — device ownership under it, revalidating the
     /// scope with both held before any record or persist effect.
-    /// Paired-identity commands serialize on device ownership, so it
-    /// is held across record+persist. Follow the usync pattern:
-    /// try-lock ownership under the mapping guard, and on busy
-    /// release the mapping guard, touch-wait ownership holding
-    /// nothing, then re-admit and revalidate. `None` is resume-only
-    /// admission finding the locks busy: the pair stays pending for
-    /// a later send instead of queueing.
+    /// Follow the usync pattern: try-lock ownership under the
+    /// mapping guard, and on busy release it, touch-wait ownership
+    /// holding nothing, then re-admit. `None` is resume-only
+    /// admission finding the locks busy.
     #[inline(never)]
     async fn admit_owned_learning(
         &self,
@@ -960,6 +953,7 @@ impl Client {
         Ok(Some((guard, ownership)))
     }
 
+    #[inline(never)]
     async fn learn_lid_pn_mappings_owned_inner(
         &self,
         mappings: Vec<(String, String)>,
@@ -1139,12 +1133,9 @@ impl Client {
         drop(publication);
         let mut token_complete = vec![true; storage.len()];
         if let Some(scope) = &scope {
-            // Complete admitted pairs' token repair inside the ownership
-            // reservation: paired identity cannot change under it, so a
-            // retirement during persistence cannot strand the token on
-            // the PN key for the next connection to miss. Storage rows
-            // cover newly written pairs and token_repairs the already
-            // persisted ones, disjoint by construction.
+            // Token repair inside the ownership reservation, so
+            // retirement cannot strand it on the PN key; storage rows
+            // and token_repairs are disjoint.
             for (index, entry) in storage.iter().enumerate() {
                 if migration_work[index] == MigrationWork::ReverseOnly {
                     continue;
@@ -1154,8 +1145,14 @@ impl Client {
                     .await;
             }
             for (phone, lid) in &token_repairs {
-                self.migrate_tc_token_guarded(phone, lid, Some(scope), &guard)
-                    .await;
+                if self
+                    .migrate_tc_token_guarded(phone, lid, Some(scope), &guard)
+                    .await
+                {
+                    self.lid_pn_cache
+                        .set_legacy_token_pending(phone, lid, false)
+                        .await;
+                }
             }
         }
         // Release ownership and mapping before acquiring registry or
@@ -1163,17 +1160,10 @@ impl Client {
         drop(ownership);
         drop(guard);
         if matches!(mode.migration, MigrationPlacement::Worker(_)) {
-            // Delayed migrations run after admission and after the
-            // mapping guard is dropped. A scoped learn whose account or
-            // connection moved in the meantime keeps its admitted write
-            // but must not migrate sessions or registry records under
-            // the successor scope.
-            // Migration-pending is cleared only for work that
-            // completed. A retired scope, a transient registry or
-            // Signal failure, or a failed token move leaves the
-            // pair pending — visible to the next send immediately,
-            // without waiting for this worker to return — while
-            // the mapping's durability marker stays untouched.
+            // Delayed migrations run after admission, guard dropped;
+            // a moved scope keeps its write, migrates nothing. Pending
+            // clears only for completed work; failure leaves it
+            // visible to the next send, durability marker untouched.
             let completed = if self.cold_lid_scope_valid(scope.as_ref()) {
                 self.migrate_lid_pn_batch(
                     storage.clone(),
@@ -1189,7 +1179,11 @@ impl Client {
             // Only unscoped late repairs remain for this loop.
             if scope.is_none() {
                 for (phone, lid) in token_repairs {
-                    self.migrate_tc_token_on_lid_discovery(&phone, &lid).await;
+                    if self.migrate_tc_token_on_lid_discovery(&phone, &lid).await {
+                        self.lid_pn_cache
+                            .set_legacy_token_pending(&phone, &lid, false)
+                            .await;
+                    }
                 }
             }
             let completed: Vec<bool> = completed
@@ -1283,16 +1277,22 @@ impl Client {
         Ok(storage)
     }
 
-    /// Registry, Signal-session and token migrations after releasing mapping.
-    /// They use registry/session guards without acquiring the processing permit.
-    /// Split from
-    /// the persist so callers on the message pipeline can await durability but
-    /// defer this part — each new mapping walks up to MIGRATION_DEVICE_RANGE
-    /// per-address locks, which must not stall the global processing permit.
-    /// Returns per-entry completion: registry, Signal, and (for
-    /// unscoped batches) token migration all finished or had
-    /// nothing to do. Incomplete entries stay migration-pending.
-    async fn migrate_lid_pn_batch(
+    /// Registry/Signal/token migrations after releasing mapping,
+    /// split from persist so pipeline callers can defer the
+    /// per-address lock walks. Per-entry completion returned;
+    /// incomplete entries stay migration-pending.
+    #[inline(never)]
+    fn migrate_lid_pn_batch<'a>(
+        &'a self,
+        storage: Vec<LidPnMappingEntry>,
+        migration_work: Vec<MigrationWork>,
+        hook: crate::client::HookContext,
+        scope: Option<&'a crate::send::ColdLidScope>,
+    ) -> wacore::runtime::BoxFuture<'a, Vec<bool>> {
+        Box::pin(self.migrate_lid_pn_batch_inner(storage, migration_work, hook, scope))
+    }
+
+    async fn migrate_lid_pn_batch_inner(
         &self,
         storage: Vec<LidPnMappingEntry>,
         migration_work: Vec<MigrationWork>,
@@ -1338,30 +1338,17 @@ impl Client {
         completed
     }
 
-    /// Move a received tc token from the PN key to the LID key.
-    ///
-    /// `resolve_tc_token_key` answers with the LID as soon as a mapping exists,
-    /// so a token filed while the peer was still PN-only becomes unreachable
-    /// the moment that mapping lands — the send path then behaves as if the
-    /// token had never arrived. The registry and Signal sessions were already
-    /// migrated here; the token was the one piece keyed the same way that was
-    /// left behind.
-    ///
-    /// Carry the original sender timestamp too, preserving the issuance bucket.
-    /// A sender-only placeholder must never overwrite received token bytes.
+    /// Move a received tc token PN key -> LID key (else unreachable
+    /// once mapping lands), carrying sender timestamp; a sender-only
+    /// placeholder must never overwrite received bytes.
     async fn migrate_tc_token_on_lid_discovery(&self, pn: &str, lid: &str) -> bool {
         let guard = self.lid_pn_cache.lock_mutation().await;
         self.migrate_tc_token_guarded(pn, lid, None, &guard).await
     }
 
-    /// Token move under an already-held mapping guard. The cold route
-    /// calls this inline under device ownership, where admission plus
-    /// ownership serialization is the protection and a retirement
-    /// during persistence must not strand the admitted pair's token.
-    /// The sender-timestamp touch completes with the token bytes as
-    /// part of that admitted pair. Scope is still checked, together
-    /// with a full re-read, before the PN delete.
-    /// Whether the token move completed or had nothing to do.
+    /// Token move under held mapping guard (cold route: inline under
+    /// device ownership). Scope rechecked before PN delete. Returns
+    /// whether the move completed or had nothing to do.
     async fn migrate_tc_token_guarded(
         &self,
         pn: &str,
@@ -1377,6 +1364,14 @@ impl Client {
             return true;
         }
         let backend = self.persistence_manager.backend();
+        match self.digit_lid_owner(pn).await {
+            Ok(Some(owner)) if owner != pn => return true,
+            Ok(_) => {}
+            Err(error) => {
+                warn!("tc token migration: digit-LID check failed: {error}");
+                return false;
+            }
+        }
         let entry = match backend.get_tc_token(pn).await {
             Ok(Some(entry)) => entry,
             Ok(None) => return true,
@@ -1386,8 +1381,7 @@ impl Client {
             }
         };
 
-        // Newer-wins in the store, so a token already filed under the LID by a
-        // later arrival is not regressed by the older PN-keyed one.
+        // Newer-wins in the store: a later LID-keyed arrival is not regressed.
         if !entry.token.is_empty()
             && let Err(e) = backend
                 .store_received_tc_token(lid, &entry.token, entry.token_timestamp)
@@ -1404,13 +1398,10 @@ impl Client {
             warn!("tc token migration: writing LID sender timestamp failed: {e}");
             return false;
         }
-        // Only after the write succeeded: a failure here leaves a stale but
-        // unreachable row, while deleting first could lose the token outright.
-        // Final read, then recheck scope and full token identity right
-        // before the delete: a replacement filed while the writes above
-        // were in flight (including sender-timestamp-only changes) must
-        // survive. This is not a storage CAS, so it only narrows the
-        // window to writes landing after this read.
+        // Delete only after the write succeeded. Final read, then recheck
+        // scope and full token identity: a replacement filed while the
+        // writes were in flight must survive. Not a storage CAS; this
+        // only narrows the window to writes landing after this read.
         match backend.get_tc_token(pn).await {
             Ok(Some(current))
                 if current.token == entry.token

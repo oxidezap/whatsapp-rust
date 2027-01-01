@@ -1,13 +1,16 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-pub(super) fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
-    let prefix = b"pending:";
+pub(super) fn pending_marker_key<'a>(
+    prefix: &str,
+    phone: &str,
+    buf: &'a mut [u8; 40],
+) -> Cow<'a, str> {
     let total = prefix.len() + phone.len();
     if total > buf.len() {
-        return Cow::Owned(format!("pending:{phone}"));
+        return Cow::Owned(format!("{prefix}{phone}"));
     }
-    buf[..prefix.len()].copy_from_slice(prefix);
+    buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
     buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
     Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
 }
@@ -141,5 +144,115 @@ impl<'de> Deserialize<'de> for CachedMapping {
         } else {
             Self::Current(data)
         })
+    }
+}
+
+impl LidPnCache {
+    /// Mark whether `phone -> lid`'s discovery migration is still
+    /// pending. No-op when the cached pair has moved on.
+    pub(crate) async fn set_migration_pending(&self, phone: &str, lid: &str, pending: bool) {
+        self.set_pending_marker("pending:", FLAG_MIGRATION_PENDING, phone, lid, pending)
+            .await;
+    }
+
+    /// Mark whether a legacy PN-row tcToken may still belong to
+    /// `phone -> lid`.
+    pub(crate) async fn set_legacy_token_pending(&self, phone: &str, lid: &str, pending: bool) {
+        self.set_pending_marker(
+            "legacy-token:",
+            FLAG_LEGACY_TOKEN_PENDING,
+            phone,
+            lid,
+            pending,
+        )
+        .await;
+    }
+
+    pub(super) async fn set_pending_marker(
+        &self,
+        prefix: &str,
+        flag: u8,
+        phone: &str,
+        lid: &str,
+        pending: bool,
+    ) {
+        if let Some(entry) = self.pn_to_entry.get(phone).await
+            && &*entry.lid == lid
+        {
+            entry.set_flag(flag, pending);
+        }
+        // Mirror into process-local state when a separate marker
+        // cache exists: with a custom store each read decodes a
+        // fresh entry whose flag is cleared, so the entry flag
+        // alone would forget unfinished migration. The marker
+        // rides the persisted-marker cache under a prefixed key
+        // (phone numbers are digits, so it cannot collide).
+        if let Some(cache) = &self.persisted {
+            let mut buf = [0; 40];
+            let key = pending_marker_key(prefix, phone, &mut buf);
+            if pending {
+                cache
+                    .insert(
+                        Arc::from(key.as_ref()),
+                        PersistedValue {
+                            lid: Arc::from(lid),
+                            state: PersistedPairState::RegistryPending,
+                        },
+                    )
+                    .await;
+            } else if cache
+                .get(&*key)
+                .await
+                .is_some_and(|stored| stored.lid.as_ref() == lid)
+            {
+                cache.invalidate(&*key).await;
+            }
+        }
+    }
+
+    pub(super) async fn pending_marker(&self, prefix: &str, phone: &str, lid: &str) -> bool {
+        match &self.persisted {
+            Some(cache) => {
+                let mut buf = [0; 40];
+                let key = pending_marker_key(prefix, phone, &mut buf);
+                cache
+                    .get(key.as_ref())
+                    .await
+                    .is_some_and(|stored| stored.lid.as_ref() == lid)
+            }
+            None => false,
+        }
+    }
+
+    pub(super) async fn migration_pending_marker(&self, phone: &str, lid: &str) -> bool {
+        self.pending_marker("pending:", phone, lid).await
+    }
+
+    pub(super) async fn legacy_token_pending_marker(&self, phone: &str, lid: &str) -> bool {
+        self.pending_marker("legacy-token:", phone, lid).await
+    }
+
+    /// Owed registry/discovery work for this pair.
+    #[inline(never)]
+    pub(crate) async fn has_pending_migration_work(&self, phone: &str, lid: &str) -> bool {
+        self.has_pending_discovery_migration(phone, lid).await
+            || self.persisted_pair_state(phone, lid).await == PersistedPairState::RegistryPending
+    }
+
+    pub(crate) async fn has_pending_discovery_migration(&self, phone: &str, lid: &str) -> bool {
+        self.pn_to_entry
+            .get(phone)
+            .await
+            .is_some_and(|entry| &*entry.lid == lid && entry.is_migration_pending())
+            || self.migration_pending_marker(phone, lid).await
+    }
+
+    /// Whether a legacy PN-row tcToken may still belong to this
+    /// pair; discovery-migration pending implies it.
+    pub(crate) async fn has_pending_legacy_token(&self, phone: &str, lid: &str) -> bool {
+        self.pn_to_entry.get(phone).await.is_some_and(|entry| {
+            &*entry.lid == lid && (entry.is_legacy_token_pending() || entry.is_migration_pending())
+        }) || self.legacy_token_pending_marker(phone, lid).await
+            || self.migration_pending_marker(phone, lid).await
     }
 }

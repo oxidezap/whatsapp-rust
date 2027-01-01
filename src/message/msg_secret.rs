@@ -206,10 +206,8 @@ impl Client {
         }
     }
 
-    /// Build one retention entry, applying the policy gates and computing the
-    /// per-row deadline. Returns `None` when the policy skips this write (not
-    /// persisting, or `BotOnly` and the class isn't `Bot`) or the secret isn't
-    /// 32 bytes. Pure (no I/O) so callers can batch several aliases atomically.
+    /// Build one retention entry (policy gates + deadline); `None`
+    /// when skipped or secret is not 32 bytes. Pure, batchable.
     fn build_msg_secret_entry(
         &self,
         chat: &Jid,
@@ -247,9 +245,7 @@ impl Client {
         ))
     }
 
-    /// Queue a batch of secret aliases on the write-behind buffer: immediately
-    /// visible to lookups, durably written off the receive lane in one batched
-    /// upsert (a multi-alias capture still lands in a single batch).
+    /// Queue secret aliases write-behind: visible now, one upsert.
     async fn persist_msg_secret_entries(
         &self,
         entries: Vec<wacore::store::traits::MsgSecretEntry>,
@@ -307,9 +303,7 @@ impl Client {
         true
     }
 
-    /// Outlined: the own-identity snapshot and verdict setup belong to
-    /// the rare secret-edit candidate, not the materialization frame
-    /// every secret envelope carries.
+    /// Outlined: rare secret-edit setup, not every envelope's frame.
     #[inline(never)]
     fn secret_edit_validated(
         &self,
@@ -1103,29 +1097,34 @@ impl Client {
         }
     }
 
-    /// Second-chance lookup with the alternate identity family. Mirrors
-    /// `WAWebLidMigrationUtils.getAlternateMsgKey`: swap PN ↔ LID via the
-    /// `lid_pn_mapping` store and retry. Returns `Ok(None)` when no mapping
-    /// is known or the alternate row is absent — the caller treats that as
-    /// a terminal miss.
+    /// Alternate-identity lookup (`getAlternateMsgKey`): swap PN/LID
+    /// via the mapping store; `Ok(None)` is a terminal miss.
     async fn alternate_msg_secret_jid(
         &self,
         primary_sender: &Jid,
     ) -> Result<Option<Jid>, crate::store::error::StoreError> {
-        // Cache-aside, like every other LID<->PN question the client asks:
-        // the mapping cache is warmed from the whole table at startup and
-        // never expires, so this went to SQLite — on the write queue, twice
-        // per secret-encrypted message — for an answer already in memory.
+        // Cache-aside: warmed at startup, never expires; no SQLite
+        // write-queue round trips per secret-encrypted message.
         let is_lid = match primary_sender.server {
             wacore_binary::Server::Lid => true,
             wacore_binary::Server::Pn => false,
             _ => return Ok(None),
         };
-        let InboundWork { work, poll } = self.secret_alias_entry(&primary_sender.user, is_lid);
-        let mut work = std::pin::pin!(work);
-        let entry = std::future::poll_fn(move |cx| poll(work.as_mut(), cx))
+        let entry = match self
+            .lid_pn_cache
+            .get_entry(&primary_sender.user, is_lid)
             .await
-            .map_err(|e| crate::store::error::StoreError::Database(e.into()))?;
+        {
+            Some(entry) => Some(entry),
+            None => {
+                let InboundWork { work, poll } =
+                    self.secret_alias_entry(&primary_sender.user, is_lid);
+                let mut work = std::pin::pin!(work);
+                std::future::poll_fn(move |cx| poll(work.as_mut(), cx))
+                    .await
+                    .map_err(|e| crate::store::error::StoreError::Database(e.into()))?
+            }
+        };
         Ok(entry.map(|entry| {
             if is_lid {
                 Jid::new(&*entry.phone_number, wacore_binary::Server::Pn)

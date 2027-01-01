@@ -513,7 +513,36 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn get_lid_pn_entry_by_user(
+    /// Phone owning the LID spelled by `phone`'s digits, cached or
+    /// stored: bare-digit tcToken rows belong to that contact.
+    #[inline(never)]
+    pub(crate) async fn digit_lid_owner(&self, phone: &str) -> StoreResult<Option<String>> {
+        if let Some(owner) = self.lid_pn_cache.get_phone_number(phone).await {
+            return Ok(Some(owner));
+        }
+        Ok(self
+            .persistence_manager
+            .backend()
+            .get_lid_mapping(phone)
+            .await?
+            .map(|row| row.phone_number))
+    }
+
+    /// Boxed: hydration is awaited from dozens of callers; one
+    /// outlined poll keeps its state machine out of each of them.
+    /// Hot paths that must not allocate on a cache hit check
+    /// `lid_pn_cache.get_entry` first (secret-envelope alias lookup).
+    #[inline(never)]
+    pub(crate) fn get_lid_pn_entry_by_user<'a>(
+        &'a self,
+        user: &'a str,
+        is_lid: bool,
+    ) -> wacore::runtime::BoxFuture<'a, wacore::store::error::Result<Option<LidPnEntry>>> {
+        Box::pin(self.get_lid_pn_entry_by_user_inner(user, is_lid))
+    }
+
+    #[inline(never)]
+    async fn get_lid_pn_entry_by_user_inner(
         &self,
         user: &str,
         is_lid: bool,
@@ -521,7 +550,6 @@ impl Client {
         if let Some(entry) = self.lid_pn_cache.get_entry(user, is_lid).await {
             return Ok(Some(entry));
         }
-
         let backend = self.persistence_manager.backend();
         let mapping = if is_lid {
             backend.get_lid_mapping(user).await?
@@ -598,15 +626,26 @@ impl Client {
         if owner {
             mapping.created_at = mapping.updated_at;
         }
+        let historical = crate::lid_pn_cache::is_historical_mapping(&mapping);
         let entry = mapping_to_entry(mapping);
         if owner {
             self.lid_pn_cache.restore_guarded(&entry, &guard).await;
+            // A hydrated pair may still have its tcToken on the legacy
+            // PN row; mark only that, not the full discovery migration:
+            // a read must not make a later remap inherit moving the
+            // phone's device/session records. Historical aliases defer
+            // until a live confirmation, as in record_durable_adoption.
+            if !historical {
+                self.lid_pn_cache
+                    .set_legacy_token_pending(&entry.phone_number, &entry.lid, true)
+                    .await;
+            }
         } else {
             self.lid_pn_cache
                 .restore_reverse_guarded(&entry, &guard)
                 .await;
         }
-        // Hydration leaves migration pending and preserves a newer PN winner.
+        // Hydration preserves a newer PN winner.
         let current = self.lid_pn_cache.get_entry(user, is_lid).await;
         Ok(Some(current.unwrap_or(entry)))
     }
