@@ -202,7 +202,13 @@ mod tests {
         let cases = [
             Vec::new(),
             b"OggS.....".to_vec(),
-            [ftyp.clone(), atom(b"mdat", 0), atom(b"moov", 8), mdat.clone()].concat(),
+            [
+                ftyp.clone(),
+                atom(b"mdat", 0),
+                atom(b"moov", 8),
+                mdat.clone(),
+            ]
+            .concat(),
             [
                 ftyp.clone(),
                 extended_atom(b"mdat", 0),
@@ -233,7 +239,13 @@ mod tests {
         let omit = [
             [atom(b"free", 4), ftyp.clone(), mdat.clone(), moov.clone()].concat(),
             [atom(b"wide", 0), mdat.clone(), moov.clone()].concat(),
-            [atom(b"skip", 4), atom(b"pnot", 4), mdat.clone(), moov.clone()].concat(),
+            [
+                atom(b"skip", 4),
+                atom(b"pnot", 4),
+                mdat.clone(),
+                moov.clone(),
+            ]
+            .concat(),
             // Legacy files may carry no `ftyp` at all.
             [mdat.clone(), moov.clone()].concat(),
             [ftyp.clone(), atom(b"moov", 0), mdat.clone(), moov.clone()].concat(),
