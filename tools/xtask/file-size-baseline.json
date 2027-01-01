@@ -248,7 +248,6 @@
     "wacore/src/store/traits.rs": 2978,
     "wacore/src/types/events.rs": 6049,
     "wacore/src/types/message.rs": 1326,
-    "wacore/src/upload.rs": 1348,
     "wacore/src/voip/driver.rs": 5424,
     "wacore/src/voip/engine.rs": 15810,
     "wacore/src/voip/fec.rs": 1383,
