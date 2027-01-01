@@ -203,6 +203,12 @@ impl MediaEncryptor {
         })
     }
 
+    /// Stop accumulating the streaming sidecar; the ciphertext, hashes and
+    /// MAC are unaffected.
+    fn discard_sidecar(&mut self) {
+        self.sidecar = None;
+    }
+
     /// Feed plaintext, append encrypted blocks to `out`.
     pub fn update(&mut self, plaintext: &[u8], out: &mut Vec<u8>) {
         self.feed(plaintext, out, &mut keep_in_place)
@@ -652,15 +658,22 @@ pub fn encrypt_media_streaming_with_key<R: Read, W: Write>(
         if n == 0 {
             break;
         }
+        let mut decision = None;
         if let Some(layout) = &mut layout {
             layout.feed(&buf[..n]);
+            if layout.decided() {
+                decision = Some(layout.automatic_sidecar());
+            }
+        }
+        if let Some(automatic_sidecar) = decision {
+            layout = None;
+            if !automatic_sidecar {
+                enc.discard_sidecar();
+            }
         }
         enc.update_to_writer(&buf[..n], &mut writer)?;
     }
-    let mut info = enc.finalize_to_writer(&mut writer)?;
-    if layout.is_some_and(|layout| !layout.automatic_sidecar()) {
-        info.streaming_sidecar = None;
-    }
+    let info = enc.finalize_to_writer(&mut writer)?;
     writer.flush()?;
     Ok(info)
 }

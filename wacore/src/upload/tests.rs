@@ -592,3 +592,22 @@ fn sidecar_override_forces_and_inhibits() {
     .unwrap();
     assert!(inhibited.streaming_sidecar.is_none());
 }
+
+#[test]
+fn discarding_sidecar_mid_stream_keeps_ciphertext() {
+    let key = MediaKey::from_bytes([9u8; 32]);
+    let plaintext = payload(70_000, 5);
+
+    let mut enc = MediaEncryptor::with_key_and_sidecar(key, MediaType::Video, true).unwrap();
+    let mut out = Vec::new();
+    enc.update(&plaintext[..1000], &mut out);
+    enc.discard_sidecar();
+    enc.update(&plaintext[1000..], &mut out);
+    let info = enc.finalize(&mut out).unwrap();
+    assert!(info.streaming_sidecar.is_none());
+
+    let expected =
+        encrypt_media_with_key_and_sidecar(&plaintext, MediaType::Video, Some(&key), Some(false))
+            .unwrap();
+    assert_eq!(out, expected.data_to_upload);
+}

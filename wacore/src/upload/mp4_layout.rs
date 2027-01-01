@@ -32,6 +32,10 @@ impl Mp4Layout {
         !self.data_before_index
     }
 
+    pub(super) fn decided(&self) -> bool {
+        self.phase == Phase::Done
+    }
+
     pub(super) fn feed(&mut self, mut data: &[u8]) {
         while self.phase != Phase::Done && !data.is_empty() {
             if self.skip > 0 {
@@ -42,12 +46,9 @@ impl Mp4Layout {
                 data = &data[n..];
                 continue;
             }
-            let size32 = u32::from_be_bytes(self.header[..4].try_into().unwrap_or([0; 4]));
-            let needed = if self.filled >= 8 && size32 == 1 {
-                16
-            } else {
-                8
-            };
+            // `filled` past 8 means an extended-size header is in flight;
+            // the size is only read once this box's bytes are buffered.
+            let needed = if self.filled < 8 { 8 } else { 16 };
             let n = (needed - self.filled).min(data.len());
             self.header[self.filled..self.filled + n].copy_from_slice(&data[..n]);
             self.filled += n;
@@ -55,6 +56,7 @@ impl Mp4Layout {
             if self.filled < needed {
                 break;
             }
+            let size32 = u32::from_be_bytes(self.header[..4].try_into().unwrap_or([0; 4]));
             if size32 == 1 && self.filled < 16 {
                 continue;
             }
