@@ -405,6 +405,7 @@ pub enum EventKind {
     UsernameSet,
     UsernameDelete,
     OwnUsernameUpdate,
+    LidPnMappingsStored,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -2256,6 +2257,10 @@ pub enum Event {
     /// another device (`AccountSyncUsernameNotification`). The raw
     /// [`Event::MexNotification`] is also delivered.
     OwnUsernameUpdate(OwnUsernameUpdate),
+
+    /// LID-PN pairs whose durable ownership changed, sent once per batch.
+    /// Opt-in through the client's mapping events lease.
+    LidPnMappingsStored(LidPnMappingsStored),
 }
 
 /// A linked WhatsApp Business agent.
@@ -2593,6 +2598,7 @@ impl Event {
             Event::UsernameSet(_) => EventKind::UsernameSet,
             Event::UsernameDelete(_) => EventKind::UsernameDelete,
             Event::OwnUsernameUpdate(_) => EventKind::OwnUsernameUpdate,
+            Event::LidPnMappingsStored(_) => EventKind::LidPnMappingsStored,
         }
     }
 
@@ -3805,6 +3811,36 @@ pub struct ContactUpdated {
     pub timestamp: Timestamp,
 }
 
+/// Payload for [`Event::LidPnMappingsStored`].
+///
+/// Contains only current pairs that are new or whose stored owner changed.
+/// Rewriting an unchanged pair does not emit an event.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct LidPnMappingsStored {
+    /// Changed pairs, read after the storage write acknowledged the batch.
+    pub mappings: Vec<StoredLidPnMapping>,
+}
+
+/// One durable LID and phone number pair reported by [`LidPnMappingsStored`].
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct StoredLidPnMapping {
+    /// The LID.
+    pub lid: Jid,
+    /// The phone number now associated with the LID.
+    pub phone: Jid,
+    /// Source that taught the client this mapping, as stored (for example
+    /// `usync`, `migration_sync_latest` or `other`).
+    pub learning_source: String,
+    /// Previous LID stored for this phone number, when it was different.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_lid: Option<Jid>,
+    /// Previous phone number stored for this LID, when it was different.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_phone: Option<Jid>,
+}
+
 /// A contact changed their phone number.
 ///
 /// Emitted from `<notification type="contacts"><modify old="..." new="..."
@@ -4555,12 +4591,13 @@ mod tests {
         assert_eq!(EventKind::UsernameSet as u8, 88);
         assert_eq!(EventKind::UsernameDelete as u8, 89);
         assert_eq!(EventKind::OwnUsernameUpdate as u8, 90);
+        assert_eq!(EventKind::LidPnMappingsStored as u8, 91);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 91);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::OwnUsernameUpdate));
+        assert_eq!(EventKind::ALL.len(), 92);
+        assert_eq!(EventKind::ALL.last(), Some(&EventKind::LidPnMappingsStored));
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);

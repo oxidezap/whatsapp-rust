@@ -94,7 +94,8 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | ChatAssignmentUpdate
         | UsernameSet
         | UsernameDelete
-        | OwnUsernameUpdate => Some(false),
+        | OwnUsernameUpdate
+        | LidPnMappingsStored => Some(false),
         _ => None,
     }
 }

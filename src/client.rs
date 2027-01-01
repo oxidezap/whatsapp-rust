@@ -39,7 +39,7 @@ pub mod interceptor;
 mod iq_ops;
 mod lid_pn;
 pub(crate) use lid_pn::{DurablePhoneMatch, GuardedBatch, PairVerdict, ScopedLearnError};
-pub use lid_pn::{MappingLearningError, MappingStoreError};
+pub use lid_pn::{LidPnMappingEventsLease, MappingLearningError, MappingStoreError};
 mod lifecycle;
 pub(crate) mod member_index;
 mod messaging;
@@ -2932,6 +2932,8 @@ pub struct Client {
     /// consumer that only watches failures does not turn on payload cloning,
     /// and one that only watches successes pays nothing on the failure paths.
     enc_decrypt_failed_forwarding: AtomicUsize,
+    /// Number of consumers requesting durable LID-PN mapping events.
+    pub(crate) lid_pn_mapping_events: AtomicUsize,
 
     /// Gate and publisher for `Event::SentFrame`. Behind an `Arc` because the
     /// noise sender task reads it; see

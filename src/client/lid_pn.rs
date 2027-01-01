@@ -21,7 +21,9 @@ use super::Client;
 use crate::lid_pn_cache::{LearningSource, LidPnEntry, is_stale_source};
 
 mod cache_lookup;
+mod events;
 pub(crate) use cache_lookup::DurablePhoneMatch;
+pub use events::LidPnMappingEventsLease;
 mod learning_policy;
 #[cfg(test)]
 use learning_policy::lid_pn_write_policy;
@@ -676,16 +678,21 @@ impl Client {
         }
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
+        let mut notification = None;
         let storage = self
             .persist_lid_pn_batch_guarded(
                 entries.clone(),
                 &migration_work,
                 MappingCardinality::Batch,
                 None,
+                &mut notification,
                 guard,
             )
             .await?;
         drop(publication);
+        if let Some(event) = notification {
+            self.core.event_bus.dispatch(event);
+        }
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
@@ -1121,16 +1128,21 @@ impl Client {
             let _ = recorded.send(());
         }
         // Pending migration survives a failed persist.
+        let mut notification = None;
         let storage = self
             .persist_lid_pn_batch_guarded(
                 entries.clone(),
                 &migration_work,
                 mode.cardinality,
                 adopted_at,
+                &mut notification,
                 &guard,
             )
             .await?;
         drop(publication);
+        if let Some(event) = notification {
+            self.core.event_bus.dispatch(event);
+        }
         let mut token_complete = vec![true; storage.len()];
         if let Some(scope) = &scope {
             // Token repair inside the ownership reservation, so
@@ -1215,6 +1227,7 @@ impl Client {
         migration_work: &[MigrationWork],
         cardinality: MappingCardinality,
         adopted_at: Option<i64>,
+        notification: &mut Option<wacore::types::events::Event>,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
         // The storage row copies `lid`/`phone_number` into `String`s because
@@ -1252,6 +1265,11 @@ impl Client {
             return Ok(storage);
         }
         let backend = self.persistence_manager.backend();
+        let before = if self.mapping_notification_enabled() {
+            Box::pin(events::capture(self, &writes)).await
+        } else {
+            None
+        };
         if cardinality == MappingCardinality::Single {
             if writes.len() != 1 {
                 return Err(MappingLearningError::InvalidSingleBatch);
@@ -1273,6 +1291,9 @@ impl Client {
             self.lid_pn_cache
                 .mark_persisted(&entry.phone_number, &entry.lid)
                 .await;
+        }
+        if let Some(before) = before {
+            *notification = Box::pin(before.changed_event(self, &writes)).await;
         }
         Ok(storage)
     }
@@ -6646,3 +6667,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "lid_pn/events_tests.rs"]
+mod events_tests;
