@@ -6522,7 +6522,7 @@ impl Client {
                         if list.error.is_some() {
                             return None;
                         }
-                        let mutations = std::mem::take(mutations);
+                        let mutations = std::mem::take(mutations).into_mutations();
                         let total = mutations.len();
                         let full_sync = replaying_snapshot.contains(list.name);
                         Some(PendingAppStateDispatch {
@@ -7118,7 +7118,7 @@ impl Client {
             }
 
             let dispatched = Box::pin(self.dispatch_collection_mutations(
-                mutations,
+                mutations.into_mutations(),
                 name,
                 new_state.version,
                 AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(full_sync)),
@@ -7821,7 +7821,7 @@ impl Client {
                     // the operation is released below. Event provenance
                     // stays false; log volume follows the snapshot replay.
                     let dispatched = Box::pin(self.dispatch_collection_mutations(
-                        mutations,
+                        mutations.into_mutations(),
                         list.name,
                         new_state.version,
                         AppStateDispatchProvenance {
@@ -8170,7 +8170,7 @@ impl Client {
                 // collection. `full_sync = true`: a recovery replaces the
                 // whole collection, so per-mutation lines stay at TRACE.
                 let dispatched = Box::pin(self.dispatch_collection_mutations(
-                    mutations,
+                    mutations.into_mutations(),
                     patch_name,
                     recovery_version,
                     AppStateDispatchProvenance::uniform(AppStateSyncOrigin::FullSync),
@@ -9472,7 +9472,7 @@ impl Client {
         };
         let (mutations, state, collection, source) = committed.into_parts();
         let dispatched = Box::pin(self.dispatch_collection_mutations(
-            mutations,
+            mutations.into_mutations(),
             collection,
             state.version,
             provenance,

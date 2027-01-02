@@ -1,6 +1,6 @@
 // Re-export everything from wacore::appstate_sync for backwards compatibility
 pub use wacore::appstate::Mutation;
-pub use wacore::appstate_sync::{AppStateProcessor, AppStateSyncError};
+pub use wacore::appstate_sync::{AppStateDelta, AppStateProcessor, AppStateSyncError};
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
@@ -846,7 +846,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(mutations.len(), 1);
             assert_eq!(
-                wacore::appstate_sync::status_privacy_action(&mutations[0]),
+                wacore::appstate_sync::status_privacy_action(&mutations.mutations()[0]),
                 Some(&action)
             );
             assert_eq!(state.version, if snapshot { 2 } else { 1 });
@@ -1083,7 +1083,7 @@ pub(crate) mod tests {
         assert_eq!(collection, WAPatchName::RegularHigh);
         assert_eq!(state.version, 1);
         assert_eq!(mutations.len(), 1);
-        assert_eq!(mutations[0].index, ["nct_salt_sync"]);
+        assert_eq!(mutations.mutations()[0].index, ["nct_salt_sync"]);
         assert!(format!("{source:#}").contains("injected status privacy failure"));
         assert_eq!(
             backend
@@ -1145,7 +1145,7 @@ pub(crate) mod tests {
         assert_eq!(applied.name, WAPatchName::RegularHigh);
         assert_eq!(state.version, 1);
         assert_eq!(mutations.len(), 1);
-        assert_eq!(mutations[0].index, ["nct_salt_sync"]);
+        assert_eq!(mutations.mutations()[0].index, ["nct_salt_sync"]);
         assert!(format!("{source:#}").contains("injected status privacy failure"));
         assert_eq!(
             backend
@@ -1456,8 +1456,11 @@ pub(crate) mod tests {
         };
 
         assert_eq!(mutations.len(), 1);
-        assert_eq!(mutations[0].index, vec!["mute", "1@s.whatsapp.net"]);
-        let action = mutations[0]
+        assert_eq!(
+            mutations.mutations()[0].index,
+            vec!["mute", "1@s.whatsapp.net"]
+        );
+        let action = mutations.mutations()[0]
             .action_value
             .as_ref()
             .expect("the record's payload survives into the mutation");
@@ -1467,7 +1470,7 @@ pub(crate) mod tests {
             "every consumer event is built from this; losing it would ship silently"
         );
         assert_eq!(
-            mutations[0].operation,
+            mutations.mutations()[0].operation,
             wa::syncd_mutation::SyncdOperation::SET,
             "a recovered collection is what exists; there is nothing left to remove"
         );
@@ -1673,11 +1676,20 @@ pub(crate) mod tests {
             3,
             "the losing record is dropped and the other-key record is kept: {mutations:?}"
         );
-        assert_eq!(mutations[0].index, vec!["mute", "1@s.whatsapp.net"]);
-        assert_eq!(mutations[1].index, vec!["mute", "2@s.whatsapp.net"]);
-        assert_eq!(mutations[2].index, vec!["mute", "1@s.whatsapp.net"]);
         assert_eq!(
-            mutations[0]
+            mutations.mutations()[0].index,
+            vec!["mute", "1@s.whatsapp.net"]
+        );
+        assert_eq!(
+            mutations.mutations()[1].index,
+            vec!["mute", "2@s.whatsapp.net"]
+        );
+        assert_eq!(
+            mutations.mutations()[2].index,
+            vec!["mute", "1@s.whatsapp.net"]
+        );
+        assert_eq!(
+            mutations.mutations()[0]
                 .action_value
                 .as_ref()
                 .and_then(|v| v.mute_action.as_option())
