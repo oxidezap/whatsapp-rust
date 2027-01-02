@@ -360,13 +360,27 @@ async fn upload_media_with_retry_dyn<'a>(
             };
 
             if response.status_code < 400 {
-                let raw: RawUploadResponse = serde_json::from_slice(&response.body)?;
-                return Ok(crypto.response(
-                    raw.url,
-                    raw.direct_path,
-                    file_length,
-                    media_key_timestamp,
-                ));
+                match serde_json::from_slice::<RawUploadResponse>(&response.body) {
+                    Ok(raw) => {
+                        return Ok(crypto.response(
+                            raw.url,
+                            raw.direct_path,
+                            file_length,
+                            media_key_timestamp,
+                        ));
+                    }
+                    // An answer that does not say where the file went is this
+                    // host failing, like a 5xx. Redirects land here too, since
+                    // the HTTP clients return them instead of following.
+                    Err(err) => {
+                        last_error = Some(if response.status_code >= 300 {
+                            upload_error_from_response(response)
+                        } else {
+                            err.into()
+                        });
+                        continue;
+                    }
+                }
             }
 
             let status_code = response.status_code;
@@ -855,6 +869,78 @@ mod tests {
         assert!(seen_urls[1].contains("cdn2.example.com"));
         assert_eq!(result.direct_path, "/v/t62.7118-24/456");
         assert_eq!(result.media_key_timestamp, 0);
+    }
+
+    /// Uploads to two hosts where the first answers `first` and the second, when
+    /// `second_works`, accepts the file. Returns the result and the hosts tried.
+    async fn upload_after_first_answer(
+        first: HttpResponse,
+        second_works: bool,
+    ) -> (Result<UploadResponse, ClientUploadError>, usize) {
+        let enc = wacore::upload::encrypt_media(b"unusable answer", MediaType::Image)
+            .expect("encryption should succeed");
+        let len = enc.data_to_upload.len() as u64;
+        let conn = media_conn("shared-auth", &["cdn1.example.com", "cdn2.example.com"]);
+        let mut hosts_tried = 0;
+
+        let result = upload_media_with_retry(
+            crypto_from(&enc),
+            MediaType::Image,
+            15,
+            len,
+            0,
+            move |_force| {
+                let conn = conn.clone();
+                async move { Ok(conn) }
+            },
+            || async {},
+            unreachable_check,
+            |request: HttpRequest, _offset, _remaining| {
+                hosts_tried += 1;
+                let response = if second_works && request.url.contains("cdn2.example.com") {
+                    ok_json("https://cdn2.example.com/file", "/sent")
+                } else {
+                    first.clone()
+                };
+                async move { Ok(response) }
+            },
+            None,
+        )
+        .await;
+        (result, hosts_tried)
+    }
+
+    #[tokio::test]
+    async fn upload_fails_over_after_an_answer_without_a_location() {
+        for (status, body) in [
+            (200, &b"<html>captive portal</html>"[..]),
+            (200, b""),
+            (200, b"{}"),
+            (302, b""),
+        ] {
+            let (result, hosts_tried) =
+                upload_after_first_answer(HttpResponse::new(status, body.to_vec()), true).await;
+            let response = result.unwrap_or_else(|e| panic!("{status} {body:?}: {e:?}"));
+            assert_eq!(response.direct_path, "/sent");
+            assert_eq!(hosts_tried, 2);
+        }
+    }
+
+    /// Once no host is left, the caller still learns what the last one did.
+    #[tokio::test]
+    async fn unusable_upload_answers_keep_their_cause() {
+        use crate::error::ErrorChainExt;
+
+        let (result, hosts_tried) =
+            upload_after_first_answer(HttpResponse::new(200, b"not json".to_vec()), false).await;
+        assert_eq!(hosts_tried, 2);
+        assert!(matches!(result, Err(ClientUploadError::Response(_))));
+
+        let (result, hosts_tried) =
+            upload_after_first_answer(HttpResponse::new(302, Vec::new()), false).await;
+        assert_eq!(hosts_tried, 2);
+        let error = result.expect_err("a redirect is not a stored file");
+        assert_eq!(error.http_status(), Some(302));
     }
 
     /// Regression (#1193): upload put the host's status only into a formatted
