@@ -13,6 +13,7 @@ use crate::types::byte_roles::{
 
 use crate::appstate::hash::HashState;
 use crate::store::error::Result;
+pub use crate::store::lid_pn_changes::{LidPnMappingEntry, LidPnMappingSnapshot};
 use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -287,8 +288,6 @@ pub struct AppStateSyncKey {
     pub fingerprint: AppStateKeyFingerprint,
     pub timestamp: i64,
 }
-
-pub use crate::store::lid_pn_changes::{LidPnMappingEntry, LidPnMappingSnapshot};
 
 impl AppStateSyncKey {
     /// How many replaced keys to keep per id. Two under one id is what has been
