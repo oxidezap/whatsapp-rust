@@ -2506,8 +2506,15 @@ impl Client {
             .poll_creation_message_v3
             .as_option()
             .or_else(|| message.poll_creation_message.as_option())
+            .or_else(|| message.poll_creation_message_v2.as_option())
+            .or_else(|| message.poll_creation_message_v5.as_option())
+            .or_else(|| message.poll_creation_message_v6.as_option())
             && let Some(meta) = meta_node.as_mut()
         {
+            // A channel quiz has a polltype of its own.
+            if poll.poll_type == Some(wa::message::PollType::QUIZ) {
+                meta.attrs.insert("polltype", "quiz_creation");
+            }
             let content_type =
                 if poll.poll_content_type == Some(wa::message::PollContentType::IMAGE) {
                     "image"

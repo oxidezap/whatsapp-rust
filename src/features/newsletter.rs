@@ -4182,6 +4182,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_poll_version_is_published_with_its_content_type() {
+        use wa::message::{PollContentType, PollCreationMessage, PollType};
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let poll = |content, kind| {
+            let mut poll = PollCreationMessage::default();
+            poll.poll_content_type = Some(content);
+            poll.poll_type = Some(kind);
+            waproto::protobuf::MessageField::some(poll)
+        };
+        let set: [fn(&mut wa::Message, waproto::protobuf::MessageField<PollCreationMessage>); 5] = [
+            |m, p| m.poll_creation_message = p,
+            |m, p| m.poll_creation_message_v2 = p,
+            |m, p| m.poll_creation_message_v3 = p,
+            |m, p| m.poll_creation_message_v5 = p,
+            |m, p| m.poll_creation_message_v6 = p,
+        ];
+        let kinds = [
+            (PollContentType::TEXT, PollType::POLL, "text", "creation"),
+            (
+                PollContentType::IMAGE,
+                PollType::QUIZ,
+                "image",
+                "quiz_creation",
+            ),
+        ];
+        let mut index = 0;
+        for (version, set) in set.iter().enumerate() {
+            for (content, kind, content_type, poll_type) in kinds {
+                let mut message = wa::Message::default();
+                set(&mut message, poll(content, kind));
+                client
+                    .send_message(newsletter_jid(), message)
+                    .await
+                    .expect("publish poll");
+                let sent = crate::test_utils::decode_sent_iq(&transport, index).await;
+                index += 1;
+                let node = sent.get();
+                assert_eq!(node.attrs().required_string("type").unwrap(), "poll");
+                let meta = node.get_optional_child("meta").unwrap();
+                let case = format!("version {version} {poll_type}");
+                assert_eq!(
+                    meta.attrs().required_string("contenttype").unwrap(),
+                    content_type,
+                    "{case}"
+                );
+                assert_eq!(
+                    meta.attrs().required_string("polltype").unwrap(),
+                    poll_type,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn send_poll_rejects_invalid_inputs_before_sending() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
         let options = vec!["Yes".to_owned(), "No".to_owned()];
