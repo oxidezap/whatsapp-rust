@@ -4192,12 +4192,19 @@ mod tests {
             poll.poll_type = Some(kind);
             waproto::protobuf::MessageField::some(poll)
         };
-        let set: [fn(&mut wa::Message, waproto::protobuf::MessageField<PollCreationMessage>); 5] = [
+        let set: [fn(&mut wa::Message, waproto::protobuf::MessageField<PollCreationMessage>); 6] = [
             |m, p| m.poll_creation_message = p,
             |m, p| m.poll_creation_message_v2 = p,
             |m, p| m.poll_creation_message_v3 = p,
             |m, p| m.poll_creation_message_v5 = p,
             |m, p| m.poll_creation_message_v6 = p,
+            // V4 wraps another version.
+            |m, p| {
+                let mut inner = wa::Message::default();
+                inner.poll_creation_message_v6 = p;
+                m.poll_creation_message_v4.get_or_insert_default().message =
+                    waproto::protobuf::MessageField::some(inner);
+            },
         ];
         let kinds = [
             (PollContentType::TEXT, PollType::POLL, "text", "creation"),
@@ -4213,6 +4220,7 @@ mod tests {
             for (content, kind, content_type, poll_type) in kinds {
                 let mut message = wa::Message::default();
                 set(&mut message, poll(content, kind));
+                let original = waproto::codec::message_to_vec(&message);
                 client
                     .send_message(newsletter_jid(), message)
                     .await
@@ -4223,6 +4231,8 @@ mod tests {
                 assert_eq!(node.attrs().required_string("type").unwrap(), "poll");
                 let meta = node.get_optional_child("meta").unwrap();
                 let case = format!("version {version} {poll_type}");
+                let plaintext = node.get_optional_child("plaintext").unwrap();
+                assert_eq!(plaintext.content_bytes(), Some(&original[..]), "{case}");
                 assert_eq!(
                     meta.attrs().required_string("contenttype").unwrap(),
                     content_type,
