@@ -1197,21 +1197,21 @@ impl Client {
             }
             return Ok(storage);
         }
-        let backend = self.persistence_manager.backend();
-        let before = Box::pin(events::capture(self, &writes)).await;
-        if cardinality == MappingCardinality::Single {
-            if writes.len() != 1 {
-                return Err(MappingLearningError::InvalidSingleBatch);
-            }
-            backend.put_lid_mapping(&writes[0]).await.map_err(|error| {
-                MappingLearningError::StoreSingle(MappingStoreError::new(error))
-            })?;
-        } else {
-            backend
-                .put_lid_mappings(&writes)
-                .await
-                .map_err(|error| MappingLearningError::StoreBatch(MappingStoreError::new(error)))?;
+        if cardinality == MappingCardinality::Single && writes.len() != 1 {
+            return Err(MappingLearningError::InvalidSingleBatch);
         }
+        let backend = self.persistence_manager.backend();
+        let changes = backend
+            .put_lid_mappings_reporting(&writes, self.mapping_change_reporting())
+            .await
+            .map_err(|error| match cardinality {
+                MappingCardinality::Single => {
+                    MappingLearningError::StoreSingle(MappingStoreError::new(error))
+                }
+                MappingCardinality::Batch => {
+                    MappingLearningError::StoreBatch(MappingStoreError::new(error))
+                }
+            })?;
 
         for (entry, work) in entries.iter().zip(migration_work) {
             if *work == MigrationWork::ReverseOnly {
@@ -1221,9 +1221,7 @@ impl Client {
                 .mark_persisted(&entry.phone_number, &entry.lid)
                 .await;
         }
-        if let Some(before) = before {
-            *notification = Box::pin(before.changed_event(self, &writes)).await;
-        }
+        *notification = events::changed_event(changes);
         Ok(storage)
     }
 

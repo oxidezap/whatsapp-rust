@@ -2082,13 +2082,7 @@ impl ProtocolStore for InMemoryBackend {
     }
 
     async fn get_pn_mapping(&self, phone: &str) -> Result<Option<LidPnMappingEntry>> {
-        let s = self.state.lock().await;
-        let entry = s
-            .pn_to_lid
-            .get(phone)
-            .and_then(|lid| s.lid_mappings.get(lid))
-            .cloned();
-        Ok(entry)
+        Ok(self.state.lock().await.pn_mapping(phone))
     }
 
     async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
@@ -2097,22 +2091,26 @@ impl ProtocolStore for InMemoryBackend {
     }
 
     async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
-        let mut state = self.state.lock().await;
-        for entry in entries {
-            state.store_lid_mapping(entry);
-        }
-        Ok(())
+        use crate::store::lid_pn_changes::LidPnChangeReporting;
+        self.put_lid_mappings_reporting(entries, LidPnChangeReporting::Disabled)
+            .await
+            .map(|_| ())
     }
 
-    async fn get_all_lid_mappings(&self) -> Result<Vec<LidPnMappingEntry>> {
+    async fn put_lid_mappings_reporting(
+        &self,
+        entries: &[LidPnMappingEntry],
+        reporting: crate::store::lid_pn_changes::LidPnChangeReporting,
+    ) -> Result<Vec<crate::store::lid_pn_changes::LidPnStoredChange>> {
         Ok(self
             .state
             .lock()
             .await
-            .lid_mappings
-            .values()
-            .cloned()
-            .collect())
+            .put_lid_mappings_reporting(entries, reporting))
+    }
+
+    async fn get_all_lid_mappings(&self) -> Result<Vec<LidPnMappingEntry>> {
+        Ok(self.state.lock().await.all_lid_mappings())
     }
 
     // --- Base Key Collision Detection ---

@@ -288,27 +288,7 @@ pub struct AppStateSyncKey {
     pub timestamp: i64,
 }
 
-/// Entry representing a LID to Phone Number mapping.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LidPnMappingEntry {
-    /// The LID user part (e.g., "100000012345678")
-    pub lid: String,
-    /// The phone number user part (e.g., "559980000001")
-    pub phone_number: String,
-    /// Unix timestamp when the mapping was first learned
-    pub created_at: i64,
-    /// Unix timestamp when the mapping was last updated
-    pub updated_at: i64,
-    /// The source from which this mapping was learned (e.g., "usync", "peer_pn_message")
-    pub learning_source: String,
-}
-
-/// Durable rows used to decide which direction of a mapping still owns a pair.
-#[derive(Debug)]
-pub struct LidPnMappingSnapshot {
-    pub by_phone: Option<LidPnMappingEntry>,
-    pub by_lid: Option<LidPnMappingEntry>,
-}
+pub use crate::store::lid_pn_changes::{LidPnMappingEntry, LidPnMappingSnapshot};
 
 /// Trusted contact privacy token entry.
 ///
@@ -1526,6 +1506,20 @@ pub trait ProtocolStore: Send + Sync {
             self.put_lid_mapping(entry).await?;
         }
         Ok(())
+    }
+
+    /// Store mappings and, when reporting is enabled, return the owner
+    /// changes the write made. Backends that can read owners inside the
+    /// write transaction or lock override this so the diff is atomic and a
+    /// failed owner read fails the write; the default probes around
+    /// `put_lid_mappings` and suppresses only undecidable changes.
+    async fn put_lid_mappings_reporting(
+        &self,
+        entries: &[LidPnMappingEntry],
+        reporting: crate::store::lid_pn_changes::LidPnChangeReporting,
+    ) -> Result<Vec<crate::store::lid_pn_changes::LidPnStoredChange>> {
+        crate::store::lid_pn_changes::put_lid_mappings_reporting_default(self, entries, reporting)
+            .await
     }
 
     /// Get all LID-PN mappings (for cache warm-up).

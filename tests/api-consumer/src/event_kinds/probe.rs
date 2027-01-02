@@ -95,7 +95,7 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | UsernameSet
         | UsernameDelete
         | OwnUsernameUpdate
-        | LidPnMappingsStored => Some(false),
+        | LidPnMappingsChanged => Some(false),
         _ => None,
     }
 }

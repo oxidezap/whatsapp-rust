@@ -2,7 +2,8 @@ use crate::stanza::BusinessSubscription;
 use crate::time::Timestamp;
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::chat_theme::ChatTheme;
-pub use crate::types::lid_pn::{LidPnMappingsStored, StoredLidPnMapping};
+pub use crate::types::lid_pn::{LidPnMappingChange, LidPnMappingsChanged};
+pub use crate::types::lid_pn::{LidPnMappingChangeKind, LidPnPhoneOwnership};
 use crate::types::message::{MessageEditOrigin, MessageInfo};
 use crate::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use bytes::Bytes;
@@ -406,7 +407,7 @@ pub enum EventKind {
     UsernameSet,
     UsernameDelete,
     OwnUsernameUpdate,
-    LidPnMappingsStored,
+    LidPnMappingsChanged,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -2214,7 +2215,7 @@ pub enum Event {
     OwnUsernameUpdate(OwnUsernameUpdate),
 
     /// LID-PN pairs whose durable ownership changed; opt-in, once per batch.
-    LidPnMappingsStored(LidPnMappingsStored),
+    LidPnMappingsChanged(LidPnMappingsChanged),
 }
 
 /// A linked WhatsApp Business agent.
@@ -2552,7 +2553,7 @@ impl Event {
             Event::UsernameSet(_) => EventKind::UsernameSet,
             Event::UsernameDelete(_) => EventKind::UsernameDelete,
             Event::OwnUsernameUpdate(_) => EventKind::OwnUsernameUpdate,
-            Event::LidPnMappingsStored(_) => EventKind::LidPnMappingsStored,
+            Event::LidPnMappingsChanged(_) => EventKind::LidPnMappingsChanged,
         }
     }
 
@@ -4515,13 +4516,12 @@ mod tests {
         assert_eq!(EventKind::UsernameSet as u8, 88);
         assert_eq!(EventKind::UsernameDelete as u8, 89);
         assert_eq!(EventKind::OwnUsernameUpdate as u8, 90);
-        assert_eq!(EventKind::LidPnMappingsStored as u8, 91);
+        assert_eq!(EventKind::LidPnMappingsChanged as u8, 91);
     }
-
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
         assert_eq!(EventKind::ALL.len(), 92);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::LidPnMappingsStored));
+        assert_eq!(EventKind::ALL[91], EventKind::LidPnMappingsChanged);
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);

@@ -28,6 +28,7 @@ use waproto::protobuf::Enumeration;
 use waproto::whatsapp::ADVEncryptionType;
 
 mod lid_pn_lookup;
+use lid_pn_lookup::put_lid_mappings_reporting_tx;
 use lid_pn_lookup::{LidPnLookupDirection, LidPnMappingLookup, read_lid_pn_mapping};
 
 #[derive(diesel::deserialize::FromSqlRow)]
@@ -5404,31 +5405,30 @@ impl ProtocolStore for SqliteStore {
     async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
         self.put_lid_mappings(std::slice::from_ref(entry)).await
     }
-
     async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
+        use wacore::store::lid_pn_changes::LidPnChangeReporting;
+        self.put_lid_mappings_reporting(entries, LidPnChangeReporting::Disabled)
+            .await
+            .map(|_| ())
+    }
+    async fn put_lid_mappings_reporting(
+        &self,
+        entries: &[LidPnMappingEntry],
+        reporting: wacore::store::lid_pn_changes::LidPnChangeReporting,
+    ) -> Result<Vec<wacore::store::lid_pn_changes::LidPnStoredChange>> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let device_id = self.device_id;
-        // Share the batch across retry attempts via Arc so no retry re-clones
-        // the Vec. `with_retry` invokes `make_op` once per attempt; we only
-        // bump the Arc refcount.
         let entries: Arc<Vec<LidPnMappingEntry>> = Arc::new(entries.to_vec());
-        self.with_retry("put_lid_mappings", move || {
+        self.with_retry("put_lid_mappings_reporting", move || {
             let entries = Arc::clone(&entries);
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction::<_, DieselError, _>(|conn| {
-                    for entry in entries.iter() {
-                        crate::upsert_queries::UpsertLidPnMapping { entry, device_id }
-                            .execute(conn)?;
-                    }
-                    Ok(())
-                })
+                put_lid_mappings_reporting_tx(conn, device_id, &entries, reporting)
             })
         })
         .await
     }
-
     async fn get_all_lid_mappings(&self) -> Result<Vec<LidPnMappingEntry>> {
         // On the write queue: the startup warm-up feeds these rows into
         // `LidPnCache::add_guarded`, whose LID side replaces unconditionally, so

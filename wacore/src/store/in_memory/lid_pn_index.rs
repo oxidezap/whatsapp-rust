@@ -1,7 +1,69 @@
 use super::InMemoryState;
+use crate::store::lid_pn_changes::{LidPnChangeReporting, LidPnOwnerSnapshot, LidPnStoredChange};
 use crate::store::traits::LidPnMappingEntry;
 
 impl InMemoryState {
+    pub(super) fn pn_mapping(&self, phone: &str) -> Option<LidPnMappingEntry> {
+        self.pn_to_lid
+            .get(phone)
+            .and_then(|lid| self.lid_mappings.get(lid))
+            .cloned()
+    }
+
+    pub(super) fn all_lid_mappings(&self) -> Vec<LidPnMappingEntry> {
+        self.lid_mappings.values().cloned().collect()
+    }
+
+    pub(super) fn lid_pn_owner_snapshot(
+        &self,
+        phones: &[String],
+        lids: &[String],
+    ) -> LidPnOwnerSnapshot {
+        LidPnOwnerSnapshot {
+            by_phone: phones
+                .iter()
+                .map(|phone| {
+                    let row = self
+                        .pn_to_lid
+                        .get(phone)
+                        .and_then(|lid| self.lid_mappings.get(lid))
+                        .cloned();
+                    (phone.clone(), row)
+                })
+                .collect(),
+            by_lid: lids
+                .iter()
+                .map(|lid| (lid.clone(), self.lid_mappings.get(lid).cloned()))
+                .collect(),
+        }
+    }
+
+    pub(super) fn put_lid_mappings_reporting(
+        &mut self,
+        entries: &[LidPnMappingEntry],
+        reporting: LidPnChangeReporting,
+    ) -> Vec<LidPnStoredChange> {
+        if reporting == LidPnChangeReporting::Disabled || entries.is_empty() {
+            for entry in entries {
+                self.store_lid_mapping(entry);
+            }
+            return Vec::new();
+        }
+        let (mut phones, lids) = LidPnOwnerSnapshot::probe_keys(entries);
+        let mut before = self.lid_pn_owner_snapshot(&[], &lids);
+        for phone in before.previous_phones(entries) {
+            if !phones.contains(&phone) {
+                phones.push(phone);
+            }
+        }
+        before.by_phone = self.lid_pn_owner_snapshot(&phones, &[]).by_phone;
+        for entry in entries {
+            self.store_lid_mapping(entry);
+        }
+        let after = self.lid_pn_owner_snapshot(&phones, &lids);
+        before.diff(&after, entries)
+    }
+
     pub(super) fn store_lid_mapping(&mut self, entry: &LidPnMappingEntry) {
         let previous = self.lid_mappings.insert(entry.lid.clone(), entry.clone());
         if let Some(previous) = previous

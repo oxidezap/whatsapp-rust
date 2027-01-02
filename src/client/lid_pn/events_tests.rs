@@ -8,19 +8,19 @@ use crate::test_utils::{
 use std::sync::atomic::Ordering;
 use wacore::types::events::Event;
 
-fn collect(collector: &TestEventCollector) -> Vec<Vec<StoredLidPnMapping>> {
+fn collect(collector: &TestEventCollector) -> Vec<Vec<LidPnMappingChange>> {
     collector
         .events()
         .into_iter()
         .filter_map(|event| match &*event {
-            Event::LidPnMappingsStored(stored) => Some(stored.mappings.clone()),
+            Event::LidPnMappingsChanged(changed) => Some(changed.changes.clone()),
             _ => None,
         })
         .collect()
 }
 
 #[tokio::test]
-async fn stored_mapping_events_are_opt_in_batched_and_skip_unchanged_pairs() {
+async fn mapping_change_events_are_opt_in_batched_and_skip_unchanged_pairs() {
     let client = create_test_client().await;
     wait_for_lid_pn_startup(&client).await;
     let collector = Arc::new(TestEventCollector::default());
@@ -49,27 +49,20 @@ async fn stored_mapping_events_are_opt_in_batched_and_skip_unchanged_pairs() {
     assert_eq!(events.len(), 1);
     let mut pairs: Vec<_> = events[0]
         .iter()
-        .map(|m| {
-            (
-                m.lid.to_string(),
-                m.phone.to_string(),
-                m.learning_source.clone(),
-            )
-        })
+        .map(|m| (m.lid.to_string(), m.phone.to_string(), m.learning_source()))
         .collect();
-    pairs.sort();
     assert_eq!(
         pairs,
         vec![
             (
                 "100000000000302@lid".to_owned(),
                 "12025550302@s.whatsapp.net".to_owned(),
-                "migration_sync_latest".to_owned()
+                Some(LearningSource::MigrationSyncLatest)
             ),
             (
                 "100000000000303@lid".to_owned(),
                 "12025550303@s.whatsapp.net".to_owned(),
-                "migration_sync_latest".to_owned()
+                Some(LearningSource::MigrationSyncLatest)
             ),
         ]
     );
@@ -90,7 +83,7 @@ async fn stored_mapping_events_are_opt_in_batched_and_skip_unchanged_pairs() {
     let events = collect(&collector);
     assert_eq!(events.len(), 2);
     assert_eq!(events[1][0].lid, Jid::lid("100000000000304"));
-    assert_eq!(events[1][0].learning_source, "other");
+    assert_eq!(events[1][0].learning_source(), Some(LearningSource::Other));
 
     drop(second);
     client
@@ -101,7 +94,7 @@ async fn stored_mapping_events_are_opt_in_batched_and_skip_unchanged_pairs() {
 }
 
 #[tokio::test]
-async fn stored_mapping_events_report_replacements_and_large_batches() {
+async fn mapping_change_events_report_replacements_and_large_batches() {
     let client = create_test_client().await;
     wait_for_lid_pn_startup(&client).await;
     let collector = Arc::new(TestEventCollector::default());
@@ -137,15 +130,18 @@ async fn stored_mapping_events_report_replacements_and_large_batches() {
     let changed = &events[1][0];
     assert_eq!(changed.lid, Jid::lid("100000000000499"));
     assert_eq!(changed.phone, Jid::pn("12025550400"));
-    assert_eq!(changed.previous_lid, Some(Jid::lid("100000000000400")));
-    assert_eq!(changed.learning_source, "recipient_latest_lid");
+    assert_eq!(changed.previous_lid(), Some(&Jid::lid("100000000000400")));
+    assert_eq!(
+        changed.learning_source(),
+        Some(LearningSource::RecipientLatestLid)
+    );
 }
 
 #[tokio::test]
-async fn stored_mapping_events_are_not_sent_when_the_write_fails() {
+async fn mapping_change_events_are_not_sent_when_the_write_fails() {
     let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    probe.fail_before_method = Some(("put_lid_mappings", fail.clone()));
+    probe.fail_before_method = Some(("put_lid_mappings_reporting", fail.clone()));
     let client = create_test_client_with_backend(Arc::new(probe)).await;
     wait_for_lid_pn_startup(&client).await;
     let collector = Arc::new(TestEventCollector::default());
@@ -164,7 +160,7 @@ async fn stored_mapping_events_are_not_sent_when_the_write_fails() {
 }
 
 #[tokio::test]
-async fn stored_mapping_events_report_previous_phone_and_fallback_owner() {
+async fn mapping_change_events_report_previous_phone_and_fallback_owner() {
     let client = create_test_client().await;
     wait_for_lid_pn_startup(&client).await;
     let collector = Arc::new(TestEventCollector::default());
@@ -184,7 +180,7 @@ async fn stored_mapping_events_report_previous_phone_and_fallback_owner() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].len(), 1);
     assert_eq!(events[1][0].phone, Jid::pn("12025550602"));
-    assert_eq!(events[1][0].previous_phone, Some(Jid::pn("12025550601")));
+    assert_eq!(events[1][0].previous_phone(), Some(&Jid::pn("12025550601")));
 
     // A newer LID takes the phone, then moves away: the surviving pair
     // regains the phone and is reported with the departed owner.
@@ -208,24 +204,23 @@ async fn stored_mapping_events_report_previous_phone_and_fallback_owner() {
     let last = events.last().unwrap();
     let mut pairs: Vec<_> = last
         .iter()
-        .map(|m| (m.lid.clone(), m.phone.clone(), m.previous_lid.clone()))
+        .map(|m| (m.lid.clone(), m.phone.clone(), m.previous_lid().cloned()))
         .collect();
-    pairs.sort_by(|a, b| a.0.user.cmp(&b.0.user));
     assert_eq!(
         pairs,
         vec![
+            (Jid::lid("100000000000603"), Jid::pn("12025550604"), None),
             (
                 Jid::lid("100000000000602"),
                 Jid::pn("12025550603"),
                 Some(Jid::lid("100000000000603")),
             ),
-            (Jid::lid("100000000000603"), Jid::pn("12025550604"), None,),
         ]
     );
 }
 
 #[tokio::test]
-async fn stored_mapping_events_report_historical_lid_without_phone_ownership() {
+async fn mapping_change_events_report_historical_lid_without_phone_ownership() {
     let client = create_test_client().await;
     wait_for_lid_pn_startup(&client).await;
     let collector = Arc::new(TestEventCollector::default());
@@ -250,9 +245,12 @@ async fn stored_mapping_events_report_historical_lid_without_phone_ownership() {
     let historical = &stored[1];
     assert_eq!(historical.len(), 1, "{historical:?}");
     assert_eq!(&*historical[0].lid.user, "100000000000312");
-    assert!(!historical[0].is_phone_owner);
-    assert_eq!(
-        historical[0].previous_lid.as_ref().map(|jid| &*jid.user),
-        Some("100000000000311")
-    );
+    assert!(!historical[0].is_phone_owner());
+    assert!(matches!(
+        historical[0].kind,
+        LidPnMappingChangeKind::Learned {
+            ownership: LidPnPhoneOwnership::Historical { .. },
+            ..
+        }
+    ));
 }

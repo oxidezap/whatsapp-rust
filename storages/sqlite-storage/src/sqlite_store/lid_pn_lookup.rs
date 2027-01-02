@@ -16,6 +16,14 @@ pub(super) fn read_lid_pn_mapping(
     device_id: i32,
     lookup: LidPnMappingLookup<'_>,
 ) -> Result<Option<LidPnMappingEntry>> {
+    read_lid_pn_mapping_diesel(conn, device_id, lookup).map_err(database_error)
+}
+
+pub(super) fn read_lid_pn_mapping_diesel(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    lookup: LidPnMappingLookup<'_>,
+) -> std::result::Result<Option<LidPnMappingEntry>, DieselError> {
     let query = lid_pn_mapping::table
         .filter(lid_pn_mapping::device_id.eq(device_id))
         .select((
@@ -32,8 +40,7 @@ pub(super) fn read_lid_pn_mapping(
             .order(lid_pn_mapping::updated_at.desc())
             .first(conn),
     }
-    .optional()
-    .map_err(database_error)?;
+    .optional()?;
     Ok(row.map(
         |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
             lid,
@@ -43,4 +50,52 @@ pub(super) fn read_lid_pn_mapping(
             learning_source,
         },
     ))
+}
+
+pub(super) fn lid_pn_owner_snapshot(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    phones: &[String],
+    lids: &[String],
+) -> std::result::Result<wacore::store::lid_pn_changes::LidPnOwnerSnapshot, DieselError> {
+    let mut snapshot = wacore::store::lid_pn_changes::LidPnOwnerSnapshot::default();
+    for lid in lids {
+        let row = read_lid_pn_mapping_diesel(conn, device_id, LidPnMappingLookup::Lid(lid))?;
+        snapshot.by_lid.insert(lid.clone(), row);
+    }
+    for phone in phones {
+        let row = read_lid_pn_mapping_diesel(conn, device_id, LidPnMappingLookup::Phone(phone))?;
+        snapshot.by_phone.insert(phone.clone(), row);
+    }
+    Ok(snapshot)
+}
+
+pub(super) fn put_lid_mappings_reporting_tx(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    entries: &[LidPnMappingEntry],
+    reporting: wacore::store::lid_pn_changes::LidPnChangeReporting,
+) -> std::result::Result<Vec<wacore::store::lid_pn_changes::LidPnStoredChange>, DieselError> {
+    use wacore::store::lid_pn_changes::{LidPnChangeReporting, LidPnOwnerSnapshot};
+    conn.transaction::<_, DieselError, _>(|conn| {
+        if reporting == LidPnChangeReporting::Disabled {
+            for entry in entries {
+                crate::upsert_queries::UpsertLidPnMapping { entry, device_id }.execute(conn)?;
+            }
+            return Ok(Vec::new());
+        }
+        let (mut phones, lids) = LidPnOwnerSnapshot::probe_keys(entries);
+        let mut before = lid_pn_owner_snapshot(conn, device_id, &[], &lids)?;
+        for phone in before.previous_phones(entries) {
+            if !phones.contains(&phone) {
+                phones.push(phone);
+            }
+        }
+        before.by_phone = lid_pn_owner_snapshot(conn, device_id, &phones, &[])?.by_phone;
+        for entry in entries {
+            crate::upsert_queries::UpsertLidPnMapping { entry, device_id }.execute(conn)?;
+        }
+        let after = lid_pn_owner_snapshot(conn, device_id, &phones, &lids)?;
+        Ok(before.diff(&after, entries))
+    })
 }
