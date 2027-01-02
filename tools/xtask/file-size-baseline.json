@@ -2,7 +2,7 @@
   "files": {
     "examples/voip-cli/src/main.rs": 1946,
     "examples/voip-cli/src/video.rs": 1171,
-    "http_clients/ureq-client/src/lib.rs": 1774,
+    "http_clients/ureq-client/src/lib.rs": 1779,
     "http_clients/ureq-client/src/link_preview.rs": 2741,
     "plugins/wam-catalog/src/call_sites.rs": 20860,
     "plugins/wam-catalog/src/generated.rs": 90398,

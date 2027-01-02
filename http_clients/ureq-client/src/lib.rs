@@ -314,10 +314,12 @@ fn tls_provider() -> Option<Arc<CryptoProvider>> {
 }
 
 fn build_agent() -> ureq::Agent {
-    build_agent_with_idle_timeout(IO_IDLE_TIMEOUT)
+    agent_config(IO_IDLE_TIMEOUT).build().new_agent()
 }
 
-fn build_agent_with_idle_timeout(idle: std::time::Duration) -> ureq::Agent {
+fn agent_config(
+    idle: std::time::Duration,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         // 16 KB per buffer instead of the 128 KB default.
         // WA API payloads are small JSON; media uses streaming I/O.
@@ -338,8 +340,6 @@ fn build_agent_with_idle_timeout(idle: std::time::Duration) -> ureq::Agent {
         .timeout_per_read(Some(idle))
         .timeout_per_write(Some(idle))
         .tls_config(UreqHttpClient::tls_config_builder().build())
-        .build()
-        .new_agent()
 }
 
 /// Deliver 4xx/5xx as a response instead of `ureq::Error::StatusCode`.
@@ -596,8 +596,13 @@ mod tests {
     /// Upload `len` bytes on a thread of its own, so a request that hangs fails
     /// the test instead of hanging it.
     fn upload_outcome(url: String, len: u64) -> Result<HttpResponse> {
-        let client =
-            UreqHttpClient::with_agent(build_agent_with_idle_timeout(Duration::from_millis(300)));
+        let client = UreqHttpClient::with_agent(
+            agent_config(Duration::from_millis(300))
+                // The servers are on loopback, whatever proxy the environment names.
+                .proxy(None)
+                .build()
+                .new_agent(),
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let body = Box::new(std::io::repeat(7).take(len));
