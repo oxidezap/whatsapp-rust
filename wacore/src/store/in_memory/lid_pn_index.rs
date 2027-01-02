@@ -27,7 +27,7 @@ impl InMemoryState {
             .pn_to_lid
             .get(&entry.phone_number)
             .and_then(|lid| self.lid_mappings.get(lid));
-        if owner.is_none_or(|row| row.updated_at <= entry.updated_at) {
+        if owner.is_none_or(|row| (entry.updated_at, &entry.lid) >= (row.updated_at, &row.lid)) {
             self.pn_to_lid
                 .insert(entry.phone_number.clone(), entry.lid.clone());
         }
@@ -80,6 +80,22 @@ mod tests {
         assert_eq!(
             backend.get_pn_mapping(phone).await.unwrap().unwrap().lid,
             older.lid
+        );
+    }
+    #[tokio::test]
+    async fn tied_timestamps_resolve_to_the_largest_lid() {
+        let backend = InMemoryBackend::new();
+        let phone = "12025550111";
+        backend
+            .put_lid_mappings(&[
+                mapping("100000002", phone, 10),
+                mapping("100000001", phone, 10),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.get_pn_mapping(phone).await.unwrap().unwrap().lid,
+            "100000002"
         );
     }
 }

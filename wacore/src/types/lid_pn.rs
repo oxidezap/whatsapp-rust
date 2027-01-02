@@ -11,7 +11,9 @@
 //! When multiple LIDs exist for the same phone number (rare), the most recent one
 //! (by `created_at` timestamp) is considered "current".
 
+use serde::Serialize;
 use std::sync::Arc;
+use wacore_binary::Jid;
 
 /// The source from which a LID-PN mapping was learned.
 ///
@@ -126,6 +128,43 @@ impl LidPnEntry {
             learning_source,
         }
     }
+}
+
+/// Payload for `Event::LidPnMappingsStored`.
+///
+/// Contains only pairs that became the stored owner of their phone or LID
+/// in this batch, including a surviving pair that regained a phone when
+/// its previous owner moved to another number. Rewriting an unchanged
+/// pair does not emit an event.
+///
+/// Delivery is best-effort, like every bus event: a handler that refuses
+/// or a storage read that fails while constructing the batch can drop it,
+/// so a consumer that cannot tolerate a gap reconciles from the stored
+/// mappings instead of treating this as a durable log.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct LidPnMappingsStored {
+    /// Changed pairs, read after the storage write acknowledged the batch.
+    pub mappings: Vec<StoredLidPnMapping>,
+}
+
+/// One durable LID and phone number pair reported by [`LidPnMappingsStored`].
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct StoredLidPnMapping {
+    /// The LID.
+    pub lid: Jid,
+    /// The phone number now associated with the LID.
+    pub phone: Jid,
+    /// Source that taught the client this mapping, as stored (for example
+    /// `usync`, `migration_sync_latest` or `other`).
+    pub learning_source: String,
+    /// Previous LID stored for this phone number, when it was different.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_lid: Option<Jid>,
+    /// Previous phone number stored for this LID, when it was different.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_phone: Option<Jid>,
 }
 
 #[cfg(test)]

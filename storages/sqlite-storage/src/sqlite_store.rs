@@ -27,6 +27,9 @@ use wacore_binary::Jid;
 use waproto::protobuf::Enumeration;
 use waproto::whatsapp::ADVEncryptionType;
 
+mod lid_pn_lookup;
+use lid_pn_lookup::{LidPnLookupDirection, LidPnMappingLookup, read_lid_pn_mapping};
+
 #[derive(diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::Binary)]
 struct AppStateIndexMac(Option<[u8; 32]>);
@@ -527,51 +530,6 @@ const DEVICE_REGISTRY_COLUMNS: (
     device_registry::phash,
     device_registry::raw_id,
 );
-
-enum LidPnLookupDirection {
-    Lid,
-    Phone,
-}
-
-enum LidPnMappingLookup<'a> {
-    Lid(&'a str),
-    Phone(&'a str),
-}
-
-#[inline(never)]
-fn read_lid_pn_mapping(
-    conn: &mut SqliteConnection,
-    device_id: i32,
-    lookup: LidPnMappingLookup<'_>,
-) -> Result<Option<LidPnMappingEntry>> {
-    let query = lid_pn_mapping::table
-        .filter(lid_pn_mapping::device_id.eq(device_id))
-        .select((
-            lid_pn_mapping::lid,
-            lid_pn_mapping::phone_number,
-            lid_pn_mapping::created_at,
-            lid_pn_mapping::learning_source,
-            lid_pn_mapping::updated_at,
-        ));
-    let row: Option<(String, String, i64, String, i64)> = match lookup {
-        LidPnMappingLookup::Lid(lid) => query.filter(lid_pn_mapping::lid.eq(lid)).first(conn),
-        LidPnMappingLookup::Phone(phone) => query
-            .filter(lid_pn_mapping::phone_number.eq(phone))
-            .order(lid_pn_mapping::updated_at.desc())
-            .first(conn),
-    }
-    .optional()
-    .map_err(database_error)?;
-    Ok(row.map(
-        |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
-            lid,
-            phone_number,
-            created_at,
-            updated_at,
-            learning_source,
-        },
-    ))
-}
 
 type DeviceRegistryRow = (String, String, i64, Option<String>, Option<i32>);
 

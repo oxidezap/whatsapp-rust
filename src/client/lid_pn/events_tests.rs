@@ -1,9 +1,12 @@
 use super::*;
+use crate::client::lid_pn::GuardedBatch;
+use crate::lid_pn_cache::LearningSource;
 use crate::test_utils::{
     TestEventCollector, create_test_client, create_test_client_with_backend,
     wait_for_lid_pn_startup,
 };
-use wacore::types::events::{Event, StoredLidPnMapping};
+use std::sync::atomic::Ordering;
+use wacore::types::events::Event;
 
 fn collect(collector: &TestEventCollector) -> Vec<Vec<StoredLidPnMapping>> {
     collector
@@ -158,4 +161,65 @@ async fn stored_mapping_events_are_not_sent_when_the_write_fails() {
         .await;
     assert!(result.is_err());
     assert!(collect(&collector).is_empty());
+}
+
+#[tokio::test]
+async fn stored_mapping_events_report_previous_phone_and_fallback_owner() {
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let collector = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(collector.clone());
+    let _lease = client.acquire_lid_pn_mapping_events();
+
+    // One LID moves to a new phone: previous_phone names the old number.
+    client
+        .add_lid_pn_mapping("100000000000601", "12025550601", LearningSource::Usync)
+        .await
+        .unwrap();
+    client
+        .add_lid_pn_mapping("100000000000601", "12025550602", LearningSource::Usync)
+        .await
+        .unwrap();
+    let events = collect(&collector);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].len(), 1);
+    assert_eq!(events[1][0].phone, Jid::pn("12025550602"));
+    assert_eq!(events[1][0].previous_phone, Some(Jid::pn("12025550601")));
+
+    // A newer LID takes the phone, then moves away: the surviving pair
+    // regains the phone and is reported with the departed owner.
+    client
+        .add_lid_pn_mapping("100000000000602", "12025550603", LearningSource::Usync)
+        .await
+        .unwrap();
+    client
+        .add_lid_pn_mapping(
+            "100000000000603",
+            "12025550603",
+            LearningSource::RecipientLatestLid,
+        )
+        .await
+        .unwrap();
+    client
+        .add_lid_pn_mapping("100000000000603", "12025550604", LearningSource::Usync)
+        .await
+        .unwrap();
+    let events = collect(&collector);
+    let last = events.last().unwrap();
+    let mut pairs: Vec<_> = last
+        .iter()
+        .map(|m| (m.lid.clone(), m.phone.clone(), m.previous_lid.clone()))
+        .collect();
+    pairs.sort_by(|a, b| a.0.user.cmp(&b.0.user));
+    assert_eq!(
+        pairs,
+        vec![
+            (
+                Jid::lid("100000000000602"),
+                Jid::pn("12025550603"),
+                Some(Jid::lid("100000000000603")),
+            ),
+            (Jid::lid("100000000000603"), Jid::pn("12025550604"), None,),
+        ]
+    );
 }

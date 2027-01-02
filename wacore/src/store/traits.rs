@@ -1499,7 +1499,7 @@ pub trait ProtocolStore: Send + Sync {
     /// Get a mapping by LID.
     async fn get_lid_mapping(&self, lid: &str) -> Result<Option<LidPnMappingEntry>>;
 
-    /// Get a mapping by phone number (returns the most recent LID for that phone).
+    /// Get a mapping by phone number (newest `updated_at`; ties: largest LID).
     async fn get_pn_mapping(&self, phone: &str) -> Result<Option<LidPnMappingEntry>>;
 
     /// Read both directions for precedence. Stores with snapshot reads can

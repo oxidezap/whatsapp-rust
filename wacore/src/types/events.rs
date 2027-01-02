@@ -2,6 +2,7 @@ use crate::stanza::BusinessSubscription;
 use crate::time::Timestamp;
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::chat_theme::ChatTheme;
+pub use crate::types::lid_pn::{LidPnMappingsStored, StoredLidPnMapping};
 use crate::types::message::{MessageEditOrigin, MessageInfo};
 use crate::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use bytes::Bytes;
@@ -483,54 +484,6 @@ const _: () = {
     }
 };
 
-/// A set of [`EventKind`]s a handler wants delivered. Producers can query the
-/// aggregate interest before building expensive payloads, and dispatch avoids
-/// allocating an `Arc<Event>` when no handler wants the kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EventInterest(u128);
-
-impl EventInterest {
-    /// Every kind. Default for handlers that don't narrow their interest.
-    pub const ALL: EventInterest = EventInterest(u128::MAX);
-
-    /// No kinds.
-    pub const fn none() -> Self {
-        EventInterest(0)
-    }
-
-    /// Interest in exactly the given kinds.
-    pub fn of(kinds: &[EventKind]) -> Self {
-        let mut bits = 0u128;
-        let mut i = 0;
-        while i < kinds.len() {
-            bits |= 1u128 << (kinds[i] as u8);
-            i += 1;
-        }
-        EventInterest(bits)
-    }
-
-    /// Add a kind to the set.
-    pub const fn with(self, kind: EventKind) -> Self {
-        EventInterest(self.0 | (1u128 << (kind as u8)))
-    }
-
-    /// Whether `kind` is in the set.
-    #[inline]
-    pub const fn wants(self, kind: EventKind) -> bool {
-        self.0 & (1u128 << (kind as u8)) != 0
-    }
-
-    /// Set union, for aggregating the interests of several handlers behind one
-    /// bus registration.
-    pub const fn union(self, other: Self) -> Self {
-        EventInterest(self.0 | other.0)
-    }
-
-    const fn words(self) -> (u64, u64) {
-        (self.0 as u64, (self.0 >> 64) as u64)
-    }
-}
-
 /// Host-implementable synchronous delivery on the core bus dispatch path.
 ///
 /// The bus calls each interested registration inline, outside its table lock.
@@ -704,7 +657,9 @@ struct HandlerSnapshot {
 }
 
 mod dispatch;
+mod interest;
 pub use dispatch::{DetachedDrain, GuaranteedDispatch};
+pub use interest::EventInterest;
 
 /// One event a bounded handler refused while a guaranteed section was open,
 /// retained with exactly the handlers that have not accepted it yet. Retrying
@@ -2258,8 +2213,7 @@ pub enum Event {
     /// [`Event::MexNotification`] is also delivered.
     OwnUsernameUpdate(OwnUsernameUpdate),
 
-    /// LID-PN pairs whose durable ownership changed, sent once per batch.
-    /// Opt-in through the client's mapping events lease.
+    /// LID-PN pairs whose durable ownership changed; opt-in, once per batch.
     LidPnMappingsStored(LidPnMappingsStored),
 }
 
@@ -3809,36 +3763,6 @@ pub struct ContactUpdated {
     /// The contact whose profile was updated.
     pub jid: Jid,
     pub timestamp: Timestamp,
-}
-
-/// Payload for [`Event::LidPnMappingsStored`].
-///
-/// Contains only current pairs that are new or whose stored owner changed.
-/// Rewriting an unchanged pair does not emit an event.
-#[derive(Debug, Clone, Serialize, bon::Builder)]
-#[non_exhaustive]
-pub struct LidPnMappingsStored {
-    /// Changed pairs, read after the storage write acknowledged the batch.
-    pub mappings: Vec<StoredLidPnMapping>,
-}
-
-/// One durable LID and phone number pair reported by [`LidPnMappingsStored`].
-#[derive(Debug, Clone, Serialize, bon::Builder)]
-#[non_exhaustive]
-pub struct StoredLidPnMapping {
-    /// The LID.
-    pub lid: Jid,
-    /// The phone number now associated with the LID.
-    pub phone: Jid,
-    /// Source that taught the client this mapping, as stored (for example
-    /// `usync`, `migration_sync_latest` or `other`).
-    pub learning_source: String,
-    /// Previous LID stored for this phone number, when it was different.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub previous_lid: Option<Jid>,
-    /// Previous phone number stored for this LID, when it was different.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub previous_phone: Option<Jid>,
 }
 
 /// A contact changed their phone number.

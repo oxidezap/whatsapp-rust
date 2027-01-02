@@ -118,6 +118,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use wacore::stanza::wire_tags::{NotificationType, StanzaTag};
 
+/// One opt-in event stream gated by a consumer lease count. The four
+/// counts share one atomic word as 16-bit lanes, so a client holding no
+/// lease retains no per-stream counter word.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OptInLease {
+    RawNode,
+    DecryptedPayload,
+    EncDecryptFailed,
+    LidPnMappingEvents,
+}
+
+impl OptInLease {
+    const fn shift(self) -> u32 {
+        (self as u32) * 16
+    }
+}
+
 /// Lease that keeps decrypted-payload events enabled for one consumer.
 ///
 /// Dropping the final lease disables forwarding. The lease holds only a weak
@@ -132,10 +149,7 @@ impl Drop for DecryptedPayloadLease {
         let Some(client) = self.client.upgrade() else {
             return;
         };
-        let previous = client
-            .decrypted_payload_forwarding
-            .fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(previous > 0, "decrypted-payload forwarding lease underflow");
+        client.release_opt_in_lease(OptInLease::DecryptedPayload);
     }
 }
 
@@ -153,13 +167,7 @@ impl Drop for EncDecryptFailedLease {
         let Some(client) = self.client.upgrade() else {
             return;
         };
-        let previous = client
-            .enc_decrypt_failed_forwarding
-            .fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(
-            previous > 0,
-            "enc-decrypt-failure forwarding lease underflow"
-        );
+        client.release_opt_in_lease(OptInLease::EncDecryptFailed);
     }
 }
 
@@ -177,8 +185,7 @@ impl Drop for RawNodeLease {
         let Some(client) = self.client.upgrade() else {
             return;
         };
-        let previous = client.raw_node_forwarding.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(previous > 0, "raw-node forwarding lease underflow");
+        client.release_opt_in_lease(OptInLease::RawNode);
     }
 }
 
@@ -2920,20 +2927,10 @@ pub struct Client {
     /// its allocation-churn snapshot. Unset unless that builder method was used.
     pub(crate) alloc_meter: std::sync::OnceLock<Arc<wacore::stats::AllocMeter>>,
 
-    /// Number of consumers currently requesting `Event::RawNode` forwarding.
-    raw_node_forwarding: AtomicUsize,
-
-    /// Number of consumers currently requesting `Event::DecryptedPayload`
-    /// forwarding.
-    decrypted_payload_forwarding: AtomicUsize,
-
-    /// Number of consumers currently requesting `Event::EncDecryptFailed`
-    /// forwarding. Counted apart from `decrypted_payload_forwarding` so a
-    /// consumer that only watches failures does not turn on payload cloning,
-    /// and one that only watches successes pays nothing on the failure paths.
-    enc_decrypt_failed_forwarding: AtomicUsize,
-    /// Number of consumers requesting durable LID-PN mapping events.
-    pub(crate) lid_pn_mapping_events: AtomicUsize,
+    /// Consumer lease counts for the opt-in event streams, one 16-bit lane
+    /// per [`OptInLease`]. Counted apart so a consumer that only watches one
+    /// stream does not turn on work on the others' paths.
+    opt_in_leases: AtomicU64,
 
     /// Gate and publisher for `Event::SentFrame`. Behind an `Arc` because the
     /// noise sender task reads it; see

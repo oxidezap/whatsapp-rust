@@ -1,17 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use wacore::store::traits::{Backend, LidPnMappingEntry, LidPnMappingSnapshot};
+use wacore::store::traits::{Backend, LidPnMappingEntry};
 use wacore::types::events::{Event, EventKind, LidPnMappingsStored, StoredLidPnMapping};
 use wacore_binary::Jid;
 
-use crate::client::Client;
+use crate::client::{Client, OptInLease};
 
 /// Keeps [Event::LidPnMappingsStored] enabled for one consumer.
 ///
 /// Dropping the final lease disables these events. The lease does not keep
-/// the client alive.
+/// the client alive. Like the forwarding leases it gates, it does not
+/// fence: a batch already being stored when the last lease drops can
+/// still deliver its event.
 #[must_use = "dropping the lease immediately disables LID-PN mapping events"]
 pub struct LidPnMappingEventsLease {
     client: std::sync::Weak<Client>,
@@ -20,79 +21,56 @@ pub struct LidPnMappingEventsLease {
 impl Drop for LidPnMappingEventsLease {
     fn drop(&mut self) {
         if let Some(client) = self.client.upgrade() {
-            let previous = client.lid_pn_mapping_events.fetch_sub(1, Ordering::Relaxed);
-            debug_assert!(previous > 0, "LID-PN mapping events lease underflow");
+            client.release_opt_in_lease(OptInLease::LidPnMappingEvents);
         }
     }
 }
 
-const BULK_READ_THRESHOLD: usize = 16;
+/// Above this many writes, one full-table read per phase beats two indexed
+/// lookups per write; below it the scan would dwarf the batch on an
+/// established account.
+const BULK_READ_THRESHOLD: usize = 512;
 
-fn current(snapshot: &LidPnMappingSnapshot) -> Option<&LidPnMappingEntry> {
-    let lid = snapshot.by_lid.as_ref()?;
-    let phone = snapshot.by_phone.as_ref()?;
-    (lid.lid == phone.lid && lid.phone_number == phone.phone_number).then_some(lid)
+/// Stored owners for the phones and LIDs a batch can affect. A probe that
+/// failed to read is absent from its map, which suppresses only the pairs
+/// that probe would have decided.
+#[derive(Default)]
+struct Owners {
+    by_phone: HashMap<String, Option<LidPnMappingEntry>>,
+    by_lid: HashMap<String, Option<LidPnMappingEntry>>,
 }
 
-async fn read_snapshots(
-    backend: &dyn Backend,
-    writes: &[LidPnMappingEntry],
-) -> wacore::store::error::Result<Vec<LidPnMappingSnapshot>> {
-    if writes.len() < BULK_READ_THRESHOLD {
-        let mut snapshots = Vec::with_capacity(writes.len());
-        for write in writes {
-            snapshots.push(
-                backend
-                    .get_lid_pn_mapping_snapshot(&write.phone_number, &write.lid)
-                    .await?,
-            );
-        }
-        return Ok(snapshots);
-    }
-
-    // Initial pairing can sync thousands of pairs; avoid a query per pair.
-    let all = backend.get_all_lid_mappings().await?;
-    let lids: HashMap<&str, &LidPnMappingEntry> =
-        all.iter().map(|row| (row.lid.as_str(), row)).collect();
-    let mut phones: HashMap<&str, (&LidPnMappingEntry, bool)> = HashMap::new();
-    for row in &all {
-        match phones.get_mut(row.phone_number.as_str()) {
-            Some((owner, tied)) => {
-                if row.updated_at > owner.updated_at {
-                    *owner = row;
-                    *tied = false;
-                } else if row.updated_at == owner.updated_at && row.lid != owner.lid {
-                    *tied = true;
-                }
+impl Owners {
+    fn from_rows(
+        rows: &[LidPnMappingEntry],
+        phones: &HashSet<String>,
+        lids: &HashSet<String>,
+    ) -> Self {
+        let mut owners = Owners {
+            by_phone: phones.iter().map(|phone| (phone.clone(), None)).collect(),
+            by_lid: lids.iter().map(|lid| (lid.clone(), None)).collect(),
+        };
+        for row in rows {
+            if let Some(slot) = owners.by_lid.get_mut(&row.lid) {
+                *slot = Some(row.clone());
             }
-            None => {
-                phones.insert(row.phone_number.as_str(), (row, false));
+            if let Some(slot) = owners.by_phone.get_mut(&row.phone_number)
+                && slot
+                    .as_ref()
+                    .is_none_or(|owner| (row.updated_at, &row.lid) > (owner.updated_at, &owner.lid))
+            {
+                *slot = Some(row.clone());
             }
         }
+        owners
     }
-
-    let mut snapshots = Vec::with_capacity(writes.len());
-    for write in writes {
-        let phone = phones.get(write.phone_number.as_str());
-        if phone.is_some_and(|(_, tied)| *tied) {
-            // Let the backend resolve timestamp ties with its own lookup rules.
-            snapshots.push(
-                backend
-                    .get_lid_pn_mapping_snapshot(&write.phone_number, &write.lid)
-                    .await?,
-            );
-        } else {
-            snapshots.push(LidPnMappingSnapshot {
-                by_lid: lids.get(write.lid.as_str()).map(|row| (*row).clone()),
-                by_phone: phone.map(|(row, _)| (*row).clone()),
-            });
-        }
-    }
-    Ok(snapshots)
 }
 
 pub(super) struct MappingNotificationSnapshot {
-    before: Vec<LidPnMappingSnapshot>,
+    phones: HashSet<String>,
+    lids: HashSet<String>,
+    before: Owners,
+    bulk: bool,
 }
 
 impl Client {
@@ -102,24 +80,14 @@ impl Client {
     /// connecting to receive mappings learned during pairing. Disabled by
     /// default; while disabled, storing mappings does no extra reads.
     pub fn acquire_lid_pn_mapping_events(self: &Arc<Self>) -> LidPnMappingEventsLease {
-        let incremented = self
-            .lid_pn_mapping_events
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_add(1)
-            })
-            .is_ok();
-        assert!(incremented, "LID-PN mapping events lease counter overflow");
+        self.acquire_opt_in_lease(OptInLease::LidPnMappingEvents);
         LidPnMappingEventsLease {
             client: Arc::downgrade(self),
         }
     }
 
-    pub(super) fn lid_pn_mapping_events_enabled(&self) -> bool {
-        self.lid_pn_mapping_events.load(Ordering::Relaxed) != 0
-    }
-
-    pub(super) fn mapping_notification_enabled(&self) -> bool {
-        self.lid_pn_mapping_events_enabled()
+    fn mapping_notification_enabled(&self) -> bool {
+        self.opt_in_lease_enabled(OptInLease::LidPnMappingEvents)
             && self
                 .core
                 .event_bus
@@ -127,74 +95,125 @@ impl Client {
     }
 }
 
+async fn read_owners(
+    backend: &dyn Backend,
+    phones: &HashSet<String>,
+    lids: &HashSet<String>,
+    bulk: bool,
+) -> Owners {
+    if bulk {
+        match backend.get_all_lid_mappings().await {
+            Ok(rows) => return Owners::from_rows(&rows, phones, lids),
+            Err(error) => {
+                log::warn!("Bulk LID-PN mapping read failed, probing per pair: {error}");
+            }
+        }
+    }
+    let mut owners = Owners::default();
+    for phone in phones {
+        match backend.get_pn_mapping(phone).await {
+            Ok(owner) => {
+                owners.by_phone.insert(phone.clone(), owner);
+            }
+            Err(error) => {
+                log::warn!("Could not read LID-PN phone owner for notification: {error}");
+            }
+        }
+    }
+    for lid in lids {
+        match backend.get_lid_mapping(lid).await {
+            Ok(row) => {
+                owners.by_lid.insert(lid.clone(), row);
+            }
+            Err(error) => {
+                log::warn!("Could not read LID-PN mapping for notification: {error}");
+            }
+        }
+    }
+    owners
+}
+
+/// Capture the owners a batch may change, or `None` while the event is
+/// disabled. The probe set covers each written phone and LID plus the
+/// phone each written LID named before, whose owner can fall back to a
+/// surviving row when the written LID moves away.
 pub(super) async fn capture(
     client: &Client,
     writes: &[LidPnMappingEntry],
 ) -> Option<MappingNotificationSnapshot> {
-    match read_snapshots(client.persistence_manager.backend_ref(), writes).await {
-        Ok(before) => Some(MappingNotificationSnapshot { before }),
-        Err(error) => {
-            log::warn!("Could not read LID-PN mappings before storing them: {error}");
-            None
+    if !client.mapping_notification_enabled() {
+        return None;
+    }
+    let backend = client.persistence_manager.backend_ref();
+    let bulk = writes.len() >= BULK_READ_THRESHOLD;
+    let mut phones: HashSet<String> = writes.iter().map(|w| w.phone_number.clone()).collect();
+    let lids: HashSet<String> = writes.iter().map(|w| w.lid.clone()).collect();
+    if bulk {
+        match backend.get_all_lid_mappings().await {
+            Ok(rows) => {
+                for row in &rows {
+                    if lids.contains(&row.lid) {
+                        phones.insert(row.phone_number.clone());
+                    }
+                }
+                let before = Owners::from_rows(&rows, &phones, &lids);
+                return Some(MappingNotificationSnapshot {
+                    phones,
+                    lids,
+                    before,
+                    bulk,
+                });
+            }
+            Err(error) => {
+                log::warn!("Bulk LID-PN mapping read failed, probing per pair: {error}");
+            }
         }
     }
+    let mut before = read_owners(backend, &phones, &lids, false).await;
+    let previous_phones: HashSet<String> = before
+        .by_lid
+        .values()
+        .flatten()
+        .map(|row| row.phone_number.clone())
+        .filter(|phone| !phones.contains(phone))
+        .collect();
+    if !previous_phones.is_empty() {
+        let extra = read_owners(backend, &previous_phones, &HashSet::new(), false).await;
+        before.by_phone.extend(extra.by_phone);
+        phones.extend(previous_phones);
+    }
+    Some(MappingNotificationSnapshot {
+        phones,
+        lids,
+        before,
+        bulk: false,
+    })
 }
 
 impl MappingNotificationSnapshot {
+    /// Diff the captured owners against the stored state after the write.
+    /// An optional notification must not change the result of a storage
+    /// write that already completed, so read failures only suppress the
+    /// pairs they would have decided.
     pub(super) async fn changed_event(
         self,
         client: &Client,
         writes: &[LidPnMappingEntry],
     ) -> Option<Event> {
-        if !client.lid_pn_mapping_events_enabled() {
+        if !client.opt_in_lease_enabled(OptInLease::LidPnMappingEvents) {
             return None;
         }
-        let after = match read_snapshots(client.persistence_manager.backend_ref(), writes).await {
-            Ok(after) => after,
-            Err(error) => {
-                // An optional notification must not change the result of a
-                // storage write that already completed.
-                log::warn!("Could not read stored LID-PN mappings for notification: {error}");
-                return None;
-            }
-        };
-        let mut seen = HashSet::new();
-        let mut mappings = Vec::new();
-        for ((write, before), after) in writes.iter().zip(&self.before).zip(&after) {
-            let Some(now) = current(after) else {
-                continue;
-            };
-            if now.lid != write.lid || now.phone_number != write.phone_number {
-                continue;
-            }
-            if current(before)
-                .is_some_and(|old| old.lid == now.lid && old.phone_number == now.phone_number)
-            {
-                continue;
-            }
-            if !seen.insert((now.lid.as_str(), now.phone_number.as_str())) {
-                continue;
-            }
-            let previous_phone = before
-                .by_lid
-                .as_ref()
-                .filter(|old| old.phone_number != now.phone_number)
-                .map(|old| Jid::pn(old.phone_number.as_str()));
-            let previous_lid = before
-                .by_phone
-                .as_ref()
-                .filter(|old| old.lid != now.lid)
-                .map(|old| Jid::lid(old.lid.as_str()));
-            mappings.push(
-                StoredLidPnMapping::builder()
-                    .lid(Jid::lid(now.lid.as_str()))
-                    .phone(Jid::pn(now.phone_number.as_str()))
-                    .learning_source(now.learning_source.clone())
-                    .maybe_previous_lid(previous_lid)
-                    .maybe_previous_phone(previous_phone)
-                    .build(),
-            );
+        let after = read_owners(
+            client.persistence_manager.backend_ref(),
+            &self.phones,
+            &self.lids,
+            self.bulk,
+        )
+        .await;
+        if !client.opt_in_lease_enabled(OptInLease::LidPnMappingEvents) {
+            return None;
         }
+        let mappings = changed_mappings(&self.before, &after, writes);
         if mappings.is_empty() {
             None
         } else {
@@ -204,3 +223,93 @@ impl MappingNotificationSnapshot {
         }
     }
 }
+
+fn changed_mappings(
+    before: &Owners,
+    after: &Owners,
+    writes: &[LidPnMappingEntry],
+) -> Vec<StoredLidPnMapping> {
+    let mut mappings: Vec<StoredLidPnMapping> = Vec::new();
+    let mut emit =
+        |row: &LidPnMappingEntry, previous_lid: Option<Jid>, previous_phone: Option<Jid>| {
+            if let Some(existing) = mappings
+                .iter_mut()
+                .find(|m| &*m.lid.user == row.lid && &*m.phone.user == row.phone_number)
+            {
+                existing.previous_lid = existing.previous_lid.take().or(previous_lid);
+                existing.previous_phone = existing.previous_phone.take().or(previous_phone);
+                return;
+            }
+            mappings.push(
+                StoredLidPnMapping::builder()
+                    .lid(Jid::lid(row.lid.as_str()))
+                    .phone(Jid::pn(row.phone_number.as_str()))
+                    .learning_source(row.learning_source.clone())
+                    .maybe_previous_lid(previous_lid)
+                    .maybe_previous_phone(previous_phone)
+                    .build(),
+            );
+        };
+
+    // A phone whose owner changed: a written pair taking over, or a
+    // surviving pair regaining the phone when its owner moved away.
+    for (phone, after_owner) in &after.by_phone {
+        let (Some(after_row), Some(before_owner)) = (after_owner, before.by_phone.get(phone))
+        else {
+            continue;
+        };
+        if before_owner
+            .as_ref()
+            .is_some_and(|old| old.lid == after_row.lid)
+        {
+            continue;
+        }
+        let previous_lid = before_owner.as_ref().map(|old| Jid::lid(old.lid.as_str()));
+        let previous_phone = before
+            .by_lid
+            .get(&after_row.lid)
+            .and_then(|row| row.as_ref())
+            .filter(|old| old.phone_number != *phone)
+            .map(|old| Jid::pn(old.phone_number.as_str()));
+        emit(after_row, previous_lid, previous_phone);
+    }
+
+    // A written LID that changed phone and owns its new phone, when the
+    // phone-side diff did not already report it.
+    for write in writes {
+        let (Some(Some(after_row)), Some(before_row)) =
+            (after.by_lid.get(&write.lid), before.by_lid.get(&write.lid))
+        else {
+            continue;
+        };
+        if after_row.phone_number != write.phone_number
+            || before_row
+                .as_ref()
+                .is_some_and(|old| old.phone_number == after_row.phone_number)
+        {
+            continue;
+        }
+        let owns_phone = after
+            .by_phone
+            .get(&after_row.phone_number)
+            .is_some_and(|owner| owner.as_ref().is_some_and(|row| row.lid == after_row.lid));
+        if !owns_phone {
+            continue;
+        }
+        let previous_phone = before_row
+            .as_ref()
+            .map(|old| Jid::pn(old.phone_number.as_str()));
+        let previous_lid = before
+            .by_phone
+            .get(&after_row.phone_number)
+            .and_then(|owner| owner.as_ref())
+            .filter(|old| old.lid != after_row.lid)
+            .map(|old| Jid::lid(old.lid.as_str()));
+        emit(after_row, previous_lid, previous_phone);
+    }
+    mappings
+}
+
+#[cfg(test)]
+#[path = "events_tests.rs"]
+mod tests;
