@@ -11,7 +11,9 @@
 //! When multiple LIDs exist for the same phone number (rare), the most recent one
 //! (by `created_at` timestamp) is considered "current".
 
+use serde::Serialize;
 use std::sync::Arc;
+use wacore_binary::Jid;
 
 /// The source from which a LID-PN mapping was learned.
 ///
@@ -26,6 +28,7 @@ use std::sync::Arc;
 /// fresher mapping for the same phone (the PN→LID resolution direction; the
 /// LID→PN reverse map always takes the latest write).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, crate::WireEnum)]
+#[non_exhaustive]
 pub enum LearningSource {
     /// Mapping learned from usync (device sync) query response
     #[wire = "usync"]
@@ -65,6 +68,23 @@ pub enum LearningSource {
 }
 
 impl LearningSource {
+    /// Every variant, kept exhaustive by the wildcard-free match in this
+    /// crate's tests — downstream crates cannot match exhaustively on a
+    /// `#[non_exhaustive]` enum, so the list lives with the definition.
+    pub const ALL: &[Self] = &[
+        Self::Usync,
+        Self::PeerPnMessage,
+        Self::PeerLidMessage,
+        Self::RecipientLatestLid,
+        Self::MigrationSyncLatest,
+        Self::MigrationSyncOld,
+        Self::BlocklistActive,
+        Self::BlocklistInactive,
+        Self::Pairing,
+        Self::DeviceNotification,
+        Self::Other,
+    ];
+
     /// Parse from database string (unknown values map to Other)
     pub fn parse(s: &str) -> Self {
         Self::try_from(s).unwrap_or(Self::Other)
@@ -128,6 +148,143 @@ impl LidPnEntry {
     }
 }
 
+/// Payload for `Event::LidPnMappingsChanged`.
+///
+/// Contains only pairs whose stored association changed in this batch,
+/// including a surviving pair that regained a phone when its previous
+/// owner moved to another number. Rewriting an unchanged pair does not
+/// emit an event. Apply the batch as a set: rows describe the state after
+/// the whole batch, not a sequence of intermediate states.
+///
+/// Delivery is best-effort, like every bus event: a handler that refuses
+/// can drop it, so this is a change notification, not a durable log or a
+/// complete mirror feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct LidPnMappingsChanged {
+    /// Changed pairs, in write order, then fallback order for regained
+    /// pairs. Read after the storage write acknowledged the batch.
+    pub changes: Vec<LidPnMappingChange>,
+}
+
+/// One durable LID and phone number pair reported by
+/// [`LidPnMappingsChanged`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct LidPnMappingChange {
+    /// The LID.
+    pub lid: Jid,
+    /// The phone number now associated with the LID.
+    pub phone: Jid,
+    /// How the pair changed.
+    pub kind: LidPnMappingChangeKind,
+}
+
+impl LidPnMappingChange {
+    /// Whether this pair owns its phone number after the batch.
+    pub fn is_phone_owner(&self) -> bool {
+        match &self.kind {
+            LidPnMappingChangeKind::Learned { ownership, .. } => {
+                matches!(ownership, LidPnPhoneOwnership::Owner { .. })
+            }
+            LidPnMappingChangeKind::Regained { .. } => true,
+        }
+    }
+
+    /// Source that taught the client this mapping, when it was learned in
+    /// this batch.
+    pub fn learning_source(&self) -> Option<LearningSource> {
+        match &self.kind {
+            LidPnMappingChangeKind::Learned { source, .. } => Some(*source),
+            LidPnMappingChangeKind::Regained { .. } => None,
+        }
+    }
+
+    /// LID that owned the phone before the batch, when it is known to
+    /// have changed hands. `None` covers both an unclaimed phone and a
+    /// previous owner the backend could not read; match on
+    /// [`LidPnPreviousOwner`] to tell those apart.
+    pub fn previous_lid(&self) -> Option<&Jid> {
+        match &self.kind {
+            LidPnMappingChangeKind::Learned {
+                ownership:
+                    LidPnPhoneOwnership::Owner {
+                        previous_owner: LidPnPreviousOwner::Lid(previous_lid),
+                    },
+                ..
+            } => Some(previous_lid),
+            LidPnMappingChangeKind::Learned { .. } => None,
+            LidPnMappingChangeKind::Regained { previous_lid } => Some(previous_lid),
+        }
+    }
+
+    /// Phone this LID named before the batch, when it moved.
+    pub fn previous_phone(&self) -> Option<&Jid> {
+        match &self.kind {
+            LidPnMappingChangeKind::Learned { previous_phone, .. } => previous_phone.as_ref(),
+            LidPnMappingChangeKind::Regained { .. } => None,
+        }
+    }
+}
+
+/// How a stored LID-PN pair changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum LidPnMappingChangeKind {
+    /// The pair was learned in this batch and its stored association is
+    /// new or moved.
+    Learned {
+        /// Source that taught the client this mapping.
+        source: LearningSource,
+        /// Whether the pair owns its phone after the batch.
+        ownership: LidPnPhoneOwnership,
+        /// Phone this LID named before the batch, when it moved.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        previous_phone: Option<Jid>,
+    },
+    /// The pair was not learned in this batch; it regained its phone when
+    /// the previous owner moved to another number.
+    Regained {
+        /// LID that owned the phone before the batch.
+        previous_lid: Jid,
+    },
+}
+
+/// Whether a learned pair owns its phone number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum LidPnPhoneOwnership {
+    /// The pair is the stored owner of its phone.
+    Owner {
+        /// Who owned the phone before the batch.
+        previous_owner: LidPnPreviousOwner,
+    },
+    /// A historical LID for an already-owned phone: it resolves by LID,
+    /// but the phone still belongs to `current_owner_lid`.
+    Historical {
+        /// LID that owns the phone.
+        current_owner_lid: Jid,
+    },
+}
+
+/// Who owned a phone before a batch, as far as the backend could read.
+/// `Unknown` is distinct from `Unclaimed`: the new owner is still
+/// reported, but a host moving state filed under the previous owner
+/// cannot tell a takeover from a first claim without it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum LidPnPreviousOwner {
+    /// No other LID owned the phone before the batch.
+    Unclaimed,
+    /// Another LID owned the phone before the batch.
+    Lid(Jid),
+    /// The previous owner could not be read.
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +312,34 @@ mod tests {
 
         // Unknown string should map to Other
         assert_eq!(LearningSource::parse("unknown"), LearningSource::Other);
+    }
+
+    #[test]
+    fn all_is_exhaustive() {
+        // Wildcard-free on purpose — a new variant breaks compilation here
+        // until it is appended to `ALL` (and the count below).
+        fn arm_count(s: LearningSource) -> usize {
+            match s {
+                LearningSource::Usync
+                | LearningSource::PeerPnMessage
+                | LearningSource::PeerLidMessage
+                | LearningSource::RecipientLatestLid
+                | LearningSource::MigrationSyncLatest
+                | LearningSource::MigrationSyncOld
+                | LearningSource::BlocklistActive
+                | LearningSource::BlocklistInactive
+                | LearningSource::Pairing
+                | LearningSource::DeviceNotification
+                | LearningSource::Other => 11,
+            }
+        }
+        assert_eq!(LearningSource::ALL.len(), arm_count(LearningSource::Other));
+        for (idx, src) in LearningSource::ALL.iter().enumerate() {
+            assert!(
+                !LearningSource::ALL[..idx].contains(src),
+                "duplicate {src:?}"
+            );
+        }
     }
 
     #[test]

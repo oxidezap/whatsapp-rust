@@ -27,6 +27,10 @@ use wacore_binary::Jid;
 use waproto::protobuf::Enumeration;
 use waproto::whatsapp::ADVEncryptionType;
 
+mod lid_pn_lookup;
+use lid_pn_lookup::put_lid_mappings_reporting_tx;
+use lid_pn_lookup::{LidPnLookupDirection, LidPnMappingLookup, read_lid_pn_mapping};
+
 #[derive(diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::Binary)]
 struct AppStateIndexMac(Option<[u8; 32]>);
@@ -527,51 +531,6 @@ const DEVICE_REGISTRY_COLUMNS: (
     device_registry::phash,
     device_registry::raw_id,
 );
-
-enum LidPnLookupDirection {
-    Lid,
-    Phone,
-}
-
-enum LidPnMappingLookup<'a> {
-    Lid(&'a str),
-    Phone(&'a str),
-}
-
-#[inline(never)]
-fn read_lid_pn_mapping(
-    conn: &mut SqliteConnection,
-    device_id: i32,
-    lookup: LidPnMappingLookup<'_>,
-) -> Result<Option<LidPnMappingEntry>> {
-    let query = lid_pn_mapping::table
-        .filter(lid_pn_mapping::device_id.eq(device_id))
-        .select((
-            lid_pn_mapping::lid,
-            lid_pn_mapping::phone_number,
-            lid_pn_mapping::created_at,
-            lid_pn_mapping::learning_source,
-            lid_pn_mapping::updated_at,
-        ));
-    let row: Option<(String, String, i64, String, i64)> = match lookup {
-        LidPnMappingLookup::Lid(lid) => query.filter(lid_pn_mapping::lid.eq(lid)).first(conn),
-        LidPnMappingLookup::Phone(phone) => query
-            .filter(lid_pn_mapping::phone_number.eq(phone))
-            .order(lid_pn_mapping::updated_at.desc())
-            .first(conn),
-    }
-    .optional()
-    .map_err(database_error)?;
-    Ok(row.map(
-        |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
-            lid,
-            phone_number,
-            created_at,
-            updated_at,
-            learning_source,
-        },
-    ))
-}
 
 type DeviceRegistryRow = (String, String, i64, Option<String>, Option<i32>);
 
@@ -5472,31 +5431,30 @@ impl ProtocolStore for SqliteStore {
     async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
         self.put_lid_mappings(std::slice::from_ref(entry)).await
     }
-
     async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
+        use wacore::store::lid_pn_changes::LidPnChangeReporting;
+        self.put_lid_mappings_reporting(entries, LidPnChangeReporting::Disabled)
+            .await
+            .map(|_| ())
+    }
+    async fn put_lid_mappings_reporting(
+        &self,
+        entries: &[LidPnMappingEntry],
+        reporting: wacore::store::lid_pn_changes::LidPnChangeReporting,
+    ) -> Result<Vec<wacore::store::lid_pn_changes::LidPnStoredChange>> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let device_id = self.device_id;
-        // Share the batch across retry attempts via Arc so no retry re-clones
-        // the Vec. `with_retry` invokes `make_op` once per attempt; we only
-        // bump the Arc refcount.
         let entries: Arc<Vec<LidPnMappingEntry>> = Arc::new(entries.to_vec());
-        self.with_retry("put_lid_mappings", move || {
+        self.with_retry("put_lid_mappings_reporting", move || {
             let entries = Arc::clone(&entries);
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction::<_, DieselError, _>(|conn| {
-                    for entry in entries.iter() {
-                        crate::upsert_queries::UpsertLidPnMapping { entry, device_id }
-                            .execute(conn)?;
-                    }
-                    Ok(())
-                })
+                put_lid_mappings_reporting_tx(conn, device_id, &entries, reporting)
             })
         })
         .await
     }
-
     async fn get_all_lid_mappings(&self) -> Result<Vec<LidPnMappingEntry>> {
         // On the write queue: the startup warm-up feeds these rows into
         // `LidPnCache::add_guarded`, whose LID side replaces unconditionally, so

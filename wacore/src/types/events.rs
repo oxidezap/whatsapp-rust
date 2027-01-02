@@ -2,6 +2,8 @@ use crate::stanza::BusinessSubscription;
 use crate::time::Timestamp;
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::chat_theme::ChatTheme;
+pub use crate::types::lid_pn::{LidPnMappingChange, LidPnMappingsChanged};
+pub use crate::types::lid_pn::{LidPnMappingChangeKind, LidPnPhoneOwnership, LidPnPreviousOwner};
 use crate::types::message::{MessageEditOrigin, MessageInfo};
 use crate::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use bytes::Bytes;
@@ -405,6 +407,7 @@ pub enum EventKind {
     UsernameSet,
     UsernameDelete,
     OwnUsernameUpdate,
+    LidPnMappingsChanged,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -481,54 +484,6 @@ const _: () = {
         i += 1;
     }
 };
-
-/// A set of [`EventKind`]s a handler wants delivered. Producers can query the
-/// aggregate interest before building expensive payloads, and dispatch avoids
-/// allocating an `Arc<Event>` when no handler wants the kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EventInterest(u128);
-
-impl EventInterest {
-    /// Every kind. Default for handlers that don't narrow their interest.
-    pub const ALL: EventInterest = EventInterest(u128::MAX);
-
-    /// No kinds.
-    pub const fn none() -> Self {
-        EventInterest(0)
-    }
-
-    /// Interest in exactly the given kinds.
-    pub fn of(kinds: &[EventKind]) -> Self {
-        let mut bits = 0u128;
-        let mut i = 0;
-        while i < kinds.len() {
-            bits |= 1u128 << (kinds[i] as u8);
-            i += 1;
-        }
-        EventInterest(bits)
-    }
-
-    /// Add a kind to the set.
-    pub const fn with(self, kind: EventKind) -> Self {
-        EventInterest(self.0 | (1u128 << (kind as u8)))
-    }
-
-    /// Whether `kind` is in the set.
-    #[inline]
-    pub const fn wants(self, kind: EventKind) -> bool {
-        self.0 & (1u128 << (kind as u8)) != 0
-    }
-
-    /// Set union, for aggregating the interests of several handlers behind one
-    /// bus registration.
-    pub const fn union(self, other: Self) -> Self {
-        EventInterest(self.0 | other.0)
-    }
-
-    const fn words(self) -> (u64, u64) {
-        (self.0 as u64, (self.0 >> 64) as u64)
-    }
-}
 
 /// Host-implementable synchronous delivery on the core bus dispatch path.
 ///
@@ -703,7 +658,9 @@ struct HandlerSnapshot {
 }
 
 mod dispatch;
+mod interest;
 pub use dispatch::{DetachedDrain, GuaranteedDispatch};
+pub use interest::EventInterest;
 
 /// One event a bounded handler refused while a guaranteed section was open,
 /// retained with exactly the handlers that have not accepted it yet. Retrying
@@ -2256,6 +2213,9 @@ pub enum Event {
     /// another device (`AccountSyncUsernameNotification`). The raw
     /// [`Event::MexNotification`] is also delivered.
     OwnUsernameUpdate(OwnUsernameUpdate),
+
+    /// LID-PN pairs whose durable ownership changed; opt-in, once per batch.
+    LidPnMappingsChanged(LidPnMappingsChanged),
 }
 
 /// A linked WhatsApp Business agent.
@@ -2593,6 +2553,7 @@ impl Event {
             Event::UsernameSet(_) => EventKind::UsernameSet,
             Event::UsernameDelete(_) => EventKind::UsernameDelete,
             Event::OwnUsernameUpdate(_) => EventKind::OwnUsernameUpdate,
+            Event::LidPnMappingsChanged(_) => EventKind::LidPnMappingsChanged,
         }
     }
 
@@ -4555,12 +4516,12 @@ mod tests {
         assert_eq!(EventKind::UsernameSet as u8, 88);
         assert_eq!(EventKind::UsernameDelete as u8, 89);
         assert_eq!(EventKind::OwnUsernameUpdate as u8, 90);
+        assert_eq!(EventKind::LidPnMappingsChanged as u8, 91);
     }
-
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 91);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::OwnUsernameUpdate));
+        assert_eq!(EventKind::ALL.len(), 92);
+        assert_eq!(EventKind::ALL[91], EventKind::LidPnMappingsChanged);
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);

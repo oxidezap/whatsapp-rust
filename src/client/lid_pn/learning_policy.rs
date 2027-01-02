@@ -52,6 +52,9 @@ pub(super) fn lid_pn_write_policy(
         LearningSource::Other | LearningSource::Pairing | LearningSource::DeviceNotification => {
             (lid_unseen, lid_known_mismatch)
         }
+        // A source added after this policy was written is observational
+        // until its write policy is decided here.
+        _ => (lid_unseen, lid_known_mismatch),
     }
 }
 

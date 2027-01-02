@@ -4,6 +4,7 @@ pub mod commands;
 pub mod device;
 pub mod error;
 pub mod in_memory;
+pub mod lid_pn_changes;
 pub mod mobile_session;
 pub use mobile_session::{
     MobileDeviceKeys, MobileSessionBinding, StoredMobilePlatform, StoredMobileRole,

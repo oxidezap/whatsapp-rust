@@ -21,7 +21,12 @@ use super::Client;
 use crate::lid_pn_cache::{LearningSource, LidPnEntry, is_stale_source};
 
 mod cache_lookup;
+mod errors;
+mod events;
 pub(crate) use cache_lookup::DurablePhoneMatch;
+pub(crate) use errors::ScopedLearnError;
+pub use errors::{MappingLearningError, MappingStoreError};
+pub use events::LidPnMappingEventsLease;
 mod learning_policy;
 #[cfg(test)]
 use learning_policy::lid_pn_write_policy;
@@ -32,76 +37,6 @@ mod record_tests;
 mod replacement_tests;
 mod scoped_learn;
 pub(crate) use pair_verdict::PairVerdict;
-
-/// Failure while recording or persisting LID and phone-number mappings.
-#[derive(thiserror::Error)]
-#[non_exhaustive]
-pub enum MappingLearningError {
-    #[error("client ownership unavailable during mapping persistence")]
-    ClientUnavailable,
-    #[error("owned mapping learning worker stopped")]
-    WorkerStopped,
-    #[error("single mapping persistence received multiple rows")]
-    InvalidSingleBatch,
-    #[error("persisting LID-PN mapping: {0}")]
-    StoreSingle(#[source] MappingStoreError),
-    #[error("persisting LID-PN mapping batch: {0}")]
-    StoreBatch(#[source] MappingStoreError),
-    #[error("reading a durable LID-PN mapping: {0}")]
-    StoreRead(#[source] MappingStoreError),
-    #[error("LID-PN phone ownership timestamp cannot be advanced")]
-    OrderingExhausted,
-}
-
-/// A scoped learn stopped at mutation admission because its scope moved
-/// or retired before any side effect. Split from `Learn` so the scoped
-/// caller (the cold DM lookup) can stop its send stale instead of
-/// falling back on a verdict learned under a successor account.
-#[derive(Debug)]
-pub(crate) enum ScopedLearnError {
-    Stale,
-    Learn(MappingLearningError),
-}
-
-impl From<MappingLearningError> for ScopedLearnError {
-    fn from(error: MappingLearningError) -> Self {
-        ScopedLearnError::Learn(error)
-    }
-}
-
-/// Storage failure while persisting a LID-to-phone-number mapping.
-#[derive(Debug)]
-pub struct MappingStoreError(Box<wacore::store::error::StoreError>);
-
-impl MappingStoreError {
-    pub(crate) fn new(error: wacore::store::error::StoreError) -> Self {
-        Self(Box::new(error))
-    }
-
-    /// The backend error retained by the mapping operation.
-    pub fn store_error(&self) -> &wacore::store::error::StoreError {
-        self.0.as_ref()
-    }
-}
-
-impl std::fmt::Display for MappingStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self.store_error(), f)
-    }
-}
-
-impl std::error::Error for MappingStoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.store_error())
-    }
-}
-
-impl std::fmt::Debug for MappingLearningError {
-    #[inline(never)]
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
 
 /// Exclusive upper bound for the device-id range we iterate when migrating
 /// PN→LID. WhatsApp's protocol caps companion devices well below this, but
@@ -676,16 +611,21 @@ impl Client {
         }
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
+        let mut notification = None;
         let storage = self
             .persist_lid_pn_batch_guarded(
                 entries.clone(),
                 &migration_work,
                 MappingCardinality::Batch,
                 None,
+                &mut notification,
                 guard,
             )
             .await?;
         drop(publication);
+        if let Some(event) = notification {
+            self.core.event_bus.dispatch(event);
+        }
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
@@ -1121,16 +1061,21 @@ impl Client {
             let _ = recorded.send(());
         }
         // Pending migration survives a failed persist.
+        let mut notification = None;
         let storage = self
             .persist_lid_pn_batch_guarded(
                 entries.clone(),
                 &migration_work,
                 mode.cardinality,
                 adopted_at,
+                &mut notification,
                 &guard,
             )
             .await?;
         drop(publication);
+        if let Some(event) = notification {
+            self.core.event_bus.dispatch(event);
+        }
         let mut token_complete = vec![true; storage.len()];
         if let Some(scope) = &scope {
             // Token repair inside the ownership reservation, so
@@ -1215,6 +1160,7 @@ impl Client {
         migration_work: &[MigrationWork],
         cardinality: MappingCardinality,
         adopted_at: Option<i64>,
+        notification: &mut Option<wacore::types::events::Event>,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
         // The storage row copies `lid`/`phone_number` into `String`s because
@@ -1251,20 +1197,21 @@ impl Client {
             }
             return Ok(storage);
         }
-        let backend = self.persistence_manager.backend();
-        if cardinality == MappingCardinality::Single {
-            if writes.len() != 1 {
-                return Err(MappingLearningError::InvalidSingleBatch);
-            }
-            backend.put_lid_mapping(&writes[0]).await.map_err(|error| {
-                MappingLearningError::StoreSingle(MappingStoreError::new(error))
-            })?;
-        } else {
-            backend
-                .put_lid_mappings(&writes)
-                .await
-                .map_err(|error| MappingLearningError::StoreBatch(MappingStoreError::new(error)))?;
+        if cardinality == MappingCardinality::Single && writes.len() != 1 {
+            return Err(MappingLearningError::InvalidSingleBatch);
         }
+        let backend = self.persistence_manager.backend();
+        let changes = backend
+            .put_lid_mappings_reporting(&writes, self.mapping_change_reporting())
+            .await
+            .map_err(|error| match cardinality {
+                MappingCardinality::Single => {
+                    MappingLearningError::StoreSingle(MappingStoreError::new(error))
+                }
+                MappingCardinality::Batch => {
+                    MappingLearningError::StoreBatch(MappingStoreError::new(error))
+                }
+            })?;
 
         for (entry, work) in entries.iter().zip(migration_work) {
             if *work == MigrationWork::ReverseOnly {
@@ -1274,6 +1221,7 @@ impl Client {
                 .mark_persisted(&entry.phone_number, &entry.lid)
                 .await;
         }
+        *notification = events::changed_event(changes);
         Ok(storage)
     }
 
@@ -2509,11 +2457,11 @@ mod tests {
             let raw = probe.backend.clone();
             let (release, gate) = async_channel::unbounded();
             let (entered, arrived) = async_channel::unbounded();
-            probe.gate_method = "after:put_lid_mappings";
+            probe.gate_method = "after:put_lid_mappings_reporting";
             probe.gate = Some(gate);
             probe.entered = Some(entered);
             if fail_after_ack {
-                probe.fail_after_method = Some("put_lid_mappings");
+                probe.fail_after_method = Some("put_lid_mappings_reporting");
             }
             let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
             let phone = "12025550174";
@@ -2601,7 +2549,7 @@ mod tests {
         let raw = probe.backend.clone();
         let (release, gate) = async_channel::unbounded();
         let (entered, arrived) = async_channel::unbounded();
-        probe.gate_method = "after:put_lid_mappings";
+        probe.gate_method = "after:put_lid_mappings_reporting";
         probe.gate = Some(gate);
         probe.entered = Some(entered);
         let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
@@ -2985,20 +2933,9 @@ mod tests {
 
     // ── WA Web `createLidPnMappings` switch(learningSource) parity ─────────
 
-    /// Every non-default `LearningSource`, for the pure decision table below.
-    const ALL_SOURCES: [LearningSource; 11] = [
-        LearningSource::Usync,
-        LearningSource::PeerPnMessage,
-        LearningSource::PeerLidMessage,
-        LearningSource::RecipientLatestLid,
-        LearningSource::MigrationSyncLatest,
-        LearningSource::MigrationSyncOld,
-        LearningSource::BlocklistActive,
-        LearningSource::BlocklistInactive,
-        LearningSource::Pairing,
-        LearningSource::DeviceNotification,
-        LearningSource::Other,
-    ];
+    /// Every `LearningSource`, for the pure decision table below. The list
+    /// lives with the enum in wacore, where an exhaustive match can pin it.
+    const ALL_SOURCES: &[LearningSource] = LearningSource::ALL;
 
     /// Pure decision table for [`lid_pn_write_policy`], mirroring WA Web's
     /// `createLidPnMappings` `switch (learningSource)`. Columns are
@@ -3007,7 +2944,7 @@ mod tests {
     #[test]
     fn test_lid_pn_write_policy_switch_matrix() {
         // Brand-new LID: every source writes it, none needs a re-query.
-        for src in ALL_SOURCES {
+        for &src in ALL_SOURCES {
             assert_eq!(
                 lid_pn_write_policy(src, true, false),
                 (true, false),
@@ -3016,7 +2953,7 @@ mod tests {
         }
 
         // Exact match already cached: no source rewrites, none re-queries.
-        for src in ALL_SOURCES {
+        for &src in ALL_SOURCES {
             assert_eq!(
                 lid_pn_write_policy(src, false, true),
                 (false, false),
@@ -3066,7 +3003,7 @@ mod tests {
         assert!(is_stale_source(LearningSource::BlocklistInactive));
         // Every other source must be non-stale. Iterates ALL_SOURCES, which
         // `all_sources_is_exhaustive` keeps in step with the enum.
-        for src in ALL_SOURCES {
+        for &src in ALL_SOURCES {
             if matches!(
                 src,
                 LearningSource::MigrationSyncOld | LearningSource::BlocklistInactive
@@ -3074,43 +3011,6 @@ mod tests {
                 continue;
             }
             assert!(!is_stale_source(src), "{src:?} is not stale");
-        }
-    }
-
-    /// Keeps `ALL_SOURCES` (a hand-written array the policy tests iterate) in
-    /// sync with the enum: the wildcard-free match below fails to compile when
-    /// a `LearningSource` variant is added, and its arm count is asserted equal
-    /// to `ALL_SOURCES.len()`, so a new variant must be appended to both.
-    #[test]
-    fn all_sources_is_exhaustive() {
-        fn arm_count(s: LearningSource) -> usize {
-            // Wildcard-free on purpose — a new variant breaks compilation here.
-            match s {
-                LearningSource::Usync
-                | LearningSource::PeerPnMessage
-                | LearningSource::PeerLidMessage
-                | LearningSource::RecipientLatestLid
-                | LearningSource::MigrationSyncLatest
-                | LearningSource::MigrationSyncOld
-                | LearningSource::BlocklistActive
-                | LearningSource::BlocklistInactive
-                | LearningSource::Pairing
-                | LearningSource::DeviceNotification
-                | LearningSource::Other => 11,
-            }
-        }
-        assert_eq!(
-            ALL_SOURCES.len(),
-            arm_count(LearningSource::Other),
-            "add the new LearningSource variant to ALL_SOURCES (and the match above)"
-        );
-        // Reject duplicates: a repeated entry could pad the length back to the
-        // arm count while a variant is silently missing.
-        for (idx, src) in ALL_SOURCES.iter().enumerate() {
-            assert!(
-                !ALL_SOURCES[..idx].contains(src),
-                "ALL_SOURCES contains duplicate {src:?}"
-            );
         }
     }
 

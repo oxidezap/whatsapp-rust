@@ -313,12 +313,14 @@ async fn resume_persists_a_newer_confirmation_of_the_durable_pair() {
     else {
         panic!("resume did not retry the live write");
     };
+    let mut notification = None;
     let rows = client
         .persist_lid_pn_batch_guarded(
             vec![entry],
             &[MigrationWork::Full],
             MappingCardinality::Single,
             None,
+            &mut notification,
             &guard,
         )
         .await

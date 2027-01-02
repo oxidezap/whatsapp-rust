@@ -2,7 +2,6 @@
 //! Atomic-mode probes delegate to the real memory backend and inject errors before
 //! its commit boundary. Regression tests require preservation and replay in that mode.
 #![cfg(not(target_arch = "wasm32"))]
-
 use bytes::Bytes;
 use std::sync::{
     Arc,

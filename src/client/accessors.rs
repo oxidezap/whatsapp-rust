@@ -14,6 +14,30 @@ pub struct IdentityTags {
 }
 
 impl Client {
+    pub(crate) fn acquire_opt_in_lease(&self, lease: OptInLease) {
+        let shift = lease.shift();
+        let incremented = self
+            .opt_in_leases
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                let count = (word >> shift) & 0xffff;
+                (count < 0xffff).then_some(word + (1 << shift))
+            })
+            .is_ok();
+        assert!(incremented, "opt-in lease counter overflow");
+    }
+
+    pub(crate) fn release_opt_in_lease(&self, lease: OptInLease) {
+        let shift = lease.shift();
+        let previous = self.opt_in_leases.fetch_sub(1 << shift, Ordering::Relaxed);
+        debug_assert!((previous >> shift) & 0xffff > 0, "opt-in lease underflow");
+    }
+
+    pub(crate) fn opt_in_lease_enabled(&self, lease: OptInLease) -> bool {
+        (self.opt_in_leases.load(Ordering::Relaxed) >> lease.shift()) & 0xffff != 0
+    }
+}
+
+impl Client {
     /// Whether a finished connection will be retried by [`Self::run`].
     pub fn auto_reconnect_enabled(&self) -> bool {
         self.session_state.load(Ordering::Acquire)
@@ -428,20 +452,14 @@ impl Client {
     ///
     /// `Event::RawNode` remains enabled until every acquired lease is dropped.
     pub fn acquire_raw_node_forwarding(self: &Arc<Self>) -> RawNodeLease {
-        let incremented = self
-            .raw_node_forwarding
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_add(1)
-            })
-            .is_ok();
-        assert!(incremented, "raw-node forwarding lease counter overflow");
+        self.acquire_opt_in_lease(OptInLease::RawNode);
         RawNodeLease {
             client: Arc::downgrade(self),
         }
     }
 
     pub(crate) fn raw_node_forwarding_enabled(&self) -> bool {
-        self.raw_node_forwarding.load(Ordering::Relaxed) != 0
+        self.opt_in_lease_enabled(OptInLease::RawNode)
     }
 
     /// Acquire decrypted-payload forwarding for one consumer.
@@ -452,23 +470,14 @@ impl Client {
     ///
     /// [`Event::DecryptedPayload`]: wacore::types::events::Event::DecryptedPayload
     pub fn acquire_decrypted_payload_forwarding(self: &Arc<Self>) -> DecryptedPayloadLease {
-        let incremented = self
-            .decrypted_payload_forwarding
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_add(1)
-            })
-            .is_ok();
-        assert!(
-            incremented,
-            "decrypted-payload forwarding lease counter overflow"
-        );
+        self.acquire_opt_in_lease(OptInLease::DecryptedPayload);
         DecryptedPayloadLease {
             client: Arc::downgrade(self),
         }
     }
 
     pub(crate) fn decrypted_payload_forwarding_enabled(&self) -> bool {
-        self.decrypted_payload_forwarding.load(Ordering::Relaxed) != 0
+        self.opt_in_lease_enabled(OptInLease::DecryptedPayload)
     }
 
     /// Acquire per-`<enc>` decrypt-failure forwarding for one consumer.
@@ -485,23 +494,14 @@ impl Client {
     ///
     /// [`Event::EncDecryptFailed`]: wacore::types::events::Event::EncDecryptFailed
     pub fn acquire_enc_decrypt_failed_forwarding(self: &Arc<Self>) -> EncDecryptFailedLease {
-        let incremented = self
-            .enc_decrypt_failed_forwarding
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_add(1)
-            })
-            .is_ok();
-        assert!(
-            incremented,
-            "enc-decrypt-failure forwarding lease counter overflow"
-        );
+        self.acquire_opt_in_lease(OptInLease::EncDecryptFailed);
         EncDecryptFailedLease {
             client: Arc::downgrade(self),
         }
     }
 
     pub(crate) fn enc_decrypt_failed_forwarding_enabled(&self) -> bool {
-        self.enc_decrypt_failed_forwarding.load(Ordering::Relaxed) != 0
+        self.opt_in_lease_enabled(OptInLease::EncDecryptFailed)
     }
 
     /// Acquire sent-frame forwarding for one consumer.

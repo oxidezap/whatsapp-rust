@@ -3777,11 +3777,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     assert_eq!(retry_slot, 2 * size_of::<usize>());
     assert_eq!(decrypt_slot, 2 * size_of::<usize>());
     assert!(slots < legacy_slots);
-    // Pool coordination lives behind an Arc; only the resolved width adds
-    // a word to Client compared with the original single-permit design.
+    // Pool coordination lives behind an Arc; only its width adds a word.
     expected += size_of::<usize>();
     expected += size_of::<std::sync::OnceLock<Box<wasa::WasaRootManager>>>();
-    // This checkpoint exists only in test builds and must not raise the production base.
     expected += size_of::<std::sync::Mutex<Option<oneshot::Sender<()>>>>();
     // The fatal-sync outcome gate is test-only too; charge its cell by
     // representation rather than raising the fixed base.
@@ -3796,6 +3794,8 @@ fn client_size_pins_runtime_cache_config_saving() {
     if cfg!(feature = "ureq-client") {
         expected += size_of::<crate::http::AnyHttpClient>();
     }
+    // Four opt-in lease counters share one atomic word, not a word each.
+    expected = expected + size_of::<AtomicU64>() - 3 * size_of::<AtomicUsize>();
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()
