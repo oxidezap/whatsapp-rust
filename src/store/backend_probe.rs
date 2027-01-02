@@ -506,7 +506,7 @@ macro_rules! forward_domains {
                         )));
                     }
                     let result = if let Some(after) = after {
-                        let mut result = Ok(DeviceRegistryDelta::default());
+                        let mut result = Ok(());
                         let mut changes = Vec::new();
                         for (index, record) in records.into_iter().enumerate() {
                             if index == after {
@@ -523,7 +523,11 @@ macro_rules! forward_domains {
                                 }
                             }
                         }
-                        result.map(|_| changes.into())
+                        let delta = DeviceRegistryDelta::from(changes);
+                        match result {
+                            Ok(_) => Ok(delta),
+                            Err(error) => Err(delta.with_failure(error)),
+                        }
                     } else {
                         self.backend.update_device_lists(records).await
                     };
@@ -574,7 +578,7 @@ macro_rules! forward_domains {
                         .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
                         .or(self.fail_device_lists_after);
                     let result = if let Some(after) = after {
-                        let mut result = Ok(DeviceRegistryDelta::default());
+                        let mut result = Ok(());
                         let mut changes = Vec::new();
                         for (index, (record, update)) in records.into_iter().zip(updates).enumerate() {
                             if index == after {
@@ -591,7 +595,11 @@ macro_rules! forward_domains {
                                 }
                             }
                         }
-                        result.map(|_| changes.into())
+                        let delta = DeviceRegistryDelta::from(changes);
+                        match result {
+                            Ok(_) => Ok(delta),
+                            Err(error) => Err(delta.with_failure(error)),
+                        }
                     } else {
                         self.backend.update_device_lists_with_account_types(records, updates).await
                     };

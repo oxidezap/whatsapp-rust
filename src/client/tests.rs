@@ -30,7 +30,7 @@ async fn replacing_status_privacy_releases_the_assembled_copy() {
         proto
     };
     persistence_manager
-        .persist_status_privacy(&first)
+        .persist_status_privacy(&first, std::sync::Weak::new())
         .await
         .unwrap();
     let held = persistence_manager
@@ -56,7 +56,7 @@ async fn replacing_status_privacy_releases_the_assembled_copy() {
         proto
     };
     persistence_manager
-        .persist_status_privacy(&second)
+        .persist_status_privacy(&second, std::sync::Weak::new())
         .await
         .unwrap();
     drop(held);

@@ -1579,7 +1579,9 @@ pub trait ProtocolStore: Send + Sync {
     async fn update_device_list(&self, record: DeviceListRecord) -> Result<DeviceRegistryDelta>;
 
     /// Batched variant of `update_device_list`. Backends should override with
-    /// a single transaction; the default loops for correctness. Important on
+    /// a single transaction. The default writes each row separately and
+    /// returns acknowledged changes in [`crate::store::error::StoreError::PartialDeviceRegistryWrite`]
+    /// if a later row fails. Important on
     /// usync of large groups, where the per-row commit + spawn_blocking
     /// overhead dominates wall-clock time when called once per participant.
     async fn update_device_lists(
@@ -1589,7 +1591,10 @@ pub trait ProtocolStore: Send + Sync {
         let updates = std::iter::repeat_n(DeviceAccountTypeUpdate::Preserve, records.len());
         let mut changes = Vec::new();
         for (record, _) in device_registry_batch(records, updates) {
-            changes.extend(self.update_device_list(record).await?.into_changes());
+            match self.update_device_list(record).await {
+                Ok(delta) => changes.extend(delta.into_changes()),
+                Err(error) => return Err(DeviceRegistryDelta::from(changes).with_failure(error)),
+            }
         }
         Ok(changes.into())
     }

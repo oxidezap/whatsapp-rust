@@ -12,37 +12,18 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 use wacore::appstate_sync::AppStateMutationPersistence;
 use wacore::runtime::{AbortHandle, Runtime, ShutdownSignal, wait_for_shutdown};
-
-type DeviceSaveResult = Result<Option<wacore::types::events::StatusPrivacyChanged>, StoreError>;
-
-#[cfg(not(target_arch = "wasm32"))]
-type PendingDeviceSave = wacore::runtime::BoxFuture<'static, DeviceSaveResult>;
-#[cfg(target_arch = "wasm32")]
-type PendingDeviceSave =
-    send_wrapper::SendWrapper<wacore::runtime::BoxFuture<'static, DeviceSaveResult>>;
+use wacore::types::events::{Event as ClientEvent, StatusPrivacyChanged};
+use waproto::whatsapp::sync_action_value::StatusPrivacyAction;
 
 #[cfg(not(target_arch = "wasm32"))]
-type PendingSettingsSave = wacore::runtime::BoxFuture<'static, Result<(), StoreError>>;
+type RetainedWrite<T> = wacore::runtime::BoxFuture<'static, Result<T, StoreError>>;
 #[cfg(target_arch = "wasm32")]
-type PendingSettingsSave =
-    send_wrapper::SendWrapper<wacore::runtime::BoxFuture<'static, Result<(), StoreError>>>;
+type RetainedWrite<T> =
+    send_wrapper::SendWrapper<wacore::runtime::BoxFuture<'static, Result<T, StoreError>>>;
 
-fn pending_settings_save(
-    future: wacore::runtime::BoxFuture<'static, Result<(), StoreError>>,
-) -> PendingSettingsSave {
-    #[cfg(target_arch = "wasm32")]
-    {
-        send_wrapper::SendWrapper::new(future)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        future
-    }
-}
-
-fn pending_device_save(
-    future: wacore::runtime::BoxFuture<'static, DeviceSaveResult>,
-) -> PendingDeviceSave {
+fn retained_write<T>(
+    future: wacore::runtime::BoxFuture<'static, Result<T, StoreError>>,
+) -> RetainedWrite<T> {
     #[cfg(target_arch = "wasm32")]
     {
         // Browser stores return local futures; access stays on their origin
@@ -53,6 +34,29 @@ fn pending_device_save(
     {
         future
     }
+}
+
+type PendingSettingsSave = RetainedWrite<()>;
+
+#[cfg(not(target_arch = "wasm32"))]
+type StatusPrivacyRecipient = std::sync::Weak<crate::Client>;
+#[cfg(target_arch = "wasm32")]
+type StatusPrivacyRecipient = send_wrapper::SendWrapper<std::sync::Weak<crate::Client>>;
+
+enum PendingDeviceSave {
+    Snapshot(RetainedWrite<()>),
+    StatusPrivacy(StatusPrivacyWrite),
+}
+
+struct StatusPrivacyCommit {
+    action: Arc<StatusPrivacyAction>,
+    recipient: StatusPrivacyRecipient,
+    change: Option<StatusPrivacyChanged>,
+}
+
+enum StatusPrivacyWrite {
+    Writing(RetainedWrite<StatusPrivacyCommit>),
+    Committed(StatusPrivacyCommit),
 }
 
 /// The stored account-sync socket identity. Only the weak handle is
@@ -159,6 +163,7 @@ pub struct PersistenceManager {
     /// releases the driver lock but retains the future, including a backend's
     /// spawned I/O, so the next caller resumes it before writing a newer snapshot.
     pending_save: Mutex<Option<PendingDeviceSave>>,
+    status_privacy_in_flight: AtomicBool,
     // Inline: listeners own the shared inner state through their own
     // Arc, so no outer allocation is retained for the manager alone.
     save_notify: Event,
@@ -678,8 +683,8 @@ struct DeviceSave {
 }
 
 impl DeviceSave {
-    async fn run(&self) -> DeviceSaveResult {
-        self.backend.save(&self.snapshot.core).await.map(|()| None)
+    async fn run(&self) -> Result<(), StoreError> {
+        self.backend.save(&self.snapshot.core).await
     }
 }
 
@@ -745,6 +750,7 @@ impl PersistenceManager {
             read_receipts_pref: std::sync::Mutex::new(None),
             read_receipts_save_drive: std::sync::Mutex::new(SaveDriveState::Idle),
             pending_save: Mutex::new(None),
+            status_privacy_in_flight: AtomicBool::new(false),
             save_notify: Event::new(),
             saver_halted: AtomicBool::new(false),
             #[cfg(test)]
@@ -1173,7 +1179,7 @@ impl PersistenceManager {
     {
         // Arbitrary modifiers can replace paired identity. Reuse save ordering
         // before taking Device, while typed unrelated commands bypass this fence.
-        let _ownership = self.pending_save.lock().await;
+        let _ownership = self.lock_device_for_field_mutation().await;
         self.modify_device_unfenced(modifier).await
     }
 
@@ -1205,7 +1211,7 @@ impl PersistenceManager {
     where
         F: for<'a> FnOnce(&'a mut Device) -> wacore::runtime::BoxFuture<'a, R>,
     {
-        let _ownership = self.pending_save.lock().await;
+        let _ownership = self.lock_device_for_field_mutation().await;
         let mut mutation = DeviceMutation {
             manager: self,
             device: self.device.write().await,
@@ -1242,7 +1248,9 @@ impl PersistenceManager {
                 // the state toward dirty, which the locked path below
                 // re-reads before saving.
                 let device_guard = self.device.read().await;
-                if self.device_save_state() == DeviceSaveState::Clean {
+                if self.device_save_state() == DeviceSaveState::Clean
+                    && !self.status_privacy_in_flight.load(Ordering::Acquire)
+                {
                     return Ok(());
                 }
                 drop(device_guard);
@@ -1264,18 +1272,22 @@ impl PersistenceManager {
             snapshot,
             backend: self.backend_lease(),
         };
-        *pending = Some(pending_device_save(Box::pin(
+        *pending = Some(PendingDeviceSave::Snapshot(retained_write(Box::pin(
             async move { save.run().await },
-        )));
-        self.finish_device_save(&mut pending).await.map(|_| ())
+        ))));
+        self.finish_device_save(&mut pending).await
     }
 
     async fn finish_device_save(
         &self,
         pending: &mut Option<PendingDeviceSave>,
-    ) -> DeviceSaveResult {
-        let Some(save) = pending.as_mut() else {
-            return Ok(None);
+    ) -> Result<(), StoreError> {
+        let save = match pending.as_mut() {
+            Some(PendingDeviceSave::Snapshot(save)) => save,
+            Some(PendingDeviceSave::StatusPrivacy(_)) => {
+                return self.finish_status_privacy_save(pending).await;
+            }
+            None => return Ok(()),
         };
         let result = save.await;
         *pending = None;
@@ -1293,6 +1305,58 @@ impl PersistenceManager {
             Err(_) => self.store_save_state(DeviceSaveState::Dirty, Ordering::Release),
         }
         result
+    }
+
+    async fn finish_status_privacy_save(
+        &self,
+        pending: &mut Option<PendingDeviceSave>,
+    ) -> Result<(), StoreError> {
+        let Some(PendingDeviceSave::StatusPrivacy(write)) = pending.as_mut() else {
+            return Ok(());
+        };
+        if let StatusPrivacyWrite::Writing(future) = write {
+            match future.await {
+                Ok(commit) => *write = StatusPrivacyWrite::Committed(commit),
+                Err(error) => {
+                    *pending = None;
+                    self.status_privacy_in_flight
+                        .store(false, Ordering::Release);
+                    return Err(error);
+                }
+            }
+        }
+        // Keep the acknowledged write in the slot across the last await.
+        // A field write publishes only its committed value and never dirties a snapshot.
+        let mut device = self.device.write().await;
+        let Some(PendingDeviceSave::StatusPrivacy(StatusPrivacyWrite::Committed(commit))) =
+            pending.take()
+        else {
+            unreachable!("the status privacy backend write completed");
+        };
+        if device.status_privacy.as_deref() != Some(commit.action.as_ref()) {
+            apply_command_to_device(&mut device, DeviceCommand::SetStatusPrivacy(commit.action));
+            self.publish_device_snapshot(&device);
+        }
+        self.status_privacy_in_flight
+            .store(false, Ordering::Release);
+        drop(device);
+        if let Some(change) = commit.change
+            && let Some(client) = commit.recipient.upgrade()
+        {
+            client
+                .core
+                .event_bus
+                .dispatch(ClientEvent::StatusPrivacyChanged(change));
+        }
+        Ok(())
+    }
+
+    async fn lock_device_for_field_mutation(&self) -> MutexGuard<'_, Option<PendingDeviceSave>> {
+        let mut pending = self.pending_save.lock().await;
+        if let Err(error) = self.finish_status_privacy_save(&mut pending).await {
+            error!("Retained status privacy write failed: {error}");
+        }
+        pending
     }
 
     /// Triggers a snapshot of the underlying storage backend.
@@ -2142,7 +2206,7 @@ impl PersistenceManager {
             return Box::pin(self.process_mobile_command(command)).await;
         }
         let _ownership = if command_needs_save_fence(&command) {
-            Some(self.pending_save.lock().await)
+            Some(self.lock_device_for_field_mutation().await)
         } else {
             None
         };
@@ -2171,7 +2235,7 @@ impl PersistenceManager {
             return Box::pin(self.process_mobile_command(command)).await;
         }
         let _ownership = if command_needs_save_fence(&command) {
-            Some(self.pending_save.lock().await)
+            Some(self.lock_device_for_field_mutation().await)
         } else {
             None
         };
@@ -2233,35 +2297,34 @@ impl PersistenceManager {
 
     pub(crate) async fn persist_status_privacy(
         &self,
-        action: &waproto::whatsapp::sync_action_value::StatusPrivacyAction,
-    ) -> DeviceSaveResult {
+        action: &StatusPrivacyAction,
+        recipient: std::sync::Weak<crate::Client>,
+    ) -> Result<(), StoreError> {
         wacore::store::device::status_privacy_serde::validate_write(action)?;
         let mut pending = self.pending_save.lock().await;
         self.finish_device_save(&mut pending).await?;
-        let action = {
-            let mut device = self.device.write().await;
-            if self.device_save_state() == DeviceSaveState::Clean {
-                self.store_save_state(DeviceSaveState::SaveInFlight, Ordering::Release);
-            }
-            if let Some(saved) = &device.status_privacy
-                && saved.as_ref() == action
-            {
-                Arc::clone(saved)
-            } else {
-                let action = Arc::new(action.clone());
-                apply_command_to_device(
-                    &mut device,
-                    DeviceCommand::SetStatusPrivacy(Arc::clone(&action)),
-                );
-                self.publish_device_snapshot(&device);
-                action
-            }
-        };
+        let action = self
+            .lock_published_snapshot()
+            .device()
+            .status_privacy
+            .as_ref()
+            .filter(|saved| saved.as_ref() == action)
+            .map_or_else(|| Arc::new(action.clone()), Arc::clone);
+        #[cfg(target_arch = "wasm32")]
+        let recipient = send_wrapper::SendWrapper::new(recipient);
         let backend = self.backend_lease();
-        *pending = Some(pending_device_save(Box::pin(async move {
-            backend.put_status_privacy(action).await
-        })));
-        self.finish_device_save(&mut pending).await
+        self.status_privacy_in_flight.store(true, Ordering::Release);
+        *pending = Some(PendingDeviceSave::StatusPrivacy(
+            StatusPrivacyWrite::Writing(retained_write(Box::pin(async move {
+                let change = backend.put_status_privacy(Arc::clone(&action)).await?;
+                Ok(StatusPrivacyCommit {
+                    action,
+                    recipient,
+                    change,
+                })
+            }))),
+        ));
+        self.finish_status_privacy_save(&mut pending).await
     }
 
     async fn load_link_preview_settings(&mut self) -> Result<(), StoreError> {
@@ -2327,7 +2390,7 @@ impl PersistenceManager {
         state.uncertain = true;
         let future_record = Arc::clone(&record);
         state.pending = Some((
-            pending_settings_save(Box::pin(async move {
+            retained_write(Box::pin(async move {
                 backend.save_link_preview_settings(&future_record).await
             })),
             record,
@@ -2410,11 +2473,9 @@ impl PersistenceManager {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AppStateMutationPersistence for PersistenceManager {
-    async fn persist_status_privacy(
-        &self,
-        action: &waproto::whatsapp::sync_action_value::StatusPrivacyAction,
-    ) -> Result<(), StoreError> {
-        self.persist_status_privacy(action).await.map(|_| ())
+    async fn persist_status_privacy(&self, action: &StatusPrivacyAction) -> Result<(), StoreError> {
+        self.persist_status_privacy(action, std::sync::Weak::new())
+            .await
     }
 
     async fn persist_link_previews_disabled(
@@ -2506,7 +2567,7 @@ mod tests {
     fn pending_snapshot_save(
         future: wacore::runtime::BoxFuture<'static, Result<(), StoreError>>,
     ) -> PendingDeviceSave {
-        pending_device_save(Box::pin(async move { future.await.map(|()| None) }))
+        PendingDeviceSave::Snapshot(retained_write(future))
     }
 
     #[test]
@@ -4539,7 +4600,7 @@ mod tests {
             backend: pm.backend_lease(),
         };
         *pm.pending_save.lock().await =
-            Some(pending_device_save(Box::pin(
+            Some(pending_snapshot_save(Box::pin(
                 async move { save.run().await },
             )));
         notifier.notify();

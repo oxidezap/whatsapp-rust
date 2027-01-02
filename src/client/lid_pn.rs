@@ -19,7 +19,7 @@ use wacore::types::events::{Event, LidPnMappingsChanged};
 use wacore_binary::Jid;
 
 use super::Client;
-use crate::lid_pn_cache::{LearningSource, LidPnEntry, is_stale_source};
+use crate::lid_pn_cache::{LearningSource, LidPnEntry};
 
 mod cache_lookup;
 mod errors;
@@ -617,7 +617,6 @@ impl Client {
                 entries.clone(),
                 &migration_work,
                 MappingCardinality::Batch,
-                None,
                 guard,
             )
             .await?;
@@ -903,7 +902,6 @@ impl Client {
         else {
             return Ok(PersistedMappingBatch::default());
         };
-        let mut adopted_at = None;
         if mode.kind == LearnKind::AdoptDurable {
             let [(lid, phone)] = mappings.as_slice() else {
                 return Ok(PersistedMappingBatch::default());
@@ -916,16 +914,6 @@ impl Client {
             };
             if !still_selected {
                 return Ok(PersistedMappingBatch::default());
-            }
-            match self
-                .persistence_manager
-                .backend()
-                .get_pn_mapping(phone)
-                .await
-            {
-                Ok(Some(row)) if row.lid == *lid => adopted_at = Some(row.updated_at),
-                Ok(_) => {}
-                Err(_) => return Ok(PersistedMappingBatch::default()),
             }
         }
         if mode.is_resume_only() {
@@ -1063,7 +1051,6 @@ impl Client {
                 entries.clone(),
                 &migration_work,
                 mode.cardinality,
-                adopted_at,
                 &guard,
             )
             .await?;
@@ -1152,7 +1139,6 @@ impl Client {
         entries: Vec<LidPnEntry>,
         migration_work: &[MigrationWork],
         cardinality: MappingCardinality,
-        adopted_at: Option<i64>,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> Result<(Vec<LidPnMappingEntry>, LidPnDelta), MappingLearningError> {
         // The storage row copies `lid`/`phone_number` into `String`s because
@@ -1164,13 +1150,8 @@ impl Client {
                 lid: entry.lid.to_string(),
                 phone_number: entry.phone_number.to_string(),
                 created_at: entry.created_at,
-                updated_at: match adopted_at {
-                    Some(at) if at == entry.created_at => at,
-                    _ if entry.created_at == 0 || is_stale_source(entry.learning_source) => {
-                        entry.created_at
-                    }
-                    _ => entry.created_at.max(self.runtime.wall_time_secs()),
-                },
+                // Persist the rank used to publish the cache row, even if the wall clock moved during the write.
+                updated_at: entry.created_at,
                 learning_source: entry.learning_source.as_str().to_string(),
             })
             .collect();
@@ -3000,6 +2981,8 @@ mod tests {
 
     #[test]
     fn test_is_stale_source() {
+        use crate::lid_pn_cache::is_stale_source;
+
         assert!(is_stale_source(LearningSource::MigrationSyncOld));
         assert!(is_stale_source(LearningSource::BlocklistInactive));
         // Every other source must be non-stale. Iterates ALL_SOURCES, which

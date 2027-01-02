@@ -938,6 +938,13 @@ impl LidPnCache {
             && ((entry.created_at != 0 && !ranked_alias)
                 || !self.retained_phone_owner_conflicts(&entry.lid, &entry.phone_number))
             && match &previous_pn {
+                Some(existing) if live || matches!(write, MappingWrite::RestoreObservation) => {
+                    use wacore::store::lid_pn_changes::phone_owner_rank;
+
+                    existing.is_retired_phone_observation()
+                        || phone_owner_rank(entry.created_at, &entry.lid)
+                            >= phone_owner_rank(existing.created_at, &existing.lid)
+                }
                 Some(existing) => {
                     existing.is_retired_phone_observation()
                         || existing.created_at < entry.created_at

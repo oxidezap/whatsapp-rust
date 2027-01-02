@@ -560,16 +560,9 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         &self,
         action: &wa::sync_action_value::StatusPrivacyAction,
     ) -> wacore::store::error::Result<()> {
-        let change = self.persistence.persist_status_privacy(action).await?;
-        if let Some(change) = change
-            && let Some(client) = self.client.upgrade()
-        {
-            client
-                .core
-                .event_bus
-                .dispatch(Event::StatusPrivacyChanged(change));
-        }
-        Ok(())
+        self.persistence
+            .persist_status_privacy(action, self.client.clone())
+            .await
     }
 
     async fn persist_link_previews_disabled(
@@ -26980,7 +26973,7 @@ mod critical_bootstrap_tests {
         let mutation = make_mutation(action.clone());
         client
             .persistence_manager
-            .persist_status_privacy(&action)
+            .persist_status_privacy(&action, std::sync::Weak::new())
             .await
             .unwrap();
         let outcome = client
@@ -27022,7 +27015,7 @@ mod critical_bootstrap_tests {
         let unknown_mode = make_mutation(unknown.clone());
         client
             .persistence_manager
-            .persist_status_privacy(&unknown)
+            .persist_status_privacy(&unknown, std::sync::Weak::new())
             .await
             .unwrap();
         assert_eq!(

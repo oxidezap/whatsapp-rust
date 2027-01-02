@@ -3,6 +3,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use waproto::whatsapp::ADVEncryptionType;
 
+use super::error::StoreError;
 use super::traits::{DeviceAccountTypeUpdate, DeviceListRecord};
 
 /// One committed change in the local device registry.
@@ -26,10 +27,18 @@ pub enum DeviceRegistryChange {
 }
 
 /// Changes committed by one registry write, in write order.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeviceRegistryDelta {
     changes: Vec<DeviceRegistryChange>,
+}
+
+impl std::fmt::Debug for DeviceRegistryDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceRegistryDelta")
+            .field("change_count", &self.changes.len())
+            .finish()
+    }
 }
 
 impl DeviceRegistryDelta {
@@ -39,6 +48,18 @@ impl DeviceRegistryDelta {
 
     pub fn changes(&self) -> &[DeviceRegistryChange] {
         &self.changes
+    }
+
+    /// Preserve acknowledged changes when a subsequent write in a non-atomic batch fails.
+    pub fn with_failure(self, source: StoreError) -> StoreError {
+        if self.changes.is_empty() {
+            source
+        } else {
+            StoreError::PartialDeviceRegistryWrite {
+                committed: self,
+                source: Box::new(source),
+            }
+        }
     }
 }
 

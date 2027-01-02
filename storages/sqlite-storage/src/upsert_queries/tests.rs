@@ -114,9 +114,16 @@ fn test_upsert_device_registry_sql_invariance_some_and_none() {
     };
     let preserve_sql = diesel::debug_query::<Sqlite, _>(&preserve).to_string();
     let preserve_template = preserve_sql.split(" -- binds:").next().unwrap();
-    assert!(
-        !preserve_template.contains("adv_account_type"),
-        "preserve shape carries no account-type column: {preserve_template}"
+    assert_eq!(
+        preserve_template,
+        "INSERT INTO \"device_registry\" (\"user_id\", \"devices_json\", \"timestamp\", \"phash\", \
+         \"device_id\", \"updated_at\", \"raw_id\") VALUES (?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (\"user_id\", \"device_id\") DO UPDATE SET \
+         \"devices_json\" = excluded.\"devices_json\", \"timestamp\" = excluded.\"timestamp\", \
+         \"phash\" = excluded.\"phash\", \"updated_at\" = excluded.\"updated_at\", \
+         \"raw_id\" = excluded.\"raw_id\" \
+         WHERE devices_json IS NOT excluded.devices_json OR timestamp IS NOT excluded.timestamp \
+         OR phash IS NOT excluded.phash OR raw_id IS NOT excluded.raw_id RETURNING adv_account_type"
     );
     assert_eq!(
         sql_template_some,
@@ -129,7 +136,10 @@ fn test_upsert_device_registry_sql_invariance_some_and_none() {
          \"phash\" = excluded.\"phash\", \
          \"updated_at\" = excluded.\"updated_at\", \
          \"raw_id\" = excluded.\"raw_id\", \
-         \"adv_account_type\" = excluded.\"adv_account_type\""
+         \"adv_account_type\" = excluded.\"adv_account_type\" \
+         WHERE devices_json IS NOT excluded.devices_json OR timestamp IS NOT excluded.timestamp \
+         OR phash IS NOT excluded.phash OR raw_id IS NOT excluded.raw_id \
+         OR adv_account_type IS NOT excluded.adv_account_type RETURNING adv_account_type"
     );
 }
 

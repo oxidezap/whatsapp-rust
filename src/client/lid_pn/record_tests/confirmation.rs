@@ -318,7 +318,6 @@ async fn resume_persists_a_newer_confirmation_of_the_durable_pair() {
             vec![entry],
             &[MigrationWork::Full],
             MappingCardinality::Single,
-            None,
             &guard,
         )
         .await
@@ -424,4 +423,63 @@ async fn an_ordinary_offline_notification_triggers_a_flush_after_the_drain() {
     .await
     .unwrap();
     client.notify_connection_shutdown();
+}
+
+#[tokio::test]
+async fn same_second_observations_agree_with_the_store_before_and_after_warm_up() {
+    use crate::test_utils::{TestEventCollector, create_test_client, log_capture};
+    use wacore::time::{TimeProvider, set_time_provider};
+    use wacore::types::lid_pn::{LidPnMappingChangeKind, LidPnPhoneOwnership};
+
+    if log_capture::delegated_to_child(
+        "client::lid_pn::record_tests::confirmation::same_second_observations_agree_with_the_store_before_and_after_warm_up",
+    ) {
+        return;
+    }
+    struct FixedTime;
+    impl TimeProvider for FixedTime {
+        fn now_millis(&self) -> i64 {
+            1_700_000_000_000
+        }
+    }
+    set_time_provider(FixedTime).unwrap();
+    let client = create_test_client().await;
+    wait_for_lid_pn_startup(&client).await;
+    let collector = Arc::new(TestEventCollector::default());
+    let _subscription = client.subscribe_handler(collector.clone());
+    let backend = client.persistence_manager.backend();
+    let lower = "100000000001001";
+    let higher = "100000000001002";
+    for (phone, order) in [
+        ("12025550101", [higher, lower]),
+        ("12025550102", ["100000000001003", "100000000001004"]),
+    ] {
+        let winner = order[0].max(order[1]);
+        for lid in order {
+            client
+                .add_lid_pn_mapping(lid, phone, LearningSource::Other)
+                .await
+                .unwrap();
+        }
+        let durable = backend.get_pn_mapping(phone).await.unwrap().unwrap();
+        assert_eq!(durable.lid, winner);
+        let cache = &client.lid_pn_cache;
+        assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(winner));
+        assert!(cache.is_persisted(phone, winner).await);
+        cache.clear().await;
+        client.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(cache.get_current_lid(phone).await.as_deref(), Some(winner));
+    }
+    assert!(collector.events().iter().any(|event| {
+        let Event::LidPnMappingsChanged(delta) = event.as_ref() else {
+            return false;
+        };
+        delta.changes.iter().any(|change| {
+            change.lid.user.as_str() == lower
+                && matches!(&change.kind,
+                LidPnMappingChangeKind::Learned {
+                    ownership: LidPnPhoneOwnership::Historical { current_owner_lid }, ..
+                } if current_owner_lid.user.as_str() == higher)
+        })
+    }));
 }

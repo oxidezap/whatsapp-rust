@@ -242,7 +242,13 @@ impl DeviceStore for ProbeBackend {
                 "synthetic status privacy failure",
             )));
         }
-        self.backend.put_status_privacy(action).await
+        let change = self.backend.put_status_privacy(action).await?;
+        if self.should_fail_after("put_status_privacy") {
+            return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                "synthetic status privacy failure after commit",
+            )));
+        }
+        Ok(change)
     }
 
     async fn initialize_mobile_device(&self, device: &wacore::store::Device) -> Result<()> {

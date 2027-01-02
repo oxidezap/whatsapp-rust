@@ -426,14 +426,16 @@ fn account_scoped_tables(
 }
 
 /// Check the indexed account ID without materializing credential BLOBs.
-fn device_row_exists(conn: &mut SqliteConnection, device_id: i32) -> Result<bool> {
+fn device_row_exists(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+) -> std::result::Result<bool, DieselError> {
     use crate::schema::device;
 
     let count: i64 = device::table
         .filter(device::id.eq(device_id))
         .count()
-        .get_result(conn)
-        .map_err(database_error)?;
+        .get_result(conn)?;
     Ok(count > 0)
 }
 
@@ -2721,7 +2723,7 @@ impl SqliteStore {
     }
 
     pub(crate) async fn device_exists_impl(&self, device_id: i32) -> Result<bool> {
-        self.read_query(move |conn| device_row_exists(conn, device_id))
+        self.read_query(move |conn| device_row_exists(conn, device_id).map_err(database_error))
             .await
     }
 
@@ -6763,18 +6765,26 @@ impl DeviceStore for SqliteStore {
         let device_id = self.device_id;
         self.write_blocking(move |conn| {
             use diesel::sql_types::{Binary, Integer};
-            let changed = diesel::sql_query(
-                "UPDATE device SET status_privacy = ?1 WHERE id = ?2 AND status_privacy IS NOT ?1",
-            )
-            .bind::<Binary, _>(bytes)
-            .bind::<Integer, _>(device_id)
-            .execute(conn)
-            .map_err(database_error)?;
-            Ok((changed != 0).then(|| {
-                wacore::types::events::StatusPrivacyChanged::builder()
+            let changed = conn.immediate_transaction(|conn| -> QueryResult<bool> {
+                let changed = diesel::sql_query(
+                    "UPDATE device SET status_privacy = ?1 WHERE id = ?2 AND status_privacy IS NOT ?1",
+                )
+                .bind::<Binary, _>(bytes)
+                .bind::<Integer, _>(device_id)
+                .execute(conn)?;
+                if changed == 0 && !device_row_exists(conn, device_id)? {
+                    return Err(DieselError::NotFound);
+                }
+                Ok(changed != 0)
+            });
+            match changed {
+                Ok(true) => Ok(Some(wacore::types::events::StatusPrivacyChanged::builder()
                     .action(action)
-                    .build()
-            }))
+                    .build())),
+                Ok(false) => Ok(None),
+                Err(DieselError::NotFound) => Err(StoreError::InvalidConfig("device is not initialized".into())),
+                Err(error) => Err(database_error(error)),
+            }
         })
         .await
     }
@@ -11771,6 +11781,26 @@ mod tests {
             allocated.load_identity("import-marker").await.unwrap(),
             Some(IdentityKeyBytes::from_bytes([7; 32]))
         );
+    }
+
+    #[tokio::test]
+    async fn status_privacy_write_distinguishes_missing_unchanged_and_changed() {
+        let store = create_test_store().await;
+        let mut action = waproto::whatsapp::sync_action_value::StatusPrivacyAction::default();
+        action.mode = Some(waproto::protobuf::EnumValue::Unknown(91));
+        let action = Arc::new(action);
+        assert!(matches!(
+            store.put_status_privacy(Arc::clone(&action)).await,
+            Err(StoreError::InvalidConfig(_))
+        ));
+        store.create().await.unwrap();
+        let change = store
+            .put_status_privacy(Arc::clone(&action))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.action, action);
+        assert!(store.put_status_privacy(action).await.unwrap().is_none());
     }
 
     #[tokio::test]

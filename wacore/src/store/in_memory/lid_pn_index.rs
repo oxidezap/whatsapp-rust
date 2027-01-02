@@ -2,11 +2,13 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use super::InMemoryState;
-use crate::store::lid_pn_changes::{LidPnBatchEntry, LidPnDelta, LidPnDeltaBuilder, lid_pn_batch};
+use crate::store::lid_pn_changes::{
+    LidPnBatchEntry, LidPnDelta, LidPnDeltaBuilder, lid_pn_batch, phone_owner_rank,
+};
 use crate::store::traits::LidPnMappingEntry;
 
 fn rank(row: &LidPnMappingEntry) -> (i64, &str) {
-    (row.updated_at, &row.lid)
+    phone_owner_rank(row.updated_at, &row.lid)
 }
 
 impl InMemoryState {

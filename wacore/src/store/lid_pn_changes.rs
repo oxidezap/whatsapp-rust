@@ -60,6 +60,11 @@ impl From<Vec<LidPnMappingChange>> for LidPnDelta {
 }
 
 #[doc(hidden)]
+pub fn phone_owner_rank(updated_at: i64, lid: &str) -> (i64, &str) {
+    (updated_at, lid)
+}
+
+#[doc(hidden)]
 pub struct LidPnBatchEntry<'a> {
     pub row: &'a LidPnMappingEntry,
     pub created_at: i64,

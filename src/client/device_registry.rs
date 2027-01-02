@@ -2016,7 +2016,10 @@ impl Client {
         self.update_device_list_guarded(record, &guard).await
     }
 
-    fn dispatch_device_registry_delta(&self, delta: wacore::store::traits::DeviceRegistryDelta) {
+    pub(crate) fn dispatch_device_registry_delta(
+        &self,
+        delta: wacore::store::traits::DeviceRegistryDelta,
+    ) {
         use wacore::types::events::{DeviceRegistryChanged, Event};
 
         let changes = delta.into_changes();
@@ -2619,6 +2622,16 @@ impl Client {
         match write_result {
             Ok(delta) => self.dispatch_device_registry_delta(delta),
             Err(error) => {
+                let error = match error {
+                    wacore::store::error::StoreError::PartialDeviceRegistryWrite {
+                        committed,
+                        source,
+                    } => {
+                        self.dispatch_device_registry_delta(committed);
+                        *source
+                    }
+                    error => error,
+                };
                 let all_positions: Vec<usize> = (0..lookups.len()).collect();
                 self.reconcile_failed_cache_positions(&lookups, &all_positions, guard)
                     .await;
@@ -5663,6 +5676,64 @@ mod tests {
     use crate::lid_pn_cache::LearningSource;
     use crate::test_utils::{create_test_client_with_failing_http, wait_for_lock_waiter};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn partial_device_registry_batch_emits_each_committed_row_once_across_retry() {
+        use crate::store::release::tests::ProbeBackend;
+        use crate::test_utils::{TestEventCollector, create_test_client_with_backend};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord, DeviceRegistryChange};
+        use wacore::types::events::Event;
+
+        let (mut backend, _) = ProbeBackend::new();
+        let limit = Arc::new(AtomicUsize::new(1));
+        backend.fail_device_lists_after_limit = Some(Arc::clone(&limit));
+        let client = create_test_client_with_backend(Arc::new(backend)).await;
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+        let users = ["12025550121", "12025550122"];
+        let changes = || {
+            collector
+                .events()
+                .into_iter()
+                .flat_map(|event| {
+                    let Event::DeviceRegistryChanged(delta) = event.as_ref() else {
+                        return Vec::new();
+                    };
+                    delta
+                        .changes
+                        .iter()
+                        .filter_map(|change| match change {
+                            DeviceRegistryChange::Stored { record, .. } => {
+                                Some((Arc::clone(&record.user), record.timestamp))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for timestamp in [1, 2] {
+            let records: Vec<_> = users
+                .into_iter()
+                .map(|user| DeviceListRecord {
+                    user: user.into(),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp,
+                    phash: None,
+                    raw_id: None,
+                })
+                .collect();
+            limit.store(1, Ordering::SeqCst);
+            assert!(client.update_device_lists(records.clone()).await.is_err());
+            assert_eq!(changes().last(), Some(&(users[0].into(), timestamp)));
+            assert_eq!(changes().len(), (timestamp as usize * 2) - 1);
+            limit.store(2, Ordering::SeqCst);
+            client.update_device_lists(records).await.unwrap();
+            assert_eq!(changes().last(), Some(&(users[1].into(), timestamp)));
+            assert_eq!(changes().len(), timestamp as usize * 2);
+        }
+    }
 
     pub(super) async fn create_test_client() -> Arc<Client> {
         create_test_client_with_failing_http("device_registry").await
