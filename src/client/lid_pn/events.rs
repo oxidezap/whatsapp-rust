@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use wacore::store::lid_pn_changes::{
-    LidPnChangeReporting, LidPnPhoneOwnership as StoredOwnership, LidPnStoredChange,
-    LidPnStoredChangeKind,
+    LidPnChangeReporting, LidPnPhoneOwnership as StoredOwnership,
+    LidPnPreviousOwner as StoredPreviousOwner, LidPnStoredChange, LidPnStoredChangeKind,
 };
 use wacore::types::events::{
     Event, EventKind, LidPnMappingChange, LidPnMappingChangeKind, LidPnMappingsChanged,
-    LidPnPhoneOwnership,
+    LidPnPhoneOwnership, LidPnPreviousOwner,
 };
 use wacore::types::lid_pn::LearningSource;
 use wacore_binary::Jid;
@@ -79,8 +79,15 @@ pub(super) fn changed_event(changes: Vec<LidPnStoredChange>) -> Option<Event> {
                 } => LidPnMappingChangeKind::Learned {
                     source: LearningSource::parse(&learning_source),
                     ownership: match ownership {
-                        StoredOwnership::Owner { previous_lid } => LidPnPhoneOwnership::Owner {
-                            previous_lid: previous_lid.map(|lid| Jid::lid(lid.as_str())),
+                        StoredOwnership::Owner { previous_owner } => LidPnPhoneOwnership::Owner {
+                            previous_owner: match previous_owner {
+                                StoredPreviousOwner::Unclaimed => LidPnPreviousOwner::Unclaimed,
+                                StoredPreviousOwner::Lid(lid) => {
+                                    LidPnPreviousOwner::Lid(Jid::lid(lid.as_str()))
+                                }
+                                StoredPreviousOwner::Unknown => LidPnPreviousOwner::Unknown,
+                                _ => return None,
+                            },
                         },
                         StoredOwnership::Historical { current_owner_lid } => {
                             LidPnPhoneOwnership::Historical {

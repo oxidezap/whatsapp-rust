@@ -2935,7 +2935,7 @@ mod tests {
 
     /// Every `LearningSource`, for the pure decision table below. The list
     /// lives with the enum in wacore, where an exhaustive match can pin it.
-    const ALL_SOURCES: [LearningSource; 11] = LearningSource::ALL;
+    const ALL_SOURCES: &[LearningSource] = LearningSource::ALL;
 
     /// Pure decision table for [`lid_pn_write_policy`], mirroring WA Web's
     /// `createLidPnMappings` `switch (learningSource)`. Columns are
@@ -2944,7 +2944,7 @@ mod tests {
     #[test]
     fn test_lid_pn_write_policy_switch_matrix() {
         // Brand-new LID: every source writes it, none needs a re-query.
-        for src in ALL_SOURCES {
+        for &src in ALL_SOURCES {
             assert_eq!(
                 lid_pn_write_policy(src, true, false),
                 (true, false),
@@ -2953,7 +2953,7 @@ mod tests {
         }
 
         // Exact match already cached: no source rewrites, none re-queries.
-        for src in ALL_SOURCES {
+        for &src in ALL_SOURCES {
             assert_eq!(
                 lid_pn_write_policy(src, false, true),
                 (false, false),
@@ -3003,7 +3003,7 @@ mod tests {
         assert!(is_stale_source(LearningSource::BlocklistInactive));
         // Every other source must be non-stale. Iterates ALL_SOURCES, which
         // `all_sources_is_exhaustive` keeps in step with the enum.
-        for src in ALL_SOURCES {
+        for &src in ALL_SOURCES {
             if matches!(
                 src,
                 LearningSource::MigrationSyncOld | LearningSource::BlocklistInactive

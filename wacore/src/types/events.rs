@@ -3,7 +3,7 @@ use crate::time::Timestamp;
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::chat_theme::ChatTheme;
 pub use crate::types::lid_pn::{LidPnMappingChange, LidPnMappingsChanged};
-pub use crate::types::lid_pn::{LidPnMappingChangeKind, LidPnPhoneOwnership};
+pub use crate::types::lid_pn::{LidPnMappingChangeKind, LidPnPhoneOwnership, LidPnPreviousOwner};
 use crate::types::message::{MessageEditOrigin, MessageInfo};
 use crate::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use bytes::Bytes;

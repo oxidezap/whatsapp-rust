@@ -82,8 +82,8 @@ pub enum LidPnStoredChangeKind {
 pub enum LidPnPhoneOwnership {
     /// The pair is the stored owner of its phone.
     Owner {
-        /// LID that owned the phone before, when it changed hands.
-        previous_lid: Option<String>,
+        /// Who owned the phone before the write.
+        previous_owner: LidPnPreviousOwner,
     },
     /// A historical LID for an already-owned phone: it resolves by LID,
     /// but the phone still belongs to `current_owner_lid`.
@@ -91,6 +91,21 @@ pub enum LidPnPhoneOwnership {
         /// LID that owns the phone.
         current_owner_lid: String,
     },
+}
+
+/// Who owned a phone before a reporting write, as far as the backend
+/// could read. `Unknown` is distinct from `Unclaimed`: a custom backend
+/// whose before-write probe failed still reports the new owner, but
+/// cannot name the previous one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LidPnPreviousOwner {
+    /// No other LID owned the phone before the write.
+    Unclaimed,
+    /// Another LID owned the phone before the write.
+    Lid(String),
+    /// The previous owner could not be read.
+    Unknown,
 }
 
 /// Stored owners for the phones and LIDs a batch can affect. A key absent
@@ -201,12 +216,13 @@ impl LidPnOwnerSnapshot {
             };
             let ownership = match owner {
                 Some(owner) if owner.lid == after_row.lid => LidPnPhoneOwnership::Owner {
-                    previous_lid: self
-                        .by_phone
-                        .get(&after_row.phone_number)
-                        .and_then(|before| before.as_ref())
-                        .filter(|old| old.lid != after_row.lid)
-                        .map(|old| old.lid.clone()),
+                    previous_owner: match self.by_phone.get(&after_row.phone_number) {
+                        None => LidPnPreviousOwner::Unknown,
+                        Some(Some(old)) if old.lid != after_row.lid => {
+                            LidPnPreviousOwner::Lid(old.lid.clone())
+                        }
+                        Some(_) => LidPnPreviousOwner::Unclaimed,
+                    },
                 },
                 Some(owner) => LidPnPhoneOwnership::Historical {
                     current_owner_lid: owner.lid.clone(),
@@ -307,4 +323,46 @@ pub async fn put_lid_mappings_reporting_default<T: ProtocolStore + ?Sized>(
         }
     }
     Ok(before.diff(&after, entries))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(lid: &str, phone: &str) -> LidPnMappingEntry {
+        LidPnMappingEntry {
+            lid: lid.into(),
+            phone_number: phone.into(),
+            created_at: 1,
+            updated_at: 1,
+            learning_source: "usync".into(),
+        }
+    }
+
+    #[test]
+    fn unread_previous_owner_is_unknown_not_unclaimed() {
+        // Before: the phone probe failed (key absent), so the previous
+        // owner is unread; the LID itself was not stored before.
+        let mut before = LidPnOwnerSnapshot::default();
+        before.by_lid.insert("222".into(), None);
+        let mut after = LidPnOwnerSnapshot::default();
+        after
+            .by_lid
+            .insert("222".into(), Some(entry("222", "15550001")));
+        after
+            .by_phone
+            .insert("15550001".into(), Some(entry("222", "15550001")));
+
+        let changes = before.diff(&after, &[entry("222", "15550001")]);
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(
+            changes[0].kind,
+            LidPnStoredChangeKind::Learned {
+                ownership: LidPnPhoneOwnership::Owner {
+                    previous_owner: LidPnPreviousOwner::Unknown
+                },
+                ..
+            }
+        ));
+    }
 }

@@ -71,7 +71,7 @@ impl LearningSource {
     /// Every variant, kept exhaustive by the wildcard-free match in this
     /// crate's tests — downstream crates cannot match exhaustively on a
     /// `#[non_exhaustive]` enum, so the list lives with the definition.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: &[Self] = &[
         Self::Usync,
         Self::PeerPnMessage,
         Self::PeerLidMessage,
@@ -200,17 +200,20 @@ impl LidPnMappingChange {
         }
     }
 
-    /// LID that owned the phone before the batch, when it changed hands.
+    /// LID that owned the phone before the batch, when it is known to
+    /// have changed hands. `None` covers both an unclaimed phone and a
+    /// previous owner the backend could not read; match on
+    /// [`LidPnPreviousOwner`] to tell those apart.
     pub fn previous_lid(&self) -> Option<&Jid> {
         match &self.kind {
             LidPnMappingChangeKind::Learned {
-                ownership: LidPnPhoneOwnership::Owner { previous_lid },
+                ownership:
+                    LidPnPhoneOwnership::Owner {
+                        previous_owner: LidPnPreviousOwner::Lid(previous_lid),
+                    },
                 ..
-            } => previous_lid.as_ref(),
-            LidPnMappingChangeKind::Learned {
-                ownership: LidPnPhoneOwnership::Historical { .. },
-                ..
-            } => None,
+            } => Some(previous_lid),
+            LidPnMappingChangeKind::Learned { .. } => None,
             LidPnMappingChangeKind::Regained { previous_lid } => Some(previous_lid),
         }
     }
@@ -255,9 +258,8 @@ pub enum LidPnMappingChangeKind {
 pub enum LidPnPhoneOwnership {
     /// The pair is the stored owner of its phone.
     Owner {
-        /// LID that owned the phone before, when it changed hands.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        previous_lid: Option<Jid>,
+        /// Who owned the phone before the batch.
+        previous_owner: LidPnPreviousOwner,
     },
     /// A historical LID for an already-owned phone: it resolves by LID,
     /// but the phone still belongs to `current_owner_lid`.
@@ -265,6 +267,22 @@ pub enum LidPnPhoneOwnership {
         /// LID that owns the phone.
         current_owner_lid: Jid,
     },
+}
+
+/// Who owned a phone before a batch, as far as the backend could read.
+/// `Unknown` is distinct from `Unclaimed`: the new owner is still
+/// reported, but a host moving state filed under the previous owner
+/// cannot tell a takeover from a first claim without it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum LidPnPreviousOwner {
+    /// No other LID owned the phone before the batch.
+    Unclaimed,
+    /// Another LID owned the phone before the batch.
+    Lid(Jid),
+    /// The previous owner could not be read.
+    Unknown,
 }
 
 #[cfg(test)]
