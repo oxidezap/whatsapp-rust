@@ -313,19 +313,18 @@ async fn resume_persists_a_newer_confirmation_of_the_durable_pair() {
     else {
         panic!("resume did not retry the live write");
     };
-    let mut notification = None;
-    let rows = client
+    let (rows, delta) = client
         .persist_lid_pn_batch_guarded(
             vec![entry],
             &[MigrationWork::Full],
             MappingCardinality::Single,
             None,
-            &mut notification,
             &guard,
         )
         .await
         .unwrap();
     assert_eq!(rows[0].learning_source, LearningSource::Usync.as_str());
+    assert!(delta.is_empty());
     assert_eq!(
         backend
             .get_lid_mapping(lid)
