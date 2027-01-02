@@ -2502,12 +2502,21 @@ impl Client {
         let (_, mut meta_node) = infer_stanza_metadata(&message);
         // Newsletter publication adds contenttype to the poll creation meta.
         // E2E metadata does not carry this newsletter-specific attribute.
-        if let Some(poll) = message
+        // A v4 poll is a wrapper, so look inside; the original is what goes out.
+        let content = wacore::proto_helpers::MessageExt::get_base_message(&*message);
+        if let Some(poll) = content
             .poll_creation_message_v3
             .as_option()
-            .or_else(|| message.poll_creation_message.as_option())
+            .or_else(|| content.poll_creation_message.as_option())
+            .or_else(|| content.poll_creation_message_v2.as_option())
+            .or_else(|| content.poll_creation_message_v5.as_option())
+            .or_else(|| content.poll_creation_message_v6.as_option())
             && let Some(meta) = meta_node.as_mut()
         {
+            // A channel quiz has a polltype of its own.
+            if poll.poll_type == Some(wa::message::PollType::QUIZ) {
+                meta.attrs.insert("polltype", "quiz_creation");
+            }
             let content_type =
                 if poll.poll_content_type == Some(wa::message::PollContentType::IMAGE) {
                     "image"

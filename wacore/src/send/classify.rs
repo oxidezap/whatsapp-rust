@@ -159,6 +159,7 @@ pub fn stanza_type_from_message(msg: &wa::Message) -> &'static str {
         || msg.poll_creation_message_v2.is_set()
         || msg.poll_creation_message_v3.is_set()
         || msg.poll_creation_message_v5.is_set()
+        || msg.poll_creation_message_v6.is_set()
         || msg.poll_update_message.is_set()
     {
         return stanza::MSG_TYPE_POLL;
@@ -230,6 +231,8 @@ pub fn message_meta_from_message(msg: &wa::Message) -> Option<Node> {
     let primary = if msg.poll_creation_message.is_set()
         || msg.poll_creation_message_v2.is_set()
         || msg.poll_creation_message_v3.is_set()
+        || msg.poll_creation_message_v5.is_set()
+        || msg.poll_creation_message_v6.is_set()
     {
         Some(("polltype", "creation"))
     } else if let Some(poll_update) = msg.poll_update_message.as_option()
