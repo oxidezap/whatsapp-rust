@@ -70,7 +70,7 @@ pub(super) fn changed_event(changes: Vec<LidPnStoredChange>) -> Option<Event> {
     }
     let changes = changes
         .into_iter()
-        .map(|change| {
+        .filter_map(|change| {
             let kind = match change.kind {
                 LidPnStoredChangeKind::Learned {
                     learning_source,
@@ -87,6 +87,7 @@ pub(super) fn changed_event(changes: Vec<LidPnStoredChange>) -> Option<Event> {
                                 current_owner_lid: Jid::lid(current_owner_lid.as_str()),
                             }
                         }
+                        _ => return None,
                     },
                     previous_phone: previous_phone.map(|phone| Jid::pn(phone.as_str())),
                 },
@@ -95,14 +96,20 @@ pub(super) fn changed_event(changes: Vec<LidPnStoredChange>) -> Option<Event> {
                         previous_lid: Jid::lid(previous_lid.as_str()),
                     }
                 }
+                _ => return None,
             };
-            LidPnMappingChange::builder()
-                .lid(Jid::lid(change.lid.as_str()))
-                .phone(Jid::pn(change.phone_number.as_str()))
-                .kind(kind)
-                .build()
+            Some(
+                LidPnMappingChange::builder()
+                    .lid(Jid::lid(change.lid.as_str()))
+                    .phone(Jid::pn(change.phone_number.as_str()))
+                    .kind(kind)
+                    .build(),
+            )
         })
         .collect();
+    if changes.is_empty() {
+        return None;
+    }
     Some(Event::LidPnMappingsChanged(
         LidPnMappingsChanged::builder().changes(changes).build(),
     ))

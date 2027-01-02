@@ -162,11 +162,23 @@ impl LidPnOwnerSnapshot {
             else {
                 continue;
             };
-            if after_row.phone_number != write.phone_number
-                || before_row
-                    .as_ref()
-                    .is_some_and(|old| old.phone_number == after_row.phone_number)
-            {
+            if after_row.phone_number != write.phone_number {
+                continue;
+            }
+            let unchanged = before_row
+                .as_ref()
+                .is_some_and(|old| old.phone_number == after_row.phone_number);
+            let owned_before = self
+                .by_phone
+                .get(&after_row.phone_number)
+                .and_then(|owner| owner.as_ref())
+                .is_some_and(|owner| owner.lid == after_row.lid);
+            let owns_after = after
+                .by_phone
+                .get(&after_row.phone_number)
+                .and_then(|owner| owner.as_ref())
+                .is_some_and(|owner| owner.lid == after_row.lid);
+            if unchanged && owned_before == owns_after {
                 continue;
             }
             // Without the phone probe the ownership state would be a guess.
@@ -202,6 +214,7 @@ impl LidPnOwnerSnapshot {
         // Regained pairs: a phone whose owner changed to a pair this batch
         // did not learn (a surviving historical row, or an unchanged
         // rewrite that owns the phone again).
+        let written: HashSet<&str> = writes.iter().map(|write| write.lid.as_str()).collect();
         let mut phones = self.previous_phones(writes);
         let mut seen: HashSet<String> = phones.iter().cloned().collect();
         for write in writes {
@@ -216,6 +229,7 @@ impl LidPnOwnerSnapshot {
                 continue;
             };
             if emitted.contains(after_row.lid.as_str())
+                || written.contains(after_row.lid.as_str())
                 || before_owner
                     .as_ref()
                     .is_none_or(|old| old.lid == after_row.lid)

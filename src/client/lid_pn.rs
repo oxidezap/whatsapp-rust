@@ -2457,11 +2457,11 @@ mod tests {
             let raw = probe.backend.clone();
             let (release, gate) = async_channel::unbounded();
             let (entered, arrived) = async_channel::unbounded();
-            probe.gate_method = "after:put_lid_mappings";
+            probe.gate_method = "after:put_lid_mappings_reporting";
             probe.gate = Some(gate);
             probe.entered = Some(entered);
             if fail_after_ack {
-                probe.fail_after_method = Some("put_lid_mappings");
+                probe.fail_after_method = Some("put_lid_mappings_reporting");
             }
             let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
             let phone = "12025550174";
@@ -2549,7 +2549,7 @@ mod tests {
         let raw = probe.backend.clone();
         let (release, gate) = async_channel::unbounded();
         let (entered, arrived) = async_channel::unbounded();
-        probe.gate_method = "after:put_lid_mappings";
+        probe.gate_method = "after:put_lid_mappings_reporting";
         probe.gate = Some(gate);
         probe.entered = Some(entered);
         let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
