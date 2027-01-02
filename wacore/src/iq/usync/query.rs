@@ -823,7 +823,16 @@ impl UsyncQuery {
             .children(self.protocols.iter().map(UsyncProtocol::build_query_node))
             .build();
 
+        // WA Web puts the token first in `<user>` whatever the protocols are. A
+        // query with the status protocol emits it from there instead, so that it
+        // never goes out twice.
+        let token_in_status = self.protocols.contains(&UsyncProtocol::Status);
         let users = self.users.iter().map(|user| {
+            let token = user
+                .tc_token
+                .as_ref()
+                .filter(|_| !token_in_status)
+                .map(build_tc_token_node);
             let mut builder = NodeBuilder::new(TAG_USER);
             if let Some(jid) = &user.id {
                 builder = builder.attr(ATTR_JID, jid);
@@ -833,9 +842,11 @@ impl UsyncQuery {
             }
             builder
                 .children(
-                    self.protocols
-                        .iter()
-                        .filter_map(|protocol| protocol.build_user_node(user)),
+                    token.into_iter().chain(
+                        self.protocols
+                            .iter()
+                            .filter_map(|protocol| protocol.build_user_node(user)),
+                    ),
                 )
                 .build()
         });
