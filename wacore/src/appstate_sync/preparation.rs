@@ -2,24 +2,34 @@
 
 use super::IndexMac;
 use crate::appstate::hash::HashState;
-use crate::appstate::keys::ExpandedAppStateKeys;
+use crate::appstate::keys::{AppStateKeyVersions, ExpandedAppStateKeys};
 use crate::appstate::patch_decode::PatchSnapshot;
-use crate::appstate::processor::{PatchProcessingResult, ProcessedSnapshot, process_snapshot_view};
-use crate::appstate::{AppStateError, Mutation, process_patch, process_snapshot};
+use crate::appstate::processor::{PatchProcessingResult, ProcessedSnapshot};
+use crate::appstate::{
+    AppStateError, Mutation, process_patch_with_versions, process_snapshot_with_versions,
+};
 use crate::types::byte_roles::AppStateKeyId;
 use std::{collections::HashMap, sync::Arc};
 use waproto::whatsapp as wa;
 
 fn lookup_app_state_key(
-    keys_map: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
+    keys_map: &HashMap<AppStateKeyId, AppStateKeyVersions>,
     key_id: &[u8],
-) -> Result<Arc<ExpandedAppStateKeys>, AppStateError> {
-    // Return the Arc (refcount bump) instead of deep-cloning the 160-byte
+) -> Result<AppStateKeyVersions, AppStateError> {
+    // A clone is a refcount bump, not a copy of the 160-byte
     // ExpandedAppStateKeys; the callback runs once per mutation (up to ~1000/patch).
     keys_map
         .get(key_id)
-        .map(Arc::clone)
+        .cloned()
         .ok_or(AppStateError::KeyNotFound)
+}
+
+fn single_versions(
+    keys: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
+) -> HashMap<AppStateKeyId, AppStateKeyVersions> {
+    keys.iter()
+        .map(|(id, keys)| (id.clone(), Arc::clone(keys).into()))
+        .collect()
 }
 
 pub struct PreparedPatch {
@@ -42,13 +52,31 @@ impl PreparedPatch {
 
 pub fn prepare_patch(
     patch: wa::SyncdPatch,
-    mut state: HashState,
+    state: HashState,
     keys: &HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
     previous_macs: &HashMap<IndexMac, crate::appstate::processor::AppStateValueMac>,
     mac_validation: crate::appstate::MacValidation,
     collection: &str,
 ) -> Result<PreparedPatch, AppStateError> {
-    let result = process_patch(
+    prepare_patch_with_versions(
+        patch,
+        state,
+        &single_versions(keys),
+        previous_macs,
+        mac_validation,
+        collection,
+    )
+}
+
+pub(super) fn prepare_patch_with_versions(
+    patch: wa::SyncdPatch,
+    mut state: HashState,
+    keys: &HashMap<AppStateKeyId, AppStateKeyVersions>,
+    previous_macs: &HashMap<IndexMac, crate::appstate::processor::AppStateValueMac>,
+    mac_validation: crate::appstate::MacValidation,
+    collection: &str,
+) -> Result<PreparedPatch, AppStateError> {
+    let result = process_patch_with_versions(
         &patch,
         &mut state,
         |id| lookup_app_state_key(keys, id),
@@ -82,20 +110,23 @@ pub fn prepare_snapshot(
     mac_validation: crate::appstate::MacValidation,
     collection: &str,
 ) -> Result<PreparedSnapshot, AppStateError> {
+    prepare_snapshot_with_versions(snapshot, &single_versions(keys), mac_validation, collection)
+}
+
+pub(super) fn prepare_snapshot_with_versions(
+    snapshot: PatchSnapshot,
+    keys: &HashMap<AppStateKeyId, AppStateKeyVersions>,
+    mac_validation: crate::appstate::MacValidation,
+    collection: &str,
+) -> Result<PreparedSnapshot, AppStateError> {
     let mut state = HashState::default();
-    let lookup = |id: &[u8]| lookup_app_state_key(keys, id);
-    let result = match &snapshot {
-        PatchSnapshot::Owned(snapshot) => {
-            process_snapshot(snapshot, &mut state, lookup, mac_validation, collection)
-        }
-        PatchSnapshot::Downloaded(snapshot) => process_snapshot_view(
-            snapshot.view(),
-            &mut state,
-            lookup,
-            mac_validation,
-            collection,
-        ),
-    }?;
+    let result = process_snapshot_with_versions(
+        &snapshot,
+        &mut state,
+        |id| lookup_app_state_key(keys, id),
+        mac_validation,
+        collection,
+    )?;
     Ok(PreparedSnapshot {
         snapshot,
         state,

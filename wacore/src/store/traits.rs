@@ -288,6 +288,23 @@ pub struct AppStateSyncKey {
     pub timestamp: i64,
 }
 
+impl AppStateSyncKey {
+    /// How many replaced keys to keep per id. Two under one id is what has been
+    /// seen; the bound is only there so a primary cannot grow a row forever.
+    pub const MAX_REPLACED: usize = 3;
+
+    /// The replaced keys to keep once `self` is stored over `current`, most
+    /// recently replaced first. Storing a key that is already held, current or
+    /// replaced, loses none of the others.
+    pub fn replacing(&self, current: Self, replaced: Vec<Self>) -> Vec<Self> {
+        std::iter::once(current)
+            .chain(replaced)
+            .filter(|held| held.key_data != self.key_data)
+            .take(Self::MAX_REPLACED)
+            .collect()
+    }
+}
+
 /// Entry representing a LID to Phone Number mapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LidPnMappingEntry {
@@ -1283,7 +1300,23 @@ pub trait AppSyncStore: Send + Sync {
     async fn get_sync_key(&self, key_id: &AppStateKeyId) -> Result<Option<AppStateSyncKey>>;
 
     /// Set an app state sync key.
+    ///
+    /// The id may already hold a different key that live records are still sealed
+    /// with. Keep it for [`Self::get_replaced_sync_keys`], choosing what to keep
+    /// with [`AppStateSyncKey::replacing`].
     async fn set_sync_key(&self, key_id: &AppStateKeyId, key: AppStateSyncKey) -> Result<()>;
+
+    /// Earlier, different keys that [`Self::set_sync_key`] replaced under this
+    /// id, most recently replaced first.
+    ///
+    /// The default reports none, which is what a store that overwrites has: a
+    /// collection with records sealed by a replaced key then fails to sync.
+    async fn get_replaced_sync_keys(
+        &self,
+        _key_id: &AppStateKeyId,
+    ) -> Result<Vec<AppStateSyncKey>> {
+        Ok(Vec::new())
+    }
 
     /// Get the app state version for a collection, or `None` if it has never
     /// synced.

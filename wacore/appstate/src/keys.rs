@@ -1,7 +1,9 @@
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+
+use crate::{AppStateError, MacValidation};
 
 macro_rules! expanded_key_role {
     ($name:ident, $doc:literal) => {
@@ -67,6 +69,87 @@ pub struct ExpandedAppStateKeys {
     pub value_mac: AppStateValueMacKey,
     pub snapshot_mac: AppStateSnapshotMacKey,
     pub patch_mac: AppStatePatchMacKey,
+}
+
+/// Every key held under one key id, the current one first.
+///
+/// An id is only a device and an epoch, and a primary can share two different
+/// keys under the same one. Records sealed with either stay live side by side
+/// in a collection, and nothing on a record says which it is, so a reader has
+/// to try them.
+#[derive(Debug, Clone)]
+pub struct AppStateKeyVersions {
+    current: Arc<ExpandedAppStateKeys>,
+    /// `None` for an id that was only ever given one key, which is nearly all
+    /// of them: cloning this once per record then costs one refcount.
+    replaced: Option<Arc<[Arc<ExpandedAppStateKeys>]>>,
+}
+
+impl AppStateKeyVersions {
+    /// `replaced` in the order to try them.
+    pub fn new(
+        current: Arc<ExpandedAppStateKeys>,
+        replaced: impl IntoIterator<Item = Arc<ExpandedAppStateKeys>>,
+    ) -> Self {
+        let replaced: Arc<[_]> = replaced.into_iter().collect();
+        Self {
+            current,
+            replaced: (!replaced.is_empty()).then_some(replaced),
+        }
+    }
+
+    pub fn current(&self) -> &Arc<ExpandedAppStateKeys> {
+        &self.current
+    }
+
+    /// [`Self::find`] for reading a record. Only a MAC tells which key sealed it:
+    /// a wrong one can decrypt to bytes that still parse. So with more than one
+    /// key held the MAC picks it also while `mac_validation` is off, and a record
+    /// none of them authenticates is then read with the current key.
+    pub(crate) fn decode<T>(
+        &self,
+        mac_validation: MacValidation,
+        mut decode: impl FnMut(&Arc<ExpandedAppStateKeys>, MacValidation) -> Result<T, AppStateError>,
+    ) -> Result<T, AppStateError> {
+        if mac_validation.is_enabled() || self.replaced.is_some() {
+            let found = self.find(|keys| decode(keys, MacValidation::Enabled));
+            if mac_validation.is_enabled() || found.is_ok() {
+                return found;
+            }
+        }
+        decode(&self.current, mac_validation)
+    }
+
+    /// Run `attempt` with the current key and, if that fails the way a wrong
+    /// key does, with each replaced one. When none fits, the error is the
+    /// current key's.
+    pub(crate) fn find<T>(
+        &self,
+        mut attempt: impl FnMut(&Arc<ExpandedAppStateKeys>) -> Result<T, AppStateError>,
+    ) -> Result<T, AppStateError> {
+        let error = match attempt(&self.current) {
+            Err(
+                error @ (AppStateError::MismatchingContentMAC
+                | AppStateError::SnapshotMACMismatch
+                | AppStateError::PatchMACMismatch),
+            ) => error,
+            done => return done,
+        };
+        self.replaced
+            .iter()
+            .flat_map(|replaced| replaced.iter())
+            .find_map(|keys| attempt(keys).ok())
+            .ok_or(error)
+    }
+}
+
+impl From<Arc<ExpandedAppStateKeys>> for AppStateKeyVersions {
+    fn from(current: Arc<ExpandedAppStateKeys>) -> Self {
+        Self {
+            current,
+            replaced: None,
+        }
+    }
 }
 
 /// App-state key expansion runs HKDF with no salt, so its extract step is always

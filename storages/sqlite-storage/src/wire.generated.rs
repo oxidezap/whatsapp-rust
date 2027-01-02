@@ -339,6 +339,7 @@ pub struct AppStateSyncKeyWire {
     pub key_data: ::std::vec::Vec<u8>,
     pub fingerprint: ::std::vec::Vec<u8>,
     pub timestamp: i64,
+    pub replaced: ::std::vec::Vec<crate::wire::proto::AppStateSyncKeyWire>,
 }
 impl ::core::clone::Clone for AppStateSyncKeyWire {
     #[inline(never)]
@@ -348,6 +349,7 @@ impl ::core::clone::Clone for AppStateSyncKeyWire {
             key_data: ::core::clone::Clone::clone(&self.key_data),
             fingerprint: ::core::clone::Clone::clone(&self.fingerprint),
             timestamp: ::core::clone::Clone::clone(&self.timestamp),
+            replaced: ::core::clone::Clone::clone(&self.replaced),
         }
     }
 }
@@ -357,6 +359,7 @@ impl ::core::default::Default for AppStateSyncKeyWire {
             key_data: ::std::vec::Vec::new(),
             fingerprint: ::std::vec::Vec::new(),
             timestamp: 0,
+            replaced: ::std::vec::Vec::new(),
         }
     }
 }
@@ -366,6 +369,7 @@ impl ::waproto::protobuf::DefaultInstance for AppStateSyncKeyWire {
             key_data: ::std::vec::Vec::new(),
             fingerprint: ::std::vec::Vec::new(),
             timestamp: 0,
+            replaced: ::std::vec::Vec::new(),
         };
         &INSTANCE
     }
@@ -410,6 +414,17 @@ impl ::waproto::protobuf::Message for AppStateSyncKeyWire {
                         + ::waproto::protobuf::encoding::varint_len(*v as u64) as u64,
                 );
         }
+        for v in &self.replaced {
+            let slot = cache.reserve();
+            let n = ::waproto::protobuf::Message::compute_size(v, cache);
+            cache.set(slot, n);
+            size = size
+                .saturating_add(
+                    ::waproto::protobuf::encoding::varint_len(34) as u64
+                        + ::waproto::protobuf::encoding::varint_len(u64::from(n)) as u64
+                        + u64::from(n),
+                );
+        }
         ::waproto::protobuf::saturate_size(size)
     }
     fn write_to(
@@ -430,6 +445,14 @@ impl ::waproto::protobuf::Message for AppStateSyncKeyWire {
         if self.timestamp != 0 {
             let v = &self.timestamp;
             ::waproto::protobuf::encoding::put_varint_field(3, *v as u64, output);
+        }
+        for v in &self.replaced {
+            ::waproto::protobuf::encoding::put_varint(34, output);
+            ::waproto::protobuf::encoding::put_varint(
+                u64::from(cache.consume_next()),
+                output,
+            );
+            ::waproto::protobuf::Message::write_to(v, cache, output);
         }
     }
     fn merge_field(
@@ -452,6 +475,16 @@ impl ::waproto::protobuf::Message for AppStateSyncKeyWire {
             (3, ::waproto::protobuf::encoding::WireType::Varint) => {
                 let value = ::waproto::protobuf::encoding::decode_varint(input)? as i64;
                 self.timestamp = value;
+                Ok(())
+            }
+            (4, ::waproto::protobuf::encoding::WireType::LengthDelimited) => {
+                context
+                    .register_element_memory(
+                        ::std::mem::size_of::<crate::wire::proto::AppStateSyncKeyWire>(),
+                    )?;
+                let mut value = crate::wire::proto::AppStateSyncKeyWire::default();
+                value.merge_length_delimited(input, context)?;
+                self.replaced.push(value);
                 Ok(())
             }
             (1, _) => {
@@ -478,6 +511,14 @@ impl ::waproto::protobuf::Message for AppStateSyncKeyWire {
                     ),
                 )
             }
+            (4, _) => {
+                Err(
+                    ::waproto::protobuf::encoding::wire_type_mismatch(
+                        tag,
+                        ::waproto::protobuf::encoding::WireType::from_u32(2)?,
+                    ),
+                )
+            }
             _ => ::waproto::protobuf::encoding::skip_unknown_field(tag, input, context),
         }
     }
@@ -485,6 +526,7 @@ impl ::waproto::protobuf::Message for AppStateSyncKeyWire {
         self.key_data = ::std::vec::Vec::new();
         self.fingerprint = ::std::vec::Vec::new();
         self.timestamp = 0;
+        self.replaced.clear();
     }
 }
 #[derive(Debug, PartialEq)]
