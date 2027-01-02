@@ -314,7 +314,7 @@ jobs:
         # pollutes the CodSpeed baseline. Same freeze rationale as the malloc
         # thresholds above. Generated from .github/bartender-image.txt by
         # cargo xt ci sync-bartender-image.
-        image: ghcr.io/whiskeysockets-devtools/bartender@sha256:052f54ca19d71870b74acae7374b02d29e7e908df3cf648a9c161f221d141aaf
+        image: ghcr.io/whiskeysockets-devtools/bartender@sha256:5eb3326f7ff4bb25d5eedcde589523c8aa06ff75a7193d5bf3a4e3ebc0e5fe13
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.BARTENDER_GHCR_TOKEN }}
