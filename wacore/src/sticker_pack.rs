@@ -291,21 +291,17 @@ const STICKER_CDN_BASE: &str = "https://static.whatsapp.net/sticker";
 /// with `cat=sticker_pack_data&id=<pack>&lg=<locale>`; `lottie=1` (from
 /// `getStickerFetchParamsFromABConfig`) makes lottie packs return lottie data.
 pub fn sticker_pack_data_url(pack_id: &str, locale: &str) -> String {
-    // Encode the values so characters such as &, # and + cannot change the
-    // query string. Ordinary pack IDs and locales are left unchanged.
+    // Encode values so &, # and + cannot change the query string.
     fn append_encoded(url: &mut String, value: &str) {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        use std::fmt::Write as _;
         for byte in value.bytes() {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
                 url.push(char::from(byte));
             } else {
-                url.push('%');
-                url.push(char::from(HEX[usize::from(byte >> 4)]));
-                url.push(char::from(HEX[usize::from(byte & 15)]));
+                let _ = write!(url, "%{byte:02X}");
             }
         }
     }
-
     let mut url = format!("{STICKER_CDN_BASE}?lottie=1&cat=sticker_pack_data&id=");
     append_encoded(&mut url, pack_id);
     url.push_str("&lg=");
