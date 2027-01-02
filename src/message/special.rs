@@ -96,7 +96,9 @@ impl Client {
             let key_id = key.key_id.as_option()?.key_id.as_ref()?;
             let key_data = key.key_data.as_option()?;
             let fingerprint = key_data.fingerprint.as_option()?;
-            let data = key_data.key_data.as_ref()?;
+            // Anything but a 32-byte master key opens nothing, and storing one
+            // would put it over the keys already held under its id.
+            let data = key_data.key_data.as_ref().filter(|data| data.len() == 32)?;
             Some(KeyComponents {
                 key_id: crate::AppStateKeyId::from_vec(key_id.to_vec()),
                 data,
@@ -157,8 +159,9 @@ impl Client {
             );
         }
 
-        // A share can put another key under an id this process already expanded.
-        if stored_count > 0
+        // A share can put another key under an id this process already expanded,
+        // also when the store reports a failure after committing it.
+        if (stored_count > 0 || failed_count > 0)
             && let Some(processor) = self.app_state_processor.get()
         {
             processor.clear_key_cache().await;

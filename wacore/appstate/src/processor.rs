@@ -721,7 +721,7 @@ fn process_folded_snapshot(
         let key_id = parts.key_id.ok_or(AppStateError::MissingKeyId)?;
         let keys = get_keys(key_id)?;
 
-        let (mutation, macs) = keys.find(|keys| {
+        let (mutation, macs) = keys.decode(mac_validation, |keys, mac_validation| {
             decoder.decode_parts(
                 wa::syncd_mutation::SyncdOperation::SET,
                 parts,
@@ -969,8 +969,9 @@ where
                 .ok_or(AppStateError::MissingKeyId)?;
             let keys = get_keys(key_id)?;
 
-            let (mutation, macs) =
-                keys.find(|keys| decoder.decode(op, &m.record, keys, key_id, mac_validation))?;
+            let (mutation, macs) = keys.decode(mac_validation, |keys, mac_validation| {
+                decoder.decode(op, &m.record, keys, key_id, mac_validation)
+            })?;
 
             match op {
                 wa::syncd_mutation::SyncdOperation::SET => {

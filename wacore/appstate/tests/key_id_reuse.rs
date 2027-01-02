@@ -144,3 +144,34 @@ fn a_patch_mixing_both_keys_reads_whole() {
         assert!(!read.state.mac_trust.is_mismatch_fatal());
     }
 }
+
+/// With this IV the wrong key decrypts the record to bytes that still parse, as
+/// an action with nothing in it.
+#[test]
+fn a_wrong_key_that_still_parses_is_not_taken_for_the_right_one() {
+    let (old, new) = (keys(1), keys(2));
+    let mut value = wa::SyncActionValue::default();
+    value.timestamp = Some(1);
+    value.push_name_setting.get_or_insert_default().name = Some("Example".into());
+    let mut iv = [0; 16];
+    iv[..3].copy_from_slice(&[0xd1, 0x91, 0x09]);
+    let index = br#"["setting_pushName"]"#;
+    let (record, _) = encode_record(SyncdOperation::SET, index, &value, &old, KEY_ID, &iv, 1);
+    let mut snapshot = wa::SyncdSnapshot::default();
+    snapshot.version = version(1);
+    snapshot.key_id = key_id();
+    snapshot.records = vec![record.record.unwrap()];
+    let snapshot = PatchSnapshot::Owned(snapshot);
+
+    let wrong_only = AppStateKeyVersions::from(new.clone());
+    assert_eq!(
+        read(&snapshot, &wrong_only, MacValidation::Disabled).unwrap(),
+        [""],
+        "the record no longer shows the problem"
+    );
+    let held = AppStateKeyVersions::new(new, [old]);
+    assert_eq!(
+        read(&snapshot, &held, MacValidation::Disabled).unwrap(),
+        ["setting_pushName"]
+    );
+}

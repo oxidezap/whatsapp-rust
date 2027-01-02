@@ -3,7 +3,7 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 use std::sync::{Arc, LazyLock};
 
-use crate::AppStateError;
+use crate::{AppStateError, MacValidation};
 
 macro_rules! expanded_key_role {
     ($name:ident, $doc:literal) => {
@@ -102,6 +102,24 @@ impl AppStateKeyVersions {
         &self.current
     }
 
+    /// [`Self::find`] for reading a record. Only a MAC tells which key sealed it:
+    /// a wrong one can decrypt to bytes that still parse. So with more than one
+    /// key held the MAC picks it also while `mac_validation` is off, and a record
+    /// none of them authenticates is then read with the current key.
+    pub(crate) fn decode<T>(
+        &self,
+        mac_validation: MacValidation,
+        mut decode: impl FnMut(&Arc<ExpandedAppStateKeys>, MacValidation) -> Result<T, AppStateError>,
+    ) -> Result<T, AppStateError> {
+        if mac_validation.is_enabled() || self.replaced.is_some() {
+            let found = self.find(|keys| decode(keys, MacValidation::Enabled));
+            if mac_validation.is_enabled() || found.is_ok() {
+                return found;
+            }
+        }
+        decode(&self.current, mac_validation)
+    }
+
     /// Run `attempt` with the current key and, if that fails the way a wrong
     /// key does, with each replaced one. When none fits, the error is the
     /// current key's.
@@ -113,10 +131,7 @@ impl AppStateKeyVersions {
             Err(
                 error @ (AppStateError::MismatchingContentMAC
                 | AppStateError::SnapshotMACMismatch
-                | AppStateError::PatchMACMismatch
-                // What a wrong key looks like with MAC validation off.
-                | AppStateError::DecryptionFailed
-                | AppStateError::DecodeFailed),
+                | AppStateError::PatchMACMismatch),
             ) => error,
             done => return done,
         };

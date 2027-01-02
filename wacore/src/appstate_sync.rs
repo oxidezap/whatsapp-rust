@@ -1706,11 +1706,20 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
             }
             cache.epoch
         };
-        let key_opt = self.backend.get_sync_key(key_id).await?;
-        let key = key_opt.ok_or_else(|| {
-            AppStateSyncError::KeyNotFound(STANDARD_NO_PAD.encode(key_id.as_slice()))
-        })?;
-        let replaced = self.backend.get_replaced_sync_keys(key_id).await?;
+        let current = || async {
+            let key = self.backend.get_sync_key(key_id).await?;
+            key.ok_or_else(|| {
+                AppStateSyncError::KeyNotFound(STANDARD_NO_PAD.encode(key_id.as_slice()))
+            })
+        };
+        let mut key = current().await?;
+        let mut replaced = self.backend.get_replaced_sync_keys(key_id).await?;
+        // A key never replaces itself, so finding it there means a share stored
+        // another one between the two reads, which this pair would be missing.
+        if replaced.iter().any(|held| held.key_data == key.key_data) {
+            key = current().await?;
+            replaced = self.backend.get_replaced_sync_keys(key_id).await?;
+        }
         let expand =
             |key: &AppStateSyncKey| Arc::new(expand_app_state_keys(key.key_data.as_slice()));
         let expanded = AppStateKeyVersions::new(expand(&key), replaced.iter().map(expand));
