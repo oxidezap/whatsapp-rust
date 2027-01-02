@@ -47,7 +47,7 @@ async fn mapping_change_events_are_opt_in_batched_and_skip_unchanged_pairs() {
         .unwrap();
     let events = collect(&collector);
     assert_eq!(events.len(), 1);
-    let mut pairs: Vec<_> = events[0]
+    let pairs: Vec<_> = events[0]
         .iter()
         .map(|m| (m.lid.to_string(), m.phone.to_string(), m.learning_source()))
         .collect();
@@ -202,7 +202,7 @@ async fn mapping_change_events_report_previous_phone_and_fallback_owner() {
         .unwrap();
     let events = collect(&collector);
     let last = events.last().unwrap();
-    let mut pairs: Vec<_> = last
+    let pairs: Vec<_> = last
         .iter()
         .map(|m| (m.lid.clone(), m.phone.clone(), m.previous_lid().cloned()))
         .collect();
@@ -247,10 +247,10 @@ async fn mapping_change_events_report_historical_lid_without_phone_ownership() {
     assert_eq!(&*historical[0].lid.user, "100000000000312");
     assert!(!historical[0].is_phone_owner());
     assert!(matches!(
-        historical[0].kind,
+        &historical[0].kind,
         LidPnMappingChangeKind::Learned {
-            ownership: LidPnPhoneOwnership::Historical { .. },
+            ownership: LidPnPhoneOwnership::Historical { current_owner_lid },
             ..
-        }
+        } if current_owner_lid == &Jid::lid("100000000000311")
     ));
 }

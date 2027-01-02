@@ -89,7 +89,7 @@ impl InMemoryState {
             .pn_to_lid
             .get(&entry.phone_number)
             .and_then(|lid| self.lid_mappings.get(lid));
-        if owner.is_none_or(|row| (entry.updated_at, &entry.lid) >= (row.updated_at, &row.lid)) {
+        if owner.is_none_or(|row| row.updated_at <= entry.updated_at) {
             self.pn_to_lid
                 .insert(entry.phone_number.clone(), entry.lid.clone());
         }

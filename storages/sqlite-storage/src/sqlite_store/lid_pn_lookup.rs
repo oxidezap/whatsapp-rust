@@ -77,7 +77,7 @@ pub(super) fn put_lid_mappings_reporting_tx(
     reporting: wacore::store::lid_pn_changes::LidPnChangeReporting,
 ) -> std::result::Result<Vec<wacore::store::lid_pn_changes::LidPnStoredChange>, DieselError> {
     use wacore::store::lid_pn_changes::{LidPnChangeReporting, LidPnOwnerSnapshot};
-    conn.transaction::<_, DieselError, _>(|conn| {
+    conn.immediate_transaction::<_, DieselError, _>(|conn| {
         if reporting == LidPnChangeReporting::Disabled {
             for entry in entries {
                 crate::upsert_queries::UpsertLidPnMapping { entry, device_id }.execute(conn)?;
