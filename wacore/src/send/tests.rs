@@ -3518,6 +3518,34 @@ mod stanza_type {
         assert_eq!(media_type_from_message(&m), Some("image"));
     }
 
+    /// Every version WA Web sends as a bare `PollCreationMessage` field. V4 is
+    /// a wrapper, so it classifies as the version inside it.
+    #[test]
+    fn every_poll_creation_version_is_sent_as_a_poll() {
+        let poll = || waproto::protobuf::MessageField::some(Default::default());
+        let mut polls: [(&str, wa::Message); 5] =
+            ["v1", "v2", "v3", "v5", "v6"].map(|version| (version, wa::Message::default()));
+        polls[0].1.poll_creation_message = poll();
+        polls[1].1.poll_creation_message_v2 = poll();
+        polls[2].1.poll_creation_message_v3 = poll();
+        polls[3].1.poll_creation_message_v5 = poll();
+        polls[4].1.poll_creation_message_v6 = poll();
+        for (version, msg) in polls {
+            assert_eq!(
+                stanza_type_from_message(&msg),
+                stanza::MSG_TYPE_POLL,
+                "{version}"
+            );
+            let meta = message_meta_from_message(&msg)
+                .unwrap_or_else(|| panic!("{version} carries no meta node"));
+            assert_eq!(
+                meta.attrs().optional_string("polltype").as_deref(),
+                Some("creation"),
+                "{version}"
+            );
+        }
+    }
+
     #[test]
     fn preserved_classifier_branches() {
         let r = {

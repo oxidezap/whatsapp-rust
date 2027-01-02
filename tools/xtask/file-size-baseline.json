@@ -230,7 +230,7 @@
     "wacore/src/send/dm.rs": 947,
     "wacore/src/send/encrypt.rs": 2182,
     "wacore/src/send/group.rs": 1135,
-    "wacore/src/send/tests.rs": 9426,
+    "wacore/src/send/tests.rs": 9454,
     "wacore/src/session_engine/lifecycle.rs": 1369,
     "wacore/src/socket/noise_socket.rs": 1035,
     "wacore/src/stanza/call.rs": 3783,
