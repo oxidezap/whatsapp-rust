@@ -306,21 +306,6 @@ impl AppStateSyncKey {
     }
 }
 
-/// Entry representing a LID to Phone Number mapping.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LidPnMappingEntry {
-    /// The LID user part (e.g., "100000012345678")
-    pub lid: String,
-    /// The phone number user part (e.g., "559980000001")
-    pub phone_number: String,
-    /// Unix timestamp when the mapping was first learned
-    pub created_at: i64,
-    /// Unix timestamp when the mapping was last updated
-    pub updated_at: i64,
-    /// The source from which this mapping was learned (e.g., "usync", "peer_pn_message")
-    pub learning_source: String,
-}
-
 /// Trusted contact privacy token entry.
 ///
 /// Matches WhatsApp Web's Chat.tcToken / tcTokenTimestamp / tcTokenSenderTimestamp.
