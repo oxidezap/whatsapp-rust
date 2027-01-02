@@ -4468,6 +4468,14 @@ impl CallHandle {
             .media_connected_if_current(&self.call_id, self.generation)
     }
 
+    /// Whether the selected device explicitly advertised MLow v1 on this
+    /// connected direct voice call. This does not imply 32 kHz receive support.
+    /// Unknown capabilities, provisional answers and superseded handles return false.
+    pub fn direct_peer_supports_mlow(&self) -> bool {
+        self.client_registry
+            .direct_peer_supports_mlow(&self.call_id, self.generation)
+    }
+
     /// Media counters for this call: what arrived, what was discarded, and where.
     ///
     /// All-zero until the media plane attaches, and additive after that; sample twice and subtract

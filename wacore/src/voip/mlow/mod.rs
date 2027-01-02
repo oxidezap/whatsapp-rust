@@ -44,6 +44,7 @@ mod smpl_tables_blob;
 mod smpl_vad;
 mod swb;
 mod toc;
+mod uplink;
 
 /// Per-stage bench surface (see `analysis::stage_bench`). Reachable only so the in-tree benchmark
 /// can attribute codec CPU per stage; not part of the consumer API, and compiled out entirely
@@ -54,3 +55,4 @@ pub use analysis::stage_bench;
 pub use decoder::{MlowDecoder, MlowFrameReport};
 pub use encode::{MlowEncoder, MlowError};
 pub use swb::{MlowPcmFrame, MlowSwbBackend, MlowSwbDecoder};
+pub use uplink::{MlowSwbDuplex, MlowSwbEncoder};

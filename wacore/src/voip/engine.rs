@@ -4109,7 +4109,15 @@ impl CallEngine {
         // latch a permanent codec switch that outlives the authentication failure itself.
         let mut unauthenticated = false;
         // SFrame on: use the GCM-decrypted bytes; otherwise the SRTP payload is already plain codec.
-        let encoded = match m.sframe.as_ref().map(|s| s.decrypt(&payload)) {
+        let inner = m.sframe.as_ref().map(|s| s.decrypt(&payload));
+        // The encoded sink also receives failed-tag bytes for diagnostics.
+        // They cannot establish codec compatibility, even on the first packet.
+        let verified = match &inner {
+            Some(SframeIn::Decrypted(_)) => true,
+            Some(SframeIn::AuthFailed) => false,
+            Some(SframeIn::Plaintext) | None => !m.sframe_authenticated,
+        };
+        let encoded = match inner {
             Some(SframeIn::Decrypted(plain)) => {
                 m.sframe_authenticated = true;
                 plain
@@ -4283,6 +4291,12 @@ impl CallEngine {
             }
             self.outbox
                 .push_back(Output::EncodedAudio(EncodedAudioFrame {
+                    authenticated_voice_ssrc: (verified
+                        && self.media_connected_notified
+                        && self.group.is_none()
+                        && m.video.is_none()
+                        && !self.terminated)
+                        .then_some(header.ssrc),
                     format: active_format,
                     codec,
                     data: Bytes::from(encoded),
@@ -4653,6 +4667,7 @@ impl CallEngine {
                 self.media_stats.audio_frames_delivered.saturating_add(1);
             self.outbox
                 .push_back(Output::EncodedAudio(EncodedAudioFrame {
+                    authenticated_voice_ssrc: None,
                     format: frame_format,
                     codec,
                     data: Bytes::from(participant.payload),
@@ -4688,6 +4703,7 @@ impl CallEngine {
                 self.outbox
                     .push_back(Output::Event(CallEvent::ForeignGroupAudio(
                         EncodedAudioFrame {
+                            authenticated_voice_ssrc: None,
                             format: frame_format,
                             codec,
                             data: Bytes::from(participant.payload),
@@ -11262,6 +11278,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn first_failed_tag_cannot_confirm_a_voice_source() {
+        let mut cfg = config(true);
+        cfg.enable_sframe = true;
+        cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
+        let mut eng = CallEngine::new(cfg, TxIdSource::sequential()).unwrap();
+        eng.start(0, 0);
+        let _ = drain(&mut eng);
+        let success = allocate_success(&eng);
+        eng.handle_input(0, Input::RelayPacket(&success));
+        let _ = drain(&mut eng);
+
+        let call_key = CallKey::from_vec((0u8..32).collect());
+        let mut peer_tx = MediaPipeline::new(&MediaPipelineParams {
+            key_material: (&call_key).into(),
+            self_lid: PEER_LID,
+            peer_lid: SELF_LID,
+            ssrc: SSRC,
+            samples_per_packet: SAMPLES,
+            warp_mi_tag_len: WARP_MI_TAG_LEN,
+        })
+        .unwrap();
+        let mut peer_sframe = SframeSession::new(&call_key, PEER_LID, SELF_LID).unwrap();
+
+        // A failed first tag is still delivered for diagnostics but must
+        // never count as a direct codec observation.
+        let mut bad = peer_sframe.encrypt(&[0x50, 1, 2, 3]);
+        bad[0] ^= 0xff;
+        eng.handle_input(0, Input::RelayPacket(&peer_tx.protect_audio(&bad)));
+        assert!(drain(&mut eng).0.iter().any(|out| matches!(
+            out, Output::EncodedAudio(frame) if frame.authenticated_voice_ssrc.is_none()
+        )));
+    }
+
     // An encoded call hands the ciphertext of a failed tag to its sink by contract -- but calling
     // that produced audio keeps `window_produced` nonzero through a whole run of failures, so
     // `AudioSilent` never fires and `AuthenticationFailing`, the one reason naming the real cause,
@@ -11295,7 +11345,8 @@ mod tests {
         let wrapped = peer_sframe.encrypt(&[0x50, 1, 2, 3]);
         let packet = peer_tx.protect_audio(&wrapped);
         eng.handle_input(1, Input::RelayPacket(&packet));
-        let _ = drain(&mut eng);
+        assert!(drain(&mut eng).0.iter().any(|out|
+            matches!(out, Output::EncodedAudio(frame) if frame.authenticated_voice_ssrc == Some(SSRC))));
 
         // Then a run whose tags do not: same wrapping, one byte of ciphertext flipped. Sent as a
         // real stream would be -- packets arriving THROUGH the health windows, since a window with
@@ -11312,7 +11363,10 @@ mod tests {
             let (outputs, _) = drain(&mut eng);
             for output in outputs {
                 match output {
-                    Output::EncodedAudio(_) => delivered += 1,
+                    Output::EncodedAudio(frame) => {
+                        assert_eq!(frame.authenticated_voice_ssrc, None);
+                        delivered += 1;
+                    }
                     Output::Event(CallEvent::AudioSilent {
                         dominant_reason, ..
                     }) => reasons.push(dominant_reason),

@@ -3265,6 +3265,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlow-swb-example"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cc",
+ "wacore",
+]
+
+[[package]]
 name = "mobile-oracle"
 version = "0.1.0"
 dependencies = [
