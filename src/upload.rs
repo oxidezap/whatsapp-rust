@@ -360,7 +360,7 @@ async fn upload_media_with_retry_dyn<'a>(
             };
 
             if response.status_code < 400 {
-                match serde_json::from_slice::<RawUploadResponse>(&response.body) {
+                match RawUploadResponse::parse(&response.body) {
                     Ok(raw) => {
                         return Ok(crypto.response(
                             raw.url,
@@ -463,6 +463,17 @@ impl From<UploadResponse> for wacore::sticker_pack::MediaUploadInfo {
 struct RawUploadResponse {
     url: String,
     direct_path: String,
+}
+
+impl RawUploadResponse {
+    /// An empty location is as useless as a missing one.
+    fn parse(body: &[u8]) -> serde_json::Result<Self> {
+        let raw: Self = serde_json::from_slice(body)?;
+        if raw.url.is_empty() || raw.direct_path.is_empty() {
+            return Err(serde::de::Error::custom("upload answer without a location"));
+        }
+        Ok(raw)
+    }
 }
 
 #[non_exhaustive]
@@ -871,11 +882,11 @@ mod tests {
         assert_eq!(result.media_key_timestamp, 0);
     }
 
-    /// Uploads to two hosts where the first answers `first` and the second, when
-    /// `second_works`, accepts the file. Returns the result and the hosts tried.
-    async fn upload_after_first_answer(
+    /// Uploads to two hosts that answer `first` and `second`. Returns the result
+    /// and the number of hosts tried.
+    async fn upload_with_answers(
         first: HttpResponse,
-        second_works: bool,
+        second: HttpResponse,
     ) -> (Result<UploadResponse, ClientUploadError>, usize) {
         let enc = wacore::upload::encrypt_media(b"unusable answer", MediaType::Image)
             .expect("encryption should succeed");
@@ -897,8 +908,8 @@ mod tests {
             unreachable_check,
             |request: HttpRequest, _offset, _remaining| {
                 hosts_tried += 1;
-                let response = if second_works && request.url.contains("cdn2.example.com") {
-                    ok_json("https://cdn2.example.com/file", "/sent")
+                let response = if request.url.contains("cdn2.example.com") {
+                    second.clone()
                 } else {
                     first.clone()
                 };
@@ -916,10 +927,19 @@ mod tests {
             (200, &b"<html>captive portal</html>"[..]),
             (200, b""),
             (200, b"{}"),
+            (200, br#"{"url":"","direct_path":""}"#),
+            (
+                200,
+                br#"{"url":"https://cdn1.example.com/file","direct_path":""}"#,
+            ),
+            (200, br#"{"url":"","direct_path":"/lost"}"#),
             (302, b""),
         ] {
-            let (result, hosts_tried) =
-                upload_after_first_answer(HttpResponse::new(status, body.to_vec()), true).await;
+            let (result, hosts_tried) = upload_with_answers(
+                HttpResponse::new(status, body.to_vec()),
+                ok_json("https://cdn2.example.com/file", "/sent"),
+            )
+            .await;
             let response = result.unwrap_or_else(|e| panic!("{status} {body:?}: {e:?}"));
             assert_eq!(response.direct_path, "/sent");
             assert_eq!(hosts_tried, 2);
@@ -931,13 +951,14 @@ mod tests {
     async fn unusable_upload_answers_keep_their_cause() {
         use crate::error::ErrorChainExt;
 
-        let (result, hosts_tried) =
-            upload_after_first_answer(HttpResponse::new(200, b"not json".to_vec()), false).await;
+        let garbage = || HttpResponse::new(200, b"not json".to_vec());
+        let redirect = || HttpResponse::new(302, Vec::new());
+
+        let (result, hosts_tried) = upload_with_answers(redirect(), garbage()).await;
         assert_eq!(hosts_tried, 2);
         assert!(matches!(result, Err(ClientUploadError::Response(_))));
 
-        let (result, hosts_tried) =
-            upload_after_first_answer(HttpResponse::new(302, Vec::new()), false).await;
+        let (result, hosts_tried) = upload_with_answers(garbage(), redirect()).await;
         assert_eq!(hosts_tried, 2);
         let error = result.expect_err("a redirect is not a stored file");
         assert_eq!(error.http_status(), Some(302));
