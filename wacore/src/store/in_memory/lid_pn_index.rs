@@ -51,11 +51,7 @@ impl InMemoryState {
         }
         let (mut phones, lids) = LidPnOwnerSnapshot::probe_keys(entries);
         let mut before = self.lid_pn_owner_snapshot(&[], &lids);
-        for phone in before.previous_phones(entries) {
-            if !phones.contains(&phone) {
-                phones.push(phone);
-            }
-        }
+        before.merge_previous_phones(&mut phones, entries);
         before.by_phone = self.lid_pn_owner_snapshot(&phones, &[]).by_phone;
         for entry in entries {
             self.store_lid_mapping(entry);

@@ -9639,11 +9639,7 @@ async fn adv_review_mapping_workers_keep_ack_order_after_finish_or_cancellation(
         let raw = probe.backend.clone();
         let (release, gate) = async_channel::unbounded();
         let (entered, arrived) = async_channel::unbounded();
-        probe.gate_method = if batch {
-            "put_lid_mappings_reporting"
-        } else {
-            "put_lid_mappings_reporting"
-        };
+        probe.gate_method = "put_lid_mappings_reporting";
         probe.gate = Some(gate);
         probe.entered = Some(entered);
         let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
@@ -10877,14 +10873,7 @@ async fn adv_review_mapping_store_failure_leaves_the_pair_retryable() {
         let (mut probe, _) = ProbeBackend::new();
         let raw = probe.backend.clone();
         let failing = Arc::new(AtomicBool::new(true));
-        probe.fail_before_method = Some((
-            if single {
-                "put_lid_mappings_reporting"
-            } else {
-                "put_lid_mappings_reporting"
-            },
-            failing.clone(),
-        ));
+        probe.fail_before_method = Some(("put_lid_mappings_reporting", failing.clone()));
         let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
         let phone = "12025550151";
         let lid = "100000000000251";

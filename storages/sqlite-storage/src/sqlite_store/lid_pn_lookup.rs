@@ -86,11 +86,7 @@ pub(super) fn put_lid_mappings_reporting_tx(
         }
         let (mut phones, lids) = LidPnOwnerSnapshot::probe_keys(entries);
         let mut before = lid_pn_owner_snapshot(conn, device_id, &[], &lids)?;
-        for phone in before.previous_phones(entries) {
-            if !phones.contains(&phone) {
-                phones.push(phone);
-            }
-        }
+        before.merge_previous_phones(&mut phones, entries);
         before.by_phone = lid_pn_owner_snapshot(conn, device_id, &phones, &[])?.by_phone;
         for entry in entries {
             crate::upsert_queries::UpsertLidPnMapping { entry, device_id }.execute(conn)?;

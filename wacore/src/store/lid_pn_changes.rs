@@ -142,6 +142,17 @@ impl LidPnOwnerSnapshot {
         phones
     }
 
+    /// Append previous phones not already probed, indexed so large
+    /// batches stay linear.
+    pub fn merge_previous_phones(&self, phones: &mut Vec<String>, writes: &[LidPnMappingEntry]) {
+        let mut seen: HashSet<String> = phones.iter().cloned().collect();
+        for phone in self.previous_phones(writes) {
+            if seen.insert(phone.clone()) {
+                phones.push(phone);
+            }
+        }
+    }
+
     /// Changes between this (before) snapshot and `after`, in write order
     /// for learned pairs, then fallback order for regained pairs.
     pub fn diff(&self, after: &Self, writes: &[LidPnMappingEntry]) -> Vec<LidPnStoredChange> {
@@ -178,7 +189,10 @@ impl LidPnOwnerSnapshot {
                 .get(&after_row.phone_number)
                 .and_then(|owner| owner.as_ref())
                 .is_some_and(|owner| owner.lid == after_row.lid);
-            if unchanged && owned_before == owns_after {
+            if unchanged
+                && (owned_before == owns_after
+                    || !self.by_phone.contains_key(&after_row.phone_number))
+            {
                 continue;
             }
             // Without the phone probe the ownership state would be a guess.
@@ -206,7 +220,10 @@ impl LidPnOwnerSnapshot {
                 kind: LidPnStoredChangeKind::Learned {
                     learning_source: after_row.learning_source.clone(),
                     ownership,
-                    previous_phone: before_row.as_ref().map(|old| old.phone_number.clone()),
+                    previous_phone: before_row
+                        .as_ref()
+                        .filter(|old| old.phone_number != after_row.phone_number)
+                        .map(|old| old.phone_number.clone()),
                 },
             });
         }
@@ -271,11 +288,7 @@ pub async fn put_lid_mappings_reporting_default<T: ProtocolStore + ?Sized>(
         }
     }
     let mut all_phones = phones;
-    for phone in before.previous_phones(entries) {
-        if !all_phones.contains(&phone) {
-            all_phones.push(phone);
-        }
-    }
+    before.merge_previous_phones(&mut all_phones, entries);
     for phone in &all_phones {
         if let Ok(row) = store.get_pn_mapping(phone).await {
             before.by_phone.insert(phone.clone(), row);

@@ -68,7 +68,7 @@ pub(super) fn changed_event(changes: Vec<LidPnStoredChange>) -> Option<Event> {
     if changes.is_empty() {
         return None;
     }
-    let changes = changes
+    let changes: Vec<LidPnMappingChange> = changes
         .into_iter()
         .filter_map(|change| {
             let kind = match change.kind {
