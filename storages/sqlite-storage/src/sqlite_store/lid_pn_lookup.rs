@@ -133,7 +133,9 @@ mod tests {
     #[tokio::test]
     async fn lid_pn_write_delta_matches_in_memory_on_each_takeover_and_regain() {
         use wacore::store::InMemoryBackend;
-        use wacore::types::events::{LidPnMappingChangeKind, LidPnPhoneOwnership};
+        use wacore::types::events::{
+            LidPnMappingChangeKind, LidPnPhoneOwnership, LidPnPreviousOwner,
+        };
 
         let sqlite = create_test_store().await;
         sqlite.create().await.unwrap();
@@ -146,7 +148,15 @@ mod tests {
         let seed = [second.clone(), first.clone()];
         let changes = sqlite.put_lid_mappings(&seed).await.unwrap();
         assert_eq!(changes, memory.put_lid_mappings(&seed).await.unwrap());
-        assert!(changes.changes()[0].is_phone_owner());
+        assert!(matches!(
+            &changes.changes()[0].kind,
+            LidPnMappingChangeKind::Learned {
+                ownership: LidPnPhoneOwnership::Owner {
+                    previous_owner: LidPnPreviousOwner::Unclaimed,
+                },
+                ..
+            }
+        ));
         assert!(matches!(
             &changes.changes()[1].kind,
             LidPnMappingChangeKind::Learned {

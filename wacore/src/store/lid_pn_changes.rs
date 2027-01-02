@@ -6,7 +6,8 @@ use smallvec::SmallVec;
 use wacore_binary::Jid;
 
 use crate::types::lid_pn::{
-    LearningSource, LidPnMappingChange, LidPnMappingChangeKind, LidPnPhoneOwnership, LidPnPreviousOwner,
+    LearningSource, LidPnMappingChange, LidPnMappingChangeKind, LidPnPhoneOwnership,
+    LidPnPreviousOwner,
 };
 
 /// Entry representing a LID to Phone Number mapping.

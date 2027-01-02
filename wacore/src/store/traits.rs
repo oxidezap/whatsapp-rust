@@ -12,10 +12,10 @@ use crate::types::byte_roles::{
 };
 
 use crate::appstate::hash::HashState;
-use crate::store::error::Result;
 pub use crate::store::device_registry_changes::{
     DeviceRegistryChange, DeviceRegistryDelta, device_registry_batch,
 };
+use crate::store::error::Result;
 pub use crate::store::lid_pn_changes::{LidPnDelta, LidPnMappingEntry, LidPnMappingSnapshot};
 use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
