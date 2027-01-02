@@ -58,6 +58,10 @@ const INPUT_BUFFER_BYTES: u64 = 16 * 1024;
 const OUTPUT_BUFFER_BYTES: u64 = 16 * 1024;
 /// Idle connections the default agent's pool may retain.
 const MAX_IDLE_CONNECTIONS: u64 = 3;
+/// Longest the default agent waits for a single socket read or write to make
+/// progress. Restarts with every transfer, so a slow link is never cut off for
+/// being slow; only a host that went silent is.
+const IO_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// HTTP client implementation using `ureq` for synchronous HTTP requests.
 /// Buffered network requests run in `tokio::task::spawn_blocking`.
@@ -153,6 +157,8 @@ fn mark_if_dispatchable<Any>(requested: &AtomicBool, req: &ureq::RequestBuilder<
 impl UreqHttpClient {
     /// Create a client with a 10-second connection establishment budget,
     /// including proxy negotiation and TLS. Both IP families remain enabled.
+    /// A request also fails with a timeout once the host neither accepts nor
+    /// sends a byte for 60 seconds.
     /// Use [`Self::with_agent`] to supply a different connection policy.
     pub fn new() -> Self {
         Self {
@@ -308,6 +314,12 @@ fn tls_provider() -> Option<Arc<CryptoProvider>> {
 }
 
 fn build_agent() -> ureq::Agent {
+    agent_config(IO_IDLE_TIMEOUT).build().new_agent()
+}
+
+fn agent_config(
+    idle: std::time::Duration,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         // 16 KB per buffer instead of the 128 KB default.
         // WA API payloads are small JSON; media uses streaming I/O.
@@ -321,9 +333,13 @@ fn build_agent() -> ureq::Agent {
         // Leave time for DNS and the response; retain both IP families and
         // avoid racing blocking workers that cannot be cancelled on drop.
         .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        // Media host rotation only advances on an error, so a host that takes
+        // the connection and then goes silent has to produce one. Per
+        // operation rather than per phase: a total budget would also cut off a
+        // large transfer that is still moving.
+        .timeout_per_read(Some(idle))
+        .timeout_per_write(Some(idle))
         .tls_config(UreqHttpClient::tls_config_builder().build())
-        .build()
-        .new_agent()
 }
 
 /// Deliver 4xx/5xx as a response instead of `ureq::Error::StatusCode`.
@@ -542,6 +558,14 @@ mod tests {
         );
         // A connect bound must not impose a whole-transfer deadline on media.
         assert_eq!(client.agent.config().timeouts().global, None);
+        assert_eq!(
+            client.agent.config().timeout_per_read(),
+            Some(IO_IDLE_TIMEOUT)
+        );
+        assert_eq!(
+            client.agent.config().timeout_per_write(),
+            Some(IO_IDLE_TIMEOUT)
+        );
 
         let custom = UreqHttpClient::with_agent(
             ureq::config::Config::builder()
@@ -553,6 +577,76 @@ mod tests {
             custom.agent.config().timeouts().connect,
             Some(Duration::from_secs(42))
         );
+    }
+
+    /// Takes one connection, reads at most `take` bytes of it and then holds it
+    /// open without ever answering.
+    fn spawn_mute_server(take: u64) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = std::io::copy(&mut (&stream).take(take), &mut std::io::sink());
+            thread::sleep(Duration::from_secs(60));
+            drop(stream);
+        });
+        format!("http://{addr}")
+    }
+
+    /// Upload `len` bytes on a thread of its own, so a request that hangs fails
+    /// the test instead of hanging it.
+    fn upload_outcome(url: String, len: u64) -> Result<HttpResponse> {
+        let client = UreqHttpClient::with_agent(
+            agent_config(Duration::from_millis(300))
+                // The servers are on loopback, whatever proxy the environment names.
+                .proxy(None)
+                .build()
+                .new_agent(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let body = Box::new(std::io::repeat(7).take(len));
+            let _ = tx.send(client.execute_upload(HttpRequest::post(url), body, len));
+        });
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the upload must not wait on a silent host")
+    }
+
+    #[test]
+    fn upload_times_out_when_the_host_never_answers() {
+        let error = upload_outcome(spawn_mute_server(u64::MAX), 5000)
+            .expect_err("no answer must fail the upload");
+        assert!(error.is_timeout(), "{error:?}");
+    }
+
+    #[test]
+    fn upload_times_out_when_the_host_stops_reading() {
+        // Larger than both loopback socket buffers, so the write itself blocks.
+        let error = upload_outcome(spawn_mute_server(1024), 64 * 1024 * 1024)
+            .expect_err("a stalled body must fail the upload");
+        assert!(error.is_timeout(), "{error:?}");
+    }
+
+    /// The bound is on silence, not on the exchange: this answer takes several
+    /// times the idle timeout to arrive, one byte at a time.
+    #[test]
+    fn a_slow_answer_that_keeps_moving_is_not_cut_off() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" {
+                if stream.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            // Drain the request so closing does not reset the connection.
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        });
+        let response = upload_outcome(url, 5).expect("a moving answer must succeed");
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.body, b"{}");
     }
 
     // Linux drops SYNs once a listener's accept queue is full. Keep its

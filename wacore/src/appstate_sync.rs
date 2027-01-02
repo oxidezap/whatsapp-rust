@@ -12,10 +12,10 @@ use thiserror::Error;
 use crate::appstate::expand_app_state_keys;
 use crate::appstate::hash::HashState;
 use crate::appstate::hash::generate_index_mac;
-use crate::appstate::keys::ExpandedAppStateKeys;
+use crate::appstate::keys::{AppStateKeyVersions, ExpandedAppStateKeys};
 use crate::appstate::patch_decode::{CollectionSyncError, PatchList, PatchSnapshot, WAPatchName};
 use crate::appstate::processor::AppStateMutationMAC;
-use crate::store::traits::{AppStateCommit, Backend, WasaAppStateRevision};
+use crate::store::traits::{AppStateCommit, AppStateSyncKey, Backend, WasaAppStateRevision};
 use crate::types::byte_roles::AppStateKeyId;
 use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
@@ -1204,10 +1204,11 @@ impl<P> Clone for AppStateProcessor<P> {
 
 /// Expanded app-state keys, bounded and keyed by raw key id.
 ///
-/// An expanded key is a pure function of its key id — HKDF over bytes the
-/// backend stores and never rewrites — so a cached entry can never go stale and
-/// the only reason to drop one is memory. That makes a small capacity the whole
-/// bound this needs: entries survive reconnects (a reconnect used to empty the
+/// An expanded key is a pure function of the bytes stored under its id, and
+/// those change only when a key share stores another key there; the share then
+/// empties this ([`AppStateProcessor::clear_key_cache`]). Otherwise the only
+/// reason to drop an entry is memory, so a small capacity is the whole bound
+/// this needs: entries survive reconnects (a reconnect used to empty the
 /// map, paying a backend read plus an HKDF expansion again for keys that had not
 /// changed), and an account that references many distinct key ids over a long
 /// connection still cannot grow it without limit.
@@ -1218,19 +1219,22 @@ impl<P> Clone for AppStateProcessor<P> {
 /// backend read to come back.
 #[derive(Default)]
 struct KeyCache {
-    keys: HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>,
+    keys: HashMap<AppStateKeyId, AppStateKeyVersions>,
     /// Insertion order, oldest first. Only ids currently in `keys`.
     order: VecDeque<AppStateKeyId>,
+    /// Moves on every clear, so a read that began before one cannot put what it
+    /// saw back afterwards.
+    epoch: u64,
 }
 
 impl KeyCache {
     const CAPACITY: usize = 32;
 
-    fn get(&self, key_id: &AppStateKeyId) -> Option<Arc<ExpandedAppStateKeys>> {
+    fn get(&self, key_id: &AppStateKeyId) -> Option<AppStateKeyVersions> {
         self.keys.get(key_id).cloned()
     }
 
-    fn insert(&mut self, key_id: AppStateKeyId, expanded: Arc<ExpandedAppStateKeys>) {
+    fn insert(&mut self, key_id: AppStateKeyId, expanded: AppStateKeyVersions) {
         if self.keys.insert(key_id.clone(), expanded).is_none() {
             self.order.push_back(key_id);
             while self.order.len() > Self::CAPACITY
@@ -1683,20 +1687,46 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         &self,
         key_id: &AppStateKeyId,
     ) -> Result<Arc<ExpandedAppStateKeys>, AppStateSyncError> {
+        let versions = self.get_app_state_key_versions(key_id).await?;
+        Ok(versions.current().clone())
+    }
+
+    /// Every key held under `key_id`, for reading records: one sealed before
+    /// the id was given another key still needs the one it replaced.
+    async fn get_app_state_key_versions(
+        &self,
+        key_id: &AppStateKeyId,
+    ) -> Result<AppStateKeyVersions, AppStateSyncError> {
         use base64::Engine;
         use base64::engine::general_purpose::STANDARD_NO_PAD;
-        if let Some(cached) = self.key_cache.lock().await.get(key_id) {
-            return Ok(cached);
+        let epoch = {
+            let cache = self.key_cache.lock().await;
+            if let Some(cached) = cache.get(key_id) {
+                return Ok(cached);
+            }
+            cache.epoch
+        };
+        let current = || async {
+            let key = self.backend.get_sync_key(key_id).await?;
+            key.ok_or_else(|| {
+                AppStateSyncError::KeyNotFound(STANDARD_NO_PAD.encode(key_id.as_slice()))
+            })
+        };
+        let mut key = current().await?;
+        let mut replaced = self.backend.get_replaced_sync_keys(key_id).await?;
+        // A key never replaces itself, so finding it there means a share stored
+        // another one between the two reads, which this pair would be missing.
+        if replaced.iter().any(|held| held.key_data == key.key_data) {
+            key = current().await?;
+            replaced = self.backend.get_replaced_sync_keys(key_id).await?;
         }
-        let key_opt = self.backend.get_sync_key(key_id).await?;
-        let key = key_opt.ok_or_else(|| {
-            AppStateSyncError::KeyNotFound(STANDARD_NO_PAD.encode(key_id.as_slice()))
-        })?;
-        let expanded = Arc::new(expand_app_state_keys(key.key_data.as_slice()));
-        self.key_cache
-            .lock()
-            .await
-            .insert(key_id.clone(), expanded.clone());
+        let expand =
+            |key: &AppStateSyncKey| Arc::new(expand_app_state_keys(key.key_data.as_slice()));
+        let expanded = AppStateKeyVersions::new(expand(&key), replaced.iter().map(expand));
+        let mut cache = self.key_cache.lock().await;
+        if cache.epoch == epoch {
+            cache.insert(key_id.clone(), expanded.clone());
+        }
         Ok(expanded)
     }
 
@@ -2033,12 +2063,16 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
 
     /// Drop every cached key, so the next access re-expands from the backend.
     ///
-    /// Not part of the reconnect path: the cache bounds itself, and an
-    /// expanded key is a pure function of a key id that never changes, so
-    /// emptying it across reconnects only bought DB reads and HKDF expansions.
-    /// Kept for a caller that genuinely wants the memory back now.
+    /// Needed after storing a shared key, which may have replaced a cached one
+    /// under the same id. Not part of the reconnect path: the cache bounds
+    /// itself and nothing changes across a reconnect, so emptying it there only
+    /// bought DB reads and HKDF expansions.
     pub async fn clear_key_cache(&self) {
-        *self.key_cache.lock().await = KeyCache::default();
+        let mut cache = self.key_cache.lock().await;
+        *cache = KeyCache {
+            epoch: cache.epoch.wrapping_add(1),
+            ..KeyCache::default()
+        };
     }
 
     /// Expanded app-state keys held in memory, for `Client::memory_report()`.
@@ -2064,12 +2098,12 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
     async fn prefetch_keys(
         &self,
         pl: &PatchList,
-    ) -> Result<HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>, AppStateSyncError> {
+    ) -> Result<HashMap<AppStateKeyId, AppStateKeyVersions>, AppStateSyncError> {
         let key_ids = pl.key_id_refs();
         let mut keys = HashMap::with_capacity(key_ids.len());
         for key_id in key_ids {
             let key_id = AppStateKeyId::from_vec(key_id.to_vec());
-            match self.get_app_state_key(&key_id).await {
+            match self.get_app_state_key_versions(&key_id).await {
                 Ok(expanded) => {
                     keys.insert(key_id, expanded);
                 }
@@ -2670,7 +2704,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         &self,
         snapshot: PatchSnapshot,
         pl: &mut PatchList,
-        keys_map: Arc<HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>>,
+        keys_map: Arc<HashMap<AppStateKeyId, AppStateKeyVersions>>,
         progress: &mut PatchListProgress,
         mac_validation: crate::appstate::MacValidation,
     ) -> Result<(), AppStateProcessingError> {
@@ -2682,7 +2716,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         // multi-MB deep clone on bootstrap) and comes back via the return tuple
         // because the caller still reads pl.snapshot (get_missing_key_ids).
         let result = crate::runtime::blocking(&*self.runtime, move || {
-            preparation::prepare_snapshot(
+            preparation::prepare_snapshot_with_versions(
                 snapshot,
                 &keys_map,
                 mac_validation,
@@ -2753,7 +2787,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         &self,
         patch: wa::SyncdPatch,
         collection_name: &str,
-        keys_map: Arc<HashMap<AppStateKeyId, Arc<ExpandedAppStateKeys>>>,
+        keys_map: Arc<HashMap<AppStateKeyId, AppStateKeyVersions>>,
         progress: &mut PatchListProgress,
         mac_validation: crate::appstate::MacValidation,
         page: PatchPagePosition,
@@ -2777,7 +2811,14 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
 
         // Offload CPU-intensive patch processing to a blocking thread
         let processed = crate::runtime::blocking(&*self.runtime, move || {
-            preparation::prepare_patch(patch, state_clone, &keys, &db_prev, mac_validation, &coll)
+            preparation::prepare_patch_with_versions(
+                patch,
+                state_clone,
+                &keys,
+                &db_prev,
+                mac_validation,
+                &coll,
+            )
         })
         .await;
         let mut prepared = match processed {
@@ -3192,11 +3233,11 @@ mod dedup_tests {
 mod key_cache_tests {
     use super::*;
 
-    fn expanded(byte: u8) -> Arc<ExpandedAppStateKeys> {
-        Arc::new(expand_app_state_keys(&[byte; 32]))
+    fn expanded(byte: u8) -> AppStateKeyVersions {
+        Arc::new(expand_app_state_keys(&[byte; 32])).into()
     }
 
-    /// The cap is the whole bound: entries are never invalidated, only crowded
+    /// The cap is the whole bound: short of a clear, entries are only crowded
     /// out, and the oldest is the one that goes.
     #[test]
     fn the_key_cache_keeps_the_newest_entries_up_to_its_capacity() {

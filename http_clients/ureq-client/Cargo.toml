@@ -24,7 +24,7 @@ flate2 = { workspace = true }
 rustls = { version = "0.23", default-features = false }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
-ureq = { version = "3.3.0", default-features = false, features = [
+ureq = { version = "3.6.1", default-features = false, features = [
     "rustls-no-provider",
     "rustls-webpki-roots",
 ] }

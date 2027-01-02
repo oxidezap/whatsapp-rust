@@ -99,17 +99,40 @@ pub(crate) fn decode_server_cert_chain(bytes: &[u8]) -> Result<CachedServerCertC
 
 // --- app-state sync key ---
 
-pub(crate) fn encode_app_state_sync_key(k: &AppStateSyncKey) -> Vec<u8> {
+fn app_state_sync_key_to_wire(k: &AppStateSyncKey) -> AppStateSyncKeyWire {
     AppStateSyncKeyWire {
         key_data: k.key_data.as_slice().to_vec(),
         fingerprint: k.fingerprint.as_slice().to_vec(),
         timestamp: k.timestamp,
+        replaced: Vec::new(),
     }
-    .encode_to_vec()
 }
 
-pub(crate) fn decode_app_state_sync_key(bytes: &[u8]) -> Result<AppStateSyncKey, StoreError> {
-    let w = AppStateSyncKeyWire::decode_from_slice(bytes).map_err(decode_err)?;
+pub(crate) fn encode_app_state_sync_key(
+    current: &AppStateSyncKey,
+    replaced: &[AppStateSyncKey],
+) -> Vec<u8> {
+    let mut wire = app_state_sync_key_to_wire(current);
+    wire.replaced = replaced.iter().map(app_state_sync_key_to_wire).collect();
+    wire.encode_to_vec()
+}
+
+/// The current key and the ones it replaced, most recently replaced first.
+pub(crate) fn decode_app_state_sync_key(
+    bytes: &[u8],
+) -> Result<(AppStateSyncKey, Vec<AppStateSyncKey>), StoreError> {
+    let mut w = AppStateSyncKeyWire::decode_from_slice(bytes).map_err(decode_err)?;
+    let replaced = std::mem::take(&mut w.replaced);
+    Ok((
+        app_state_sync_key_from_wire(w)?,
+        replaced
+            .into_iter()
+            .map(app_state_sync_key_from_wire)
+            .collect::<Result<_, _>>()?,
+    ))
+}
+
+fn app_state_sync_key_from_wire(w: AppStateSyncKeyWire) -> Result<AppStateSyncKey, StoreError> {
     // An old bincode row (or a corrupt blob) can occasionally parse as protobuf
     // with garbage key material. Reject anything that isn't a 32-byte master
     // key so the caller treats it as absent and re-requests it, rather than
@@ -231,10 +254,17 @@ mod tests {
             fingerprint: wacore::types::byte_roles::AppStateKeyFingerprint::from_vec(vec![9, 8, 7]),
             timestamp: 1_700_000_123,
         };
-        let decoded = decode_app_state_sync_key(&encode_app_state_sync_key(&key)).unwrap();
+        let older = AppStateSyncKey {
+            key_data: wacore::types::byte_roles::AppStateKeyData::from_vec(vec![8u8; 32]),
+            ..key.clone()
+        };
+        let bytes = encode_app_state_sync_key(&key, std::slice::from_ref(&older));
+        let (decoded, replaced) = decode_app_state_sync_key(&bytes).unwrap();
         assert_eq!(decoded.key_data, key.key_data);
         assert_eq!(decoded.fingerprint, key.fingerprint);
         assert_eq!(decoded.timestamp, key.timestamp);
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].key_data, older.key_data);
     }
 
     #[test]
@@ -246,6 +276,7 @@ mod tests {
             key_data: vec![0u8; 16],
             fingerprint: vec![1, 2, 3],
             timestamp: 1,
+            replaced: Vec::new(),
         }
         .encode_to_vec();
         assert!(decode_app_state_sync_key(&bytes).is_err());

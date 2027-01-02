@@ -291,7 +291,26 @@ const STICKER_CDN_BASE: &str = "https://static.whatsapp.net/sticker";
 /// with `cat=sticker_pack_data&id=<pack>&lg=<locale>`; `lottie=1` (from
 /// `getStickerFetchParamsFromABConfig`) makes lottie packs return lottie data.
 pub fn sticker_pack_data_url(pack_id: &str, locale: &str) -> String {
-    format!("{STICKER_CDN_BASE}?lottie=1&cat=sticker_pack_data&id={pack_id}&lg={locale}")
+    // Encode the values so characters such as &, # and + cannot change the
+    // query string. Ordinary pack IDs and locales are left unchanged.
+    fn append_encoded(url: &mut String, value: &str) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                url.push(char::from(byte));
+            } else {
+                url.push('%');
+                url.push(char::from(HEX[usize::from(byte >> 4)]));
+                url.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+        }
+    }
+
+    let mut url = format!("{STICKER_CDN_BASE}?lottie=1&cat=sticker_pack_data&id=");
+    append_encoded(&mut url, pack_id);
+    url.push_str("&lg=");
+    append_encoded(&mut url, locale);
+    url
 }
 
 /// Decode one base64 media field. Absent/empty is `Absent`; present but
@@ -673,6 +692,23 @@ mod tests {
         assert_eq!(
             url,
             "https://static.whatsapp.net/sticker?lottie=1&cat=sticker_pack_data&id=PACK123&lg=en"
+        );
+    }
+
+    #[test]
+    fn sticker_pack_data_url_encodes_pack_id_and_locale() {
+        let url = sticker_pack_data_url("pack +/&id=1#x%20", "pt_BR é");
+        assert_eq!(
+            url,
+            "https://static.whatsapp.net/sticker?lottie=1&cat=sticker_pack_data&id=pack%20%2B%2F%26id%3D1%23x%2520&lg=pt_BR%20%C3%A9"
+        );
+        assert_eq!(
+            sticker_pack_data_url("Ab-09._~", "en-US"),
+            "https://static.whatsapp.net/sticker?lottie=1&cat=sticker_pack_data&id=Ab-09._~&lg=en-US"
+        );
+        assert_eq!(
+            sticker_pack_data_url("", ""),
+            "https://static.whatsapp.net/sticker?lottie=1&cat=sticker_pack_data&id=&lg="
         );
     }
 

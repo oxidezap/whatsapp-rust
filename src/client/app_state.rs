@@ -5,6 +5,8 @@ pub(crate) mod prefetch_bench;
 
 #[cfg(test)]
 mod guarded_labels_tests;
+#[cfg(test)]
+mod reused_key_id_tests;
 
 mod contact_mapping;
 mod key_wait;

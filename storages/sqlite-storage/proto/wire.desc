@@ -1,5 +1,5 @@
 
-¨
+à
 
 wire.protowire"Y
 	NoiseCert
@@ -10,11 +10,12 @@ not_before (R	notBefore
 ServerCertChain3
 intermediate (2.wire.NoiseCertRintermediate#
 leaf (2.wire.NoiseCertRleaf-
-signature_verified (RsignatureVerified"p
+signature_verified (RsignatureVerified"§
 AppStateSyncKeyWire
 key_data (RkeyData 
 fingerprint (Rfingerprint
-	timestamp (R	timestamp"¡
+	timestamp (R	timestamp5
+replaced (2.wire.AppStateSyncKeyWireRreplaced"¡
 HashStateWire
 version (Rversion
 hash (RhashN

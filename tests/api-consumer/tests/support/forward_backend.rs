@@ -59,6 +59,7 @@ impl AppSyncStore for PendingBackend {
     forward_methods! {
         fn get_sync_key<'s, 'a>(this: &'s Self, key_id: &'a whatsapp_rust::AppStateKeyId) -> Result<Option<AppStateSyncKey>>;
         fn set_sync_key<'s, 'a>(this: &'s Self, key_id: &'a whatsapp_rust::AppStateKeyId, key: AppStateSyncKey) -> Result<()>;
+        fn get_replaced_sync_keys<'s, 'a>(this: &'s Self, key_id: &'a whatsapp_rust::AppStateKeyId) -> Result<Vec<AppStateSyncKey>>;
         fn get_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<Option<HashState>>;
         fn delete_version<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
         fn set_version<'s, 'a>(this: &'s Self, name: &'a str, state: HashState) -> Result<()>;
