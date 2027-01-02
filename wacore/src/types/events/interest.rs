@@ -4,7 +4,7 @@ use super::EventKind;
 /// aggregate interest before building expensive payloads, and dispatch avoids
 /// allocating an `Arc<Event>` when no handler wants the kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EventInterest(u128);
+pub struct EventInterest(pub(super) u128);
 
 impl EventInterest {
     /// Every kind. Default for handlers that don't narrow their interest.

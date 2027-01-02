@@ -165,6 +165,10 @@ pub struct StoredLidPnMapping {
     /// Previous phone number stored for this LID, when it was different.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_phone: Option<Jid>,
+    /// Whether this pair owns the phone number. A historical LID learned
+    /// for an already-owned phone is reported with this unset: it resolves
+    /// by LID, but the phone still belongs to `previous_lid`.
+    pub is_phone_owner: bool,
 }
 
 #[cfg(test)]

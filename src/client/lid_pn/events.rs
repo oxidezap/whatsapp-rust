@@ -41,11 +41,13 @@ struct Owners {
 }
 
 impl Owners {
+    /// Owners from a full row set, plus the phones whose newest rows tie:
+    /// only the backend's own lookup resolves those the way it will read.
     fn from_rows(
         rows: &[LidPnMappingEntry],
         phones: &HashSet<String>,
         lids: &HashSet<String>,
-    ) -> Self {
+    ) -> (Self, Vec<String>) {
         let mut owners = Owners {
             by_phone: phones.iter().map(|phone| (phone.clone(), None)).collect(),
             by_lid: lids.iter().map(|lid| (lid.clone(), None)).collect(),
@@ -103,7 +105,23 @@ async fn read_owners(
 ) -> Owners {
     if bulk {
         match backend.get_all_lid_mappings().await {
-            Ok(rows) => return Owners::from_rows(&rows, phones, lids),
+            Ok(rows) => {
+                let (mut owners, tied) = Owners::from_rows(&rows, phones, lids);
+                for phone in tied {
+                    match backend.get_pn_mapping(&phone).await {
+                        Ok(owner) => {
+                            owners.by_phone.insert(phone, owner);
+                        }
+                        Err(error) => {
+                            owners.by_phone.remove(&phone);
+                            log::warn!(
+                                "Could not read LID-PN phone owner for notification: {error}"
+                            );
+                        }
+                    }
+                }
+                return owners;
+            }
             Err(error) => {
                 log::warn!("Bulk LID-PN mapping read failed, probing per pair: {error}");
             }
@@ -156,7 +174,20 @@ pub(super) async fn capture(
                         phones.insert(row.phone_number.clone());
                     }
                 }
-                let before = Owners::from_rows(&rows, &phones, &lids);
+                let (mut before, tied) = Owners::from_rows(&rows, &phones, &lids);
+                for phone in tied {
+                    match backend.get_pn_mapping(&phone).await {
+                        Ok(owner) => {
+                            before.by_phone.insert(phone, owner);
+                        }
+                        Err(error) => {
+                            before.by_phone.remove(&phone);
+                            log::warn!(
+                                "Could not read LID-PN phone owner for notification: {error}"
+                            );
+                        }
+                    }
+                }
                 return Some(MappingNotificationSnapshot {
                     phones,
                     lids,
@@ -271,7 +302,7 @@ fn changed_mappings(
             .and_then(|row| row.as_ref())
             .filter(|old| old.phone_number != *phone)
             .map(|old| Jid::pn(old.phone_number.as_str()));
-        emit(after_row, previous_lid, previous_phone);
+        emit(after_row, previous_lid, previous_phone, true);
     }
 
     // A written LID that changed phone and owns its new phone, when the
@@ -289,13 +320,11 @@ fn changed_mappings(
         {
             continue;
         }
-        let owns_phone = after
-            .by_phone
-            .get(&after_row.phone_number)
-            .is_some_and(|owner| owner.as_ref().is_some_and(|row| row.lid == after_row.lid));
-        if !owns_phone {
+        // Without the phone probe the ownership flag would be a guess.
+        let Some(owner) = after.by_phone.get(&after_row.phone_number) else {
             continue;
-        }
+        };
+        let owns_phone = owner.as_ref().is_some_and(|row| row.lid == after_row.lid);
         let previous_phone = before_row
             .as_ref()
             .map(|old| Jid::pn(old.phone_number.as_str()));
@@ -305,7 +334,7 @@ fn changed_mappings(
             .and_then(|owner| owner.as_ref())
             .filter(|old| old.lid != after_row.lid)
             .map(|old| Jid::lid(old.lid.as_str()));
-        emit(after_row, previous_lid, previous_phone);
+        emit(after_row, previous_lid, previous_phone, owns_phone);
     }
     mappings
 }

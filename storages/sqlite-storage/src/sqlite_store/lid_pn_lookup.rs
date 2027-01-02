@@ -30,7 +30,6 @@ pub(super) fn read_lid_pn_mapping(
         LidPnMappingLookup::Phone(phone) => query
             .filter(lid_pn_mapping::phone_number.eq(phone))
             .order(lid_pn_mapping::updated_at.desc())
-            .then_order_by(lid_pn_mapping::lid.desc())
             .first(conn),
     }
     .optional()

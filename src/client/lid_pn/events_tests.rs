@@ -223,3 +223,43 @@ async fn stored_mapping_events_report_previous_phone_and_fallback_owner() {
         ]
     );
 }
+
+#[tokio::test]
+async fn stored_mapping_events_report_historical_lid_without_phone_ownership() {
+    let (client, events) = client_with_events().await;
+    let _lease = client.acquire_lid_pn_mapping_events();
+
+    client
+        .add_lid_pn_mapping(
+            "111111111111111".to_string(),
+            "5511999999999".to_string(),
+            LearningSource::Usync,
+        )
+        .await;
+    client
+        .add_lid_pn_mapping(
+            "222222222222222".to_string(),
+            "5511999999999".to_string(),
+            LearningSource::MigrationSyncOld,
+        )
+        .await;
+
+    let stored: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::LidPnMappingsStored(stored) => Some(stored.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    let historical = &stored[1].mappings;
+    assert_eq!(historical.len(), 1, "{historical:?}");
+    assert_eq!(&*historical[0].lid.user, "222222222222222");
+    assert!(!historical[0].is_phone_owner);
+    assert_eq!(
+        historical[0].previous_lid.as_ref().map(|jid| &*jid.user),
+        Some("111111111111111")
+    );
+}

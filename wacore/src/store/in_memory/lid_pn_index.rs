@@ -82,20 +82,4 @@ mod tests {
             older.lid
         );
     }
-    #[tokio::test]
-    async fn tied_timestamps_resolve_to_the_largest_lid() {
-        let backend = InMemoryBackend::new();
-        let phone = "12025550111";
-        backend
-            .put_lid_mappings(&[
-                mapping("100000002", phone, 10),
-                mapping("100000001", phone, 10),
-            ])
-            .await
-            .unwrap();
-        assert_eq!(
-            backend.get_pn_mapping(phone).await.unwrap().unwrap().lid,
-            "100000002"
-        );
-    }
 }

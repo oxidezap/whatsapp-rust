@@ -119,8 +119,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize,
 use wacore::stanza::wire_tags::{NotificationType, StanzaTag};
 
 /// One opt-in event stream gated by a consumer lease count. The four
-/// counts share one atomic word as 16-bit lanes, so a client holding no
-/// lease retains no per-stream counter word.
+/// counts share one atomic word as 16-bit lanes (over 65,535 leases of one
+/// stream panics, like the counter overflow it replaces).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum OptInLease {
     RawNode,
