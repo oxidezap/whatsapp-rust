@@ -2,6 +2,7 @@ pub mod ab_props;
 pub mod cache;
 pub mod commands;
 pub mod device;
+mod device_registry_changes;
 pub mod error;
 pub mod in_memory;
 pub mod lid_pn_changes;

@@ -1,6 +1,15 @@
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+
 use super::InMemoryState;
-use crate::store::lid_pn_changes::{LidPnChangeReporting, LidPnOwnerSnapshot, LidPnStoredChange};
+use crate::store::lid_pn_changes::{
+    LidPnBatchEntry, LidPnDelta, LidPnDeltaBuilder, lid_pn_batch, phone_owner_rank,
+};
 use crate::store::traits::LidPnMappingEntry;
+
+fn rank(row: &LidPnMappingEntry) -> (i64, &str) {
+    phone_owner_rank(row.updated_at, &row.lid)
+}
 
 impl InMemoryState {
     pub(super) fn pn_mapping(&self, phone: &str) -> Option<LidPnMappingEntry> {
@@ -14,81 +23,79 @@ impl InMemoryState {
         self.lid_mappings.values().cloned().collect()
     }
 
-    pub(super) fn lid_pn_owner_snapshot(
-        &self,
-        phones: &[String],
-        lids: &[String],
-    ) -> LidPnOwnerSnapshot {
-        LidPnOwnerSnapshot {
-            by_phone: phones
-                .iter()
-                .map(|phone| {
-                    let row = self
-                        .pn_to_lid
-                        .get(phone)
-                        .and_then(|lid| self.lid_mappings.get(lid))
-                        .cloned();
-                    (phone.clone(), row)
-                })
-                .collect(),
-            by_lid: lids
-                .iter()
-                .map(|lid| (lid.clone(), self.lid_mappings.get(lid).cloned()))
-                .collect(),
-        }
-    }
-
-    pub(super) fn put_lid_mappings_reporting(
-        &mut self,
-        entries: &[LidPnMappingEntry],
-        reporting: LidPnChangeReporting,
-    ) -> Vec<LidPnStoredChange> {
-        if reporting == LidPnChangeReporting::Disabled || entries.is_empty() {
-            for entry in entries {
-                self.store_lid_mapping(entry);
-            }
-            return Vec::new();
-        }
-        let (mut phones, lids) = LidPnOwnerSnapshot::probe_keys(entries);
-        let mut before = self.lid_pn_owner_snapshot(&[], &lids);
-        before.merge_previous_phones(&mut phones, entries);
-        before.by_phone = self.lid_pn_owner_snapshot(&phones, &[]).by_phone;
-        for entry in entries {
-            self.store_lid_mapping(entry);
-        }
-        let after = self.lid_pn_owner_snapshot(&phones, &lids);
-        before.diff(&after, entries)
-    }
-
-    pub(super) fn store_lid_mapping(&mut self, entry: &LidPnMappingEntry) {
-        let previous = self.lid_mappings.insert(entry.lid.clone(), entry.clone());
-        if let Some(previous) = previous
-            && (previous.phone_number != entry.phone_number
-                || previous.updated_at > entry.updated_at)
-            && self.pn_to_lid.get(&previous.phone_number) == Some(&previous.lid)
+    pub(super) fn put_lid_mappings(&mut self, entries: &[LidPnMappingEntry]) -> LidPnDelta {
+        let mut delta = LidPnDeltaBuilder::default();
+        let mut candidates = HashMap::<String, Option<(i64, &str)>>::new();
+        let mut displaced = HashSet::new();
+        for LidPnBatchEntry {
+            row: entry,
+            created_at,
+        } in lid_pn_batch(entries)
         {
-            let phone = previous.phone_number;
-            // A phone can have historical LID rows. If the indexed owner
-            // moves or falls behind, restore the newest surviving row.
-            if let Some(owner) = self
-                .lid_mappings
-                .values()
-                .filter(|row| row.phone_number == phone)
-                .max_by(|a, b| (a.updated_at, &a.lid).cmp(&(b.updated_at, &b.lid)))
-            {
-                self.pn_to_lid.insert(phone, owner.lid.clone());
-            } else {
-                self.pn_to_lid.remove(&phone);
+            let previous_phone = match self.lid_mappings.entry(entry.lid.clone()) {
+                Entry::Occupied(mut slot) => {
+                    let old = slot.get_mut();
+                    if old.phone_number == entry.phone_number
+                        && old.updated_at == entry.updated_at
+                        && old.learning_source == entry.learning_source
+                    {
+                        continue;
+                    }
+                    if (old.phone_number != entry.phone_number || old.updated_at > entry.updated_at)
+                        && self.pn_to_lid.get(&old.phone_number) == Some(&entry.lid)
+                    {
+                        displaced.insert(old.phone_number.clone());
+                        candidates.entry(old.phone_number.clone()).or_default();
+                    }
+                    let phone = old.phone_number.clone();
+                    old.phone_number.clone_from(&entry.phone_number);
+                    old.learning_source.clone_from(&entry.learning_source);
+                    old.updated_at = entry.updated_at;
+                    Some(phone)
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(LidPnMappingEntry {
+                        created_at,
+                        ..entry.clone()
+                    });
+                    None
+                }
+            };
+            let candidate = candidates.entry(entry.phone_number.clone()).or_default();
+            *candidate = (*candidate).max(Some(rank(entry)));
+            delta.write(entry, previous_phone);
+        }
+
+        // Resolve every displaced owner in one pass over the surviving rows.
+        if !displaced.is_empty() {
+            for row in self.lid_mappings.values() {
+                if displaced.contains(&row.phone_number)
+                    && let Some(candidate) = candidates.get_mut(&row.phone_number)
+                {
+                    *candidate = (*candidate).max(Some(rank(row)));
+                }
             }
         }
-        let owner = self
-            .pn_to_lid
-            .get(&entry.phone_number)
-            .and_then(|lid| self.lid_mappings.get(lid));
-        if owner.is_none_or(|row| row.updated_at <= entry.updated_at) {
-            self.pn_to_lid
-                .insert(entry.phone_number.clone(), entry.lid.clone());
+        for (phone, candidate) in candidates {
+            let old = self.pn_to_lid.get(&phone);
+            let owner = if displaced.contains(&phone) {
+                candidate
+            } else {
+                let indexed = old.and_then(|lid| self.lid_mappings.get(lid));
+                candidate.max(indexed.map(rank))
+            };
+            let before = old.cloned();
+            let after = owner.map(|(_, lid)| lid.to_owned());
+            if before != after {
+                if let Some(lid) = &after {
+                    self.pn_to_lid.insert(phone.clone(), lid.clone());
+                } else {
+                    self.pn_to_lid.remove(&phone);
+                }
+            }
+            delta.owners(phone, before, after);
         }
+        delta.finish()
     }
 }
 

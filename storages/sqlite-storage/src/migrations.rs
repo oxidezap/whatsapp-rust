@@ -140,6 +140,7 @@ const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
         "20261220000000",
         "2026-12-20-000000_add_link_preview_settings"
     ),
+    sqlite_migration!("20270102000000", "2027-01-02-000000_rank_lid_pn_owner"),
 ];
 
 #[derive(diesel::QueryableByName)]

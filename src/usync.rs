@@ -6903,10 +6903,12 @@ impl Client {
             // exclusion now keeps it absent through durable retirement and CAS.
             let keys = self.device_registry_lookup_keys(update.user).await;
             for key in &keys {
-                self.persistence_manager
+                let delta = self
+                    .persistence_manager
                     .backend_ref()
                     .delete_devices(key)
                     .await?;
+                self.dispatch_device_registry_delta(delta);
             }
             self.device_topology
                 .record_registry(guard, keys.iter().map(String::as_str));
@@ -17868,6 +17870,9 @@ mod tests {
 
     #[tokio::test]
     async fn filtered_identity_change_invalidates_the_stale_registry() {
+        use crate::test_utils::TestEventCollector;
+        use wacore::store::traits::DeviceRegistryChange;
+        use wacore::types::events::Event;
         use wacore::usync::{UserDeviceList, UsyncDevice};
 
         let client = create_test_client().await;
@@ -17884,6 +17889,8 @@ mod tests {
             .await
             .unwrap();
         let previous_session = seed_fresh_session(&client, &user.with_device(7)).await;
+        let collector = std::sync::Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
 
         let response = DeviceListResponse {
             device_lists: vec![UserDeviceList {
@@ -17909,6 +17916,10 @@ mod tests {
             client.get_devices_from_registry(&user).await.is_none(),
             "without a replacement snapshot, the stale registry must be invalidated"
         );
+        assert_eq!(collector.events().iter().filter(|event| {
+            matches!(event.as_ref(), Event::DeviceRegistryChanged(delta) if delta.changes.iter().any(|change|
+                matches!(change, DeviceRegistryChange::Invalidated { user: key } if key.as_ref() == user.user.as_str())))
+        }).count(), 1);
     }
 
     /// The batched LID-PN learn path warms the in-memory cache SYNCHRONOUSLY

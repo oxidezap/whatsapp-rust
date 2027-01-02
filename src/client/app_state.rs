@@ -4,6 +4,9 @@
 pub(crate) mod prefetch_bench;
 
 #[cfg(test)]
+mod status_privacy_change_tests;
+
+#[cfg(test)]
 mod guarded_labels_tests;
 #[cfg(test)]
 mod reused_key_id_tests;
@@ -557,7 +560,9 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         &self,
         action: &wa::sync_action_value::StatusPrivacyAction,
     ) -> wacore::store::error::Result<()> {
-        self.persistence.persist_status_privacy(action).await
+        self.persistence
+            .persist_status_privacy(action, self.client.clone())
+            .await
     }
 
     async fn persist_link_previews_disabled(
@@ -6522,7 +6527,7 @@ impl Client {
                         if list.error.is_some() {
                             return None;
                         }
-                        let mutations = std::mem::take(mutations);
+                        let mutations = std::mem::take(mutations).into_mutations();
                         let total = mutations.len();
                         let full_sync = replaying_snapshot.contains(list.name);
                         Some(PendingAppStateDispatch {
@@ -7118,7 +7123,7 @@ impl Client {
             }
 
             let dispatched = Box::pin(self.dispatch_collection_mutations(
-                mutations,
+                mutations.into_mutations(),
                 name,
                 new_state.version,
                 AppStateDispatchProvenance::uniform(AppStateSyncOrigin::from_full_sync(full_sync)),
@@ -7821,7 +7826,7 @@ impl Client {
                     // the operation is released below. Event provenance
                     // stays false; log volume follows the snapshot replay.
                     let dispatched = Box::pin(self.dispatch_collection_mutations(
-                        mutations,
+                        mutations.into_mutations(),
                         list.name,
                         new_state.version,
                         AppStateDispatchProvenance {
@@ -8170,7 +8175,7 @@ impl Client {
                 // collection. `full_sync = true`: a recovery replaces the
                 // whole collection, so per-mutation lines stay at TRACE.
                 let dispatched = Box::pin(self.dispatch_collection_mutations(
-                    mutations,
+                    mutations.into_mutations(),
                     patch_name,
                     recovery_version,
                     AppStateDispatchProvenance::uniform(AppStateSyncOrigin::FullSync),
@@ -9472,7 +9477,7 @@ impl Client {
         };
         let (mutations, state, collection, source) = committed.into_parts();
         let dispatched = Box::pin(self.dispatch_collection_mutations(
-            mutations,
+            mutations.into_mutations(),
             collection,
             state.version,
             provenance,
@@ -26968,7 +26973,7 @@ mod critical_bootstrap_tests {
         let mutation = make_mutation(action.clone());
         client
             .persistence_manager
-            .persist_status_privacy(&action)
+            .persist_status_privacy(&action, std::sync::Weak::new())
             .await
             .unwrap();
         let outcome = client
@@ -27010,7 +27015,7 @@ mod critical_bootstrap_tests {
         let unknown_mode = make_mutation(unknown.clone());
         client
             .persistence_manager
-            .persist_status_privacy(&unknown)
+            .persist_status_privacy(&unknown, std::sync::Weak::new())
             .await
             .unwrap();
         assert_eq!(

@@ -408,16 +408,16 @@ pub enum EventKind {
     UsernameDelete,
     OwnUsernameUpdate,
     LidPnMappingsChanged,
+    DeviceRegistryChanged,
+    StatusPrivacyChanged,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
 
 impl EventKind {
-    /// Superseded observations and diagnostic taps: a newer one replaces a
-    /// dropped one, and nothing acknowledges them to the server, so a full
-    /// mailbox drops them instead of backpressuring a guaranteed producer
-    /// behind them. Every other kind — including kinds added later — is
-    /// guaranteed inside a section.
+    /// A full mailbox can drop these observations, diagnostic taps and
+    /// store change notices even inside a guaranteed section. They carry
+    /// no server acknowledgement obligation.
     pub const fn is_lossy(self) -> bool {
         matches!(
             self,
@@ -428,6 +428,9 @@ impl EventKind {
                 | Self::RawNode
                 | Self::DecryptedPayload
                 | Self::SentFrame
+                | Self::LidPnMappingsChanged
+                | Self::DeviceRegistryChanged
+                | Self::StatusPrivacyChanged
         )
     }
 
@@ -2214,8 +2217,22 @@ pub enum Event {
     /// [`Event::MexNotification`] is also delivered.
     OwnUsernameUpdate(OwnUsernameUpdate),
 
-    /// LID-PN pairs whose durable ownership changed; opt-in, once per batch.
+    /// LID-PN associations changed by one committed mapping batch.
     LidPnMappingsChanged(LidPnMappingsChanged),
+
+    /// Local device registry records changed in one committed write.
+    DeviceRegistryChanged(DeviceRegistryChanged),
+
+    /// A new status audience was stored locally.
+    StatusPrivacyChanged(StatusPrivacyChanged),
+}
+
+/// Local device registry changes from a committed batch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct DeviceRegistryChanged {
+    /// Changes in order of their final write.
+    pub changes: Vec<crate::store::traits::DeviceRegistryChange>,
 }
 
 /// A linked WhatsApp Business agent.
@@ -2554,6 +2571,8 @@ impl Event {
             Event::UsernameDelete(_) => EventKind::UsernameDelete,
             Event::OwnUsernameUpdate(_) => EventKind::OwnUsernameUpdate,
             Event::LidPnMappingsChanged(_) => EventKind::LidPnMappingsChanged,
+            Event::DeviceRegistryChanged(_) => EventKind::DeviceRegistryChanged,
+            Event::StatusPrivacyChanged(_) => EventKind::StatusPrivacyChanged,
         }
     }
 
@@ -4295,6 +4314,14 @@ pub struct FavoritesUpdate {
     pub sync_origin: AppStateSyncOrigin,
 }
 
+/// A changed status audience acknowledged by the device store.
+#[derive(Debug, Clone, serde::Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct StatusPrivacyChanged {
+    /// The newly stored audience, including unknown modes and the full user list.
+    pub action: Arc<waproto::whatsapp::sync_action_value::StatusPrivacyAction>,
+}
+
 /// The account's status audience changed on a linked device (`status_privacy`).
 /// Carries the full syncd action, including modes this client does not yet
 /// interpret. A consumer must not treat an unknown mode as "all contacts".
@@ -4520,7 +4547,9 @@ mod tests {
     }
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 92);
+        assert_eq!(EventKind::ALL.len(), 94);
+        assert_eq!(EventKind::ALL[93], EventKind::StatusPrivacyChanged);
+        assert_eq!(EventKind::ALL[92], EventKind::DeviceRegistryChanged);
         assert_eq!(EventKind::ALL[91], EventKind::LidPnMappingsChanged);
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {

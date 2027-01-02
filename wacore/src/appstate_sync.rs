@@ -23,6 +23,34 @@ use waproto::whatsapp as wa;
 // Re-export Mutation from appstate for convenience
 pub use crate::appstate::Mutation;
 
+/// Decoded mutations whose app-state cursor has committed.
+///
+/// These records retain protocol order. A later patch failure can return the
+/// committed prefix in [`CommittedMutationsError`].
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct AppStateDelta {
+    mutations: Vec<Mutation>,
+}
+
+impl AppStateDelta {
+    pub fn mutations(&self) -> &[Mutation] {
+        &self.mutations
+    }
+
+    pub fn into_mutations(self) -> Vec<Mutation> {
+        self.mutations
+    }
+
+    pub fn len(&self) -> usize {
+        self.mutations.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mutations.is_empty()
+    }
+}
+
 #[derive(Error)]
 #[error("{source}")]
 /// An error after earlier mutations in the same collection were committed.
@@ -30,7 +58,7 @@ pub use crate::appstate::Mutation;
 /// Callers must dispatch the returned mutations even though a later patch
 /// failed. The state is the cursor that was committed with those mutations.
 pub struct CommittedMutationsError {
-    mutations: Vec<Mutation>,
+    mutations: AppStateDelta,
     state: HashState,
     collection: WAPatchName,
     #[source]
@@ -54,7 +82,7 @@ impl CommittedMutationsError {
     pub fn into_parts(
         self,
     ) -> (
-        Vec<Mutation>,
+        AppStateDelta,
         HashState,
         WAPatchName,
         AppStateProcessingError,
@@ -70,7 +98,7 @@ impl CommittedMutationsError {
 /// Callers must consume the returned results even though a later collection
 /// failed. The source may itself be a [`CommittedMutationsError`].
 pub struct CommittedPatchListsError {
-    results: Vec<(Vec<Mutation>, HashState, PatchList)>,
+    results: Vec<(AppStateDelta, HashState, PatchList)>,
     #[source]
     source: AppStateProcessingError,
 }
@@ -90,7 +118,7 @@ impl CommittedPatchListsError {
     pub fn into_parts(
         self,
     ) -> (
-        Vec<(Vec<Mutation>, HashState, PatchList)>,
+        Vec<(AppStateDelta, HashState, PatchList)>,
         AppStateProcessingError,
     ) {
         (self.results, self.source)
@@ -107,7 +135,7 @@ fn committed_mutations_error(
         source
     } else {
         CommittedMutationsError {
-            mutations,
+            mutations: AppStateDelta { mutations },
             state: state.clone(),
             collection,
             source,
@@ -1142,7 +1170,7 @@ struct RecoveryRequest {
 #[derive(Debug)]
 pub enum RecoveryOutcome {
     /// The collection was replaced; these are its records.
-    Applied(Vec<Mutation>),
+    Applied(AppStateDelta),
     /// The collection had already moved past what the primary offered, so it was
     /// left alone.
     Stale { held: u64, offered: u64 },
@@ -2058,7 +2086,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                 .await;
         }
 
-        Ok(RecoveryOutcome::Applied(mutations))
+        Ok(RecoveryOutcome::Applied(AppStateDelta { mutations }))
     }
 
     /// Drop every cached key, so the next access re-expands from the backend.
@@ -2125,7 +2153,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         pl: PatchList,
         download: &BlobDownloadFn<'_>,
         mac_validation: crate::appstate::MacValidation,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+    ) -> Result<(AppStateDelta, HashState, PatchList), AppStateProcessingError> {
         let prepared = self.prepare_patch_list(pl, download).await;
         self.process_prepared_patch_list(prepared, mac_validation)
             .await
@@ -2217,7 +2245,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         &self,
         prepared: PreparedPatchList,
         mac_validation: crate::appstate::MacValidation,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+    ) -> Result<(AppStateDelta, HashState, PatchList), AppStateProcessingError> {
         self.process_prepared_patch_list_tracking_baseline(prepared, mac_validation, None)
             .await
     }
@@ -2229,7 +2257,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         prepared: PreparedPatchList,
         mac_validation: crate::appstate::MacValidation,
         baseline_established: Option<&mut bool>,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+    ) -> Result<(AppStateDelta, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList { list, error } = prepared;
         if let Some(error) = error {
             return Err(error.into());
@@ -2240,7 +2268,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                 .get_version(list.name.as_str())
                 .await?
                 .unwrap_or_default();
-            return Ok((Vec::new(), state, list));
+            return Ok((AppStateDelta::default(), state, list));
         }
         Box::pin(self.process_patch_list_tracking_baseline(
             list,
@@ -2262,7 +2290,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         patch_lists: Vec<PatchList>,
         download: &BlobDownloadFn<'_>,
         mac_validation: crate::appstate::MacValidation,
-    ) -> Result<Vec<(Vec<Mutation>, HashState, PatchList)>, AppStateProcessingError> {
+    ) -> Result<Vec<(AppStateDelta, HashState, PatchList)>, AppStateProcessingError> {
         let mut results = Vec::with_capacity(patch_lists.len());
 
         for pl in patch_lists {
@@ -2292,7 +2320,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         pl: PatchList,
         download: &BlobDownloadFn<'_>,
         mac_validation: crate::appstate::MacValidation,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+    ) -> Result<(AppStateDelta, HashState, PatchList), AppStateProcessingError> {
         let prepared = self.prepare_patch_list(pl, download).await;
         self.process_one_prepared_patch_list(prepared, mac_validation)
             .await
@@ -2302,7 +2330,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         &self,
         prepared: PreparedPatchList,
         mac_validation: crate::appstate::MacValidation,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+    ) -> Result<(AppStateDelta, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList {
             list: mut pl,
             error,
@@ -2314,7 +2342,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                 .get_version(pl.name.as_str())
                 .await?
                 .unwrap_or_default();
-            return Ok((Vec::new(), state, pl));
+            return Ok((AppStateDelta::default(), state, pl));
         }
 
         // A failed external-blob fetch must not advance the version with an empty
@@ -2338,7 +2366,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                 .get_version(pl.name.as_str())
                 .await?
                 .unwrap_or_default();
-            return Ok((Vec::new(), state, pl));
+            return Ok((AppStateDelta::default(), state, pl));
         }
 
         Box::pin(self.process_patch_list_tracking_baseline(pl, mac_validation, None)).await
@@ -2353,7 +2381,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         &self,
         pl: PatchList,
         mac_validation: crate::appstate::MacValidation,
-    ) -> impl Future<Output = Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError>> + '_
+    ) -> impl Future<Output = Result<(AppStateDelta, HashState, PatchList), AppStateProcessingError>> + '_
     {
         // An async wrapper would retain another PatchList across the await.
         self.process_patch_list_tracking_baseline(pl, mac_validation, None)
@@ -2365,7 +2393,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
         mut pl: PatchList,
         mac_validation: crate::appstate::MacValidation,
         mut baseline_established: Option<&mut bool>,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+    ) -> Result<(AppStateDelta, HashState, PatchList), AppStateProcessingError> {
         // Arc so each blocking closure's handoff is a refcount bump, not a map copy.
         let keys_map = Arc::new(self.prefetch_keys(&pl).await?);
 
@@ -2403,7 +2431,7 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                     text: "stale snapshot left bootstrap incomplete".into(),
                 });
             }
-            return Ok((Vec::new(), state, pl));
+            return Ok((AppStateDelta::default(), state, pl));
         }
 
         let mut progress = Box::new(PatchListProgress {
@@ -2450,7 +2478,13 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
                     code: 0,
                     text: "empty lthash".to_string(),
                 });
-                return Ok((progress.new_mutations, progress.state, pl));
+                return Ok((
+                    AppStateDelta {
+                        mutations: progress.new_mutations,
+                    },
+                    progress.state,
+                    pl,
+                ));
             }
             // Reached here with an empty baseline and no snapshot applied (a snapshot
             // would have advanced the version off 0): a genesis patch (v1), or no
@@ -2594,7 +2628,13 @@ impl<P: AppStateMutationPersistence> AppStateProcessor<P> {
             }
         }
 
-        Ok((progress.new_mutations, progress.state, pl))
+        Ok((
+            AppStateDelta {
+                mutations: progress.new_mutations,
+            },
+            progress.state,
+            pl,
+        ))
     }
 
     /// Build and encode a SyncdPatch for sending mutations to the server.

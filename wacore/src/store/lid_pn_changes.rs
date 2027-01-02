@@ -1,16 +1,14 @@
-//! Owner-change diff for stored LID-PN mappings.
-//!
-//! Phone ownership is backend semantics (the newest row for a phone, with
-//! backend-defined tie handling), so the diff is computed by the backend
-//! that performed the write, from owner snapshots taken inside its own
-//! transaction or lock. This module is the single decision point every
-//! backend shares; backends only supply the snapshots.
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
-use std::collections::{HashMap, HashSet};
-
-use super::traits::ProtocolStore;
-use crate::store::error::Result;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use wacore_binary::Jid;
+
+use crate::types::lid_pn::{
+    LearningSource, LidPnMappingChange, LidPnMappingChangeKind, LidPnPhoneOwnership,
+    LidPnPreviousOwner,
+};
 
 /// Entry representing a LID to Phone Number mapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,335 +32,166 @@ pub struct LidPnMappingSnapshot {
     pub by_lid: Option<LidPnMappingEntry>,
 }
 
-/// Whether a reporting write should also return the owner changes it made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LidPnChangeReporting {
-    /// Return the changes; the backend reads owners around the write.
-    Enabled,
-    /// Plain write, no owner reads.
-    Disabled,
-}
-
-/// One stored pair whose association changed in a reporting write.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LidPnStoredChange {
-    /// The LID user part.
-    pub lid: String,
-    /// The phone number user part now associated with the LID.
-    pub phone_number: String,
-    /// How the pair changed.
-    pub kind: LidPnStoredChangeKind,
-}
-
-/// How a stored LID-PN pair changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The changes committed by one batch of LID-PN writes.
+#[derive(Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum LidPnStoredChangeKind {
-    /// The pair was written in this batch and its stored association is new
-    /// or moved.
-    Learned {
-        /// Stored learning source of the written row.
-        learning_source: String,
-        /// Whether the pair owns its phone after the write.
-        ownership: LidPnPhoneOwnership,
-        /// Phone this LID named before the write, when it moved.
-        previous_phone: Option<String>,
-    },
-    /// The pair was not (re)learned; it regained its phone when the
-    /// previous owner moved to another number.
-    Regained {
-        /// LID that owned the phone before the write.
-        previous_lid: String,
-    },
+pub struct LidPnDelta {
+    changes: Vec<LidPnMappingChange>,
 }
 
-/// Whether a learned pair owns its phone number.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LidPnPhoneOwnership {
-    /// The pair is the stored owner of its phone.
-    Owner {
-        /// Who owned the phone before the write.
-        previous_owner: LidPnPreviousOwner,
-    },
-    /// A historical LID for an already-owned phone: it resolves by LID,
-    /// but the phone still belongs to `current_owner_lid`.
-    Historical {
-        /// LID that owns the phone.
-        current_owner_lid: String,
-    },
-}
-
-/// Who owned a phone before a reporting write, as far as the backend
-/// could read. `Unknown` is distinct from `Unclaimed`: a custom backend
-/// whose before-write probe failed still reports the new owner, but
-/// cannot name the previous one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LidPnPreviousOwner {
-    /// No other LID owned the phone before the write.
-    Unclaimed,
-    /// Another LID owned the phone before the write.
-    Lid(String),
-    /// The previous owner could not be read.
-    Unknown,
-}
-
-/// Stored owners for the phones and LIDs a batch can affect. A key absent
-/// from a map means that probe failed to read, which suppresses only the
-/// changes that probe would have decided; a key mapped to `None` means no
-/// row was stored.
-#[derive(Debug, Default)]
-pub struct LidPnOwnerSnapshot {
-    /// Phone number -> row owning it.
-    pub by_phone: HashMap<String, Option<LidPnMappingEntry>>,
-    /// LID -> row stored for it.
-    pub by_lid: HashMap<String, Option<LidPnMappingEntry>>,
-}
-
-impl LidPnOwnerSnapshot {
-    /// Phones and LIDs a backend must probe before and after writing
-    /// `writes`, deduplicated in write order. The previous phone of each
-    /// written LID is only known after the before-probe; see
-    /// [`Self::previous_phones`].
-    pub fn probe_keys(writes: &[LidPnMappingEntry]) -> (Vec<String>, Vec<String>) {
-        let mut phones = Vec::new();
-        let mut lids = Vec::new();
-        let mut seen_phones = HashSet::new();
-        let mut seen_lids = HashSet::new();
-        for write in writes {
-            if seen_phones.insert(write.phone_number.as_str()) {
-                phones.push(write.phone_number.clone());
-            }
-            if seen_lids.insert(write.lid.as_str()) {
-                lids.push(write.lid.clone());
-            }
-        }
-        (phones, lids)
+impl LidPnDelta {
+    pub fn changes(&self) -> &[LidPnMappingChange] {
+        &self.changes
     }
 
-    /// Phones written LIDs named before the write, in write order: their
-    /// owners can change by fallback when the LID moves away.
-    pub fn previous_phones(&self, writes: &[LidPnMappingEntry]) -> Vec<String> {
-        let mut phones = Vec::new();
-        let mut seen = HashSet::new();
-        for write in writes {
-            if let Some(Some(before)) = self.by_lid.get(&write.lid)
-                && before.phone_number != write.phone_number
-                && seen.insert(before.phone_number.clone())
-            {
-                phones.push(before.phone_number.clone());
-            }
-        }
-        phones
+    pub fn into_changes(self) -> Vec<LidPnMappingChange> {
+        self.changes
     }
 
-    /// Append previous phones not already probed, indexed so large
-    /// batches stay linear.
-    pub fn merge_previous_phones(&self, phones: &mut Vec<String>, writes: &[LidPnMappingEntry]) {
-        let mut seen: HashSet<String> = phones.iter().cloned().collect();
-        for phone in self.previous_phones(writes) {
-            if seen.insert(phone.clone()) {
-                phones.push(phone);
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+}
+
+impl From<Vec<LidPnMappingChange>> for LidPnDelta {
+    fn from(changes: Vec<LidPnMappingChange>) -> Self {
+        Self { changes }
+    }
+}
+
+#[doc(hidden)]
+pub fn phone_owner_rank(updated_at: i64, lid: &str) -> (i64, &str) {
+    (updated_at, lid)
+}
+
+#[doc(hidden)]
+pub struct LidPnBatchEntry<'a> {
+    pub row: &'a LidPnMappingEntry,
+    pub created_at: i64,
+}
+
+/// Keep the last write for each LID and the first timestamp for new rows.
+#[doc(hidden)]
+pub fn lid_pn_batch(entries: &[LidPnMappingEntry]) -> SmallVec<[LidPnBatchEntry<'_>; 1]> {
+    if entries.len() <= 1 {
+        return entries
+            .iter()
+            .map(|row| LidPnBatchEntry {
+                row,
+                created_at: row.created_at,
+            })
+            .collect();
+    }
+    let mut last = HashMap::with_capacity(entries.len());
+    for (index, row) in entries.iter().enumerate() {
+        last.entry(row.lid.as_str())
+            .or_insert((index, row.created_at))
+            .0 = index;
+    }
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let (latest, created_at) = last[row.lid.as_str()];
+            (index == latest).then_some(LidPnBatchEntry { row, created_at })
+        })
+        .collect()
+}
+
+struct Owners {
+    before: Option<String>,
+    after: Option<String>,
+    reported_owner: bool,
+}
+
+/// Fold individual mutations into a batch, keeping the first and last phone
+/// owners so intermediate takeovers cannot leak into the result.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct LidPnDeltaBuilder<'a> {
+    writes: SmallVec<[(&'a LidPnMappingEntry, Option<String>); 1]>,
+    owners: HashMap<String, Owners>,
+}
+
+impl<'a> LidPnDeltaBuilder<'a> {
+    pub fn write(&mut self, entry: &'a LidPnMappingEntry, previous_phone: Option<String>) {
+        self.writes.push((entry, previous_phone));
+    }
+
+    pub fn owners(&mut self, phone: String, before: Option<String>, after: Option<String>) {
+        match self.owners.entry(phone) {
+            Entry::Occupied(mut slot) => slot.get_mut().after = after,
+            Entry::Vacant(slot) => {
+                slot.insert(Owners {
+                    before,
+                    after,
+                    reported_owner: false,
+                });
             }
         }
     }
 
-    /// Changes between this (before) snapshot and `after`, in write order
-    /// for learned pairs, then fallback order for regained pairs.
-    pub fn diff(&self, after: &Self, writes: &[LidPnMappingEntry]) -> Vec<LidPnStoredChange> {
+    pub fn finish(mut self) -> LidPnDelta {
         let mut changes = Vec::new();
-        let mut emitted: HashSet<&str> = HashSet::new();
-
-        // Learned pairs, last write per LID wins.
-        let mut last_write: HashMap<&str, usize> = HashMap::new();
-        for (index, write) in writes.iter().enumerate() {
-            last_write.insert(write.lid.as_str(), index);
-        }
-        for (index, write) in writes.iter().enumerate() {
-            if last_write[write.lid.as_str()] != index {
-                continue;
-            }
-            let (Some(Some(after_row)), Some(before_row)) =
-                (after.by_lid.get(&write.lid), self.by_lid.get(&write.lid))
-            else {
+        for (entry, previous_phone) in self.writes {
+            let Some(owners) = self.owners.get_mut(&entry.phone_number) else {
                 continue;
             };
-            if after_row.phone_number != write.phone_number {
+            let Some(owner) = owners.after.as_deref() else {
                 continue;
-            }
-            let unchanged = before_row
-                .as_ref()
-                .is_some_and(|old| old.phone_number == after_row.phone_number);
-            let owned_before = self
-                .by_phone
-                .get(&after_row.phone_number)
-                .and_then(|owner| owner.as_ref())
-                .is_some_and(|owner| owner.lid == after_row.lid);
-            let owns_after = after
-                .by_phone
-                .get(&after_row.phone_number)
-                .and_then(|owner| owner.as_ref())
-                .is_some_and(|owner| owner.lid == after_row.lid);
-            if unchanged
-                && (owned_before == owns_after
-                    || !self.by_phone.contains_key(&after_row.phone_number))
+            };
+            let owned_before = owners.before.as_deref() == Some(entry.lid.as_str());
+            let owns_after = owner == entry.lid;
+            if previous_phone.as_deref() == Some(entry.phone_number.as_str())
+                && owned_before == owns_after
             {
                 continue;
             }
-            // Without the phone probe the ownership state would be a guess.
-            let Some(owner) = after.by_phone.get(&after_row.phone_number) else {
-                continue;
-            };
-            let ownership = match owner {
-                Some(owner) if owner.lid == after_row.lid => LidPnPhoneOwnership::Owner {
-                    previous_owner: match self.by_phone.get(&after_row.phone_number) {
-                        None => LidPnPreviousOwner::Unknown,
-                        Some(Some(old)) if old.lid != after_row.lid => {
-                            LidPnPreviousOwner::Lid(old.lid.clone())
-                        }
-                        Some(_) => LidPnPreviousOwner::Unclaimed,
+            let ownership = if owns_after {
+                owners.reported_owner = true;
+                LidPnPhoneOwnership::Owner {
+                    previous_owner: match owners.before.as_deref() {
+                        Some(old) if old != entry.lid => LidPnPreviousOwner::Lid(Jid::lid(old)),
+                        _ => LidPnPreviousOwner::Unclaimed,
                     },
-                },
-                Some(owner) => LidPnPhoneOwnership::Historical {
-                    current_owner_lid: owner.lid.clone(),
-                },
-                None => continue,
+                }
+            } else {
+                LidPnPhoneOwnership::Historical {
+                    current_owner_lid: Jid::lid(owner),
+                }
             };
-            emitted.insert(write.lid.as_str());
-            changes.push(LidPnStoredChange {
-                lid: after_row.lid.clone(),
-                phone_number: after_row.phone_number.clone(),
-                kind: LidPnStoredChangeKind::Learned {
-                    learning_source: after_row.learning_source.clone(),
-                    ownership,
-                    previous_phone: before_row
-                        .as_ref()
-                        .filter(|old| old.phone_number != after_row.phone_number)
-                        .map(|old| old.phone_number.clone()),
-                },
-            });
+            changes.push(
+                LidPnMappingChange::builder()
+                    .lid(Jid::lid(entry.lid.as_str()))
+                    .phone(Jid::pn(entry.phone_number.as_str()))
+                    .kind(LidPnMappingChangeKind::Learned {
+                        source: LearningSource::parse(&entry.learning_source),
+                        ownership,
+                        previous_phone: previous_phone
+                            .filter(|phone| phone != &entry.phone_number)
+                            .map(Jid::pn),
+                    })
+                    .build(),
+            );
         }
-
-        // Regained pairs: a phone whose owner changed to a pair this batch
-        // did not learn (a surviving historical row, or an unchanged
-        // rewrite that owns the phone again).
-        let written: HashSet<&str> = writes.iter().map(|write| write.lid.as_str()).collect();
-        let mut phones = self.previous_phones(writes);
-        let mut seen: HashSet<String> = phones.iter().cloned().collect();
-        for write in writes {
-            if seen.insert(write.phone_number.clone()) {
-                phones.push(write.phone_number.clone());
-            }
-        }
-        for phone in phones {
-            let (Some(Some(after_row)), Some(before_owner)) =
-                (after.by_phone.get(&phone), self.by_phone.get(&phone))
-            else {
-                continue;
-            };
-            if emitted.contains(after_row.lid.as_str())
-                || written.contains(after_row.lid.as_str())
-                || before_owner
-                    .as_ref()
-                    .is_none_or(|old| old.lid == after_row.lid)
+        let learned = changes.len();
+        for (phone, owners) in self.owners {
+            if !owners.reported_owner
+                && let (Some(before), Some(after)) = (owners.before, owners.after)
+                && before != after
             {
-                continue;
+                changes.push(
+                    LidPnMappingChange::builder()
+                        .lid(Jid::lid(after))
+                        .phone(Jid::pn(phone))
+                        .kind(LidPnMappingChangeKind::Regained {
+                            previous_lid: Jid::lid(before),
+                        })
+                        .build(),
+                );
             }
-            let Some(previous) = before_owner else {
-                continue;
-            };
-            changes.push(LidPnStoredChange {
-                lid: after_row.lid.clone(),
-                phone_number: phone,
-                kind: LidPnStoredChangeKind::Regained {
-                    previous_lid: previous.lid.clone(),
-                },
-            });
         }
-        changes
-    }
-}
-
-/// Default reporting write for backends without an atomic override:
-/// probe owners around the plain write. A failed probe suppresses only
-/// the changes it would have decided.
-pub async fn put_lid_mappings_reporting_default<T: ProtocolStore + ?Sized>(
-    store: &T,
-    entries: &[LidPnMappingEntry],
-    reporting: LidPnChangeReporting,
-) -> Result<Vec<LidPnStoredChange>> {
-    if reporting == LidPnChangeReporting::Disabled || entries.is_empty() {
-        store.put_lid_mappings(entries).await?;
-        return Ok(Vec::new());
-    }
-    let (phones, lids) = LidPnOwnerSnapshot::probe_keys(entries);
-    let mut before = LidPnOwnerSnapshot::default();
-    for lid in &lids {
-        if let Ok(row) = store.get_lid_mapping(lid).await {
-            before.by_lid.insert(lid.clone(), row);
-        }
-    }
-    let mut all_phones = phones;
-    before.merge_previous_phones(&mut all_phones, entries);
-    for phone in &all_phones {
-        if let Ok(row) = store.get_pn_mapping(phone).await {
-            before.by_phone.insert(phone.clone(), row);
-        }
-    }
-    store.put_lid_mappings(entries).await?;
-    let mut after = LidPnOwnerSnapshot::default();
-    for lid in &lids {
-        if let Ok(row) = store.get_lid_mapping(lid).await {
-            after.by_lid.insert(lid.clone(), row);
-        }
-    }
-    for phone in &all_phones {
-        if let Ok(row) = store.get_pn_mapping(phone).await {
-            after.by_phone.insert(phone.clone(), row);
-        }
-    }
-    Ok(before.diff(&after, entries))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(lid: &str, phone: &str) -> LidPnMappingEntry {
-        LidPnMappingEntry {
-            lid: lid.into(),
-            phone_number: phone.into(),
-            created_at: 1,
-            updated_at: 1,
-            learning_source: "usync".into(),
-        }
-    }
-
-    #[test]
-    fn unread_previous_owner_is_unknown_not_unclaimed() {
-        // Before: the phone probe failed (key absent), so the previous
-        // owner is unread; the LID itself was not stored before.
-        let mut before = LidPnOwnerSnapshot::default();
-        before.by_lid.insert("222".into(), None);
-        let mut after = LidPnOwnerSnapshot::default();
-        after
-            .by_lid
-            .insert("222".into(), Some(entry("222", "15550001")));
-        after
-            .by_phone
-            .insert("15550001".into(), Some(entry("222", "15550001")));
-
-        let changes = before.diff(&after, &[entry("222", "15550001")]);
-        assert_eq!(changes.len(), 1);
-        assert!(matches!(
-            changes[0].kind,
-            LidPnStoredChangeKind::Learned {
-                ownership: LidPnPhoneOwnership::Owner {
-                    previous_owner: LidPnPreviousOwner::Unknown
-                },
-                ..
-            }
-        ));
+        changes[learned..].sort_unstable_by(|a, b| a.phone.user.cmp(&b.phone.user));
+        changes.into()
     }
 }

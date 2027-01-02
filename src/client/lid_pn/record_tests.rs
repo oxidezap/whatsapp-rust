@@ -297,7 +297,7 @@ async fn historical_retry_saves_the_confirmed_live_owner_after_reverse_eviction(
 async fn retry_confirmed_live_owner_after_reverse_eviction(observed_at: i64) {
     let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
     let fail_write = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    probe.fail_before_method = Some(("put_lid_mappings_reporting", fail_write.clone()));
+    probe.fail_before_method = Some(("put_lid_mappings", fail_write.clone()));
     let client = create_test_client_with_backend(Arc::new(probe)).await;
     wait_for_lid_pn_startup(&client).await;
     let old_lid = "111111111111111";

@@ -46,6 +46,14 @@ pub enum StoreError {
 
     #[error("device with ID {0} not found")]
     DeviceNotFound(i32),
+
+    /// A non-atomic registry batch failed after acknowledging a changed prefix.
+    #[error("device registry batch failed after partial commit")]
+    PartialDeviceRegistryWrite {
+        committed: super::device_registry_changes::DeviceRegistryDelta,
+        #[source]
+        source: Box<StoreError>,
+    },
 }
 
 impl StoreError {

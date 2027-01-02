@@ -35,7 +35,7 @@ pub enum DeviceCommand {
     SetAdvSecretKey(AdvSecretKey),
     SetNctSalt(Option<NctSalt>),
     SetNctSaltFromHistorySync(NctSalt),
-    SetStatusPrivacy(wa::sync_action_value::StatusPrivacyAction),
+    SetStatusPrivacy(std::sync::Arc<wa::sync_action_value::StatusPrivacyAction>),
     /// Cache the server cert chain extracted from a successful XX (or
     /// XX-fallback) handshake. Enables Noise IK on the next connect.
     SetServerCertChain(CachedServerCertChain),
@@ -200,7 +200,7 @@ fn apply_command_with_clock(
             }
         }
         DeviceCommand::SetStatusPrivacy(action) => {
-            device.status_privacy = Some(std::sync::Arc::new(action));
+            device.status_privacy = Some(action);
         }
         DeviceCommand::SetServerCertChain(chain) => {
             device.server_cert_chain = Some(chain);
@@ -486,7 +486,10 @@ mod tests {
             }];
             proto
         };
-        apply_command_to_device(&mut device, DeviceCommand::SetStatusPrivacy(action.clone()));
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetStatusPrivacy(std::sync::Arc::new(action.clone())),
+        );
         let mut json = serde_json::to_value(&device).expect("serialize device");
         let restored: Device = serde_json::from_value(json.clone()).expect("restore device");
         assert_eq!(restored.status_privacy.as_deref(), Some(&action));

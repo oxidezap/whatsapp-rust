@@ -12,8 +12,11 @@ use crate::types::byte_roles::{
 };
 
 use crate::appstate::hash::HashState;
+pub use crate::store::device_registry_changes::{
+    DeviceRegistryChange, DeviceRegistryDelta, device_registry_batch,
+};
 use crate::store::error::Result;
-pub use crate::store::lid_pn_changes::{LidPnMappingEntry, LidPnMappingSnapshot};
+pub use crate::store::lid_pn_changes::{LidPnDelta, LidPnMappingEntry, LidPnMappingSnapshot};
 use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -718,7 +721,7 @@ mod msg_secret_entry_tests {
 /// compact fields directly would stamp a second set of `Box<[T]>` and
 /// `Option<Box<str>>` codecs into every crate that persists a record, for a
 /// blob that is byte-for-byte the same either way.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "DeviceListRecordDe", into = "DeviceListRecordDe")]
 pub struct DeviceListRecord {
     /// The user part of the JID (phone number or LID)
@@ -1527,32 +1530,19 @@ pub trait ProtocolStore: Send + Sync {
         Ok(LidPnMappingSnapshot { by_phone, by_lid })
     }
 
-    /// Store or update a LID-PN mapping.
-    async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()>;
-
-    /// Batched variant of `put_lid_mapping`. Backends should override with a
-    /// single transaction; the default loops for correctness. Mirrors WA Web's
-    /// `WAWebDBCreateLidPnMappings.createLidPnMappings({ mappings, … })`.
-    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
-        for entry in entries {
-            self.put_lid_mapping(entry).await?;
-        }
-        Ok(())
+    /// Store or update one LID-PN mapping and return its committed changes.
+    async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<LidPnDelta> {
+        self.put_lid_mappings(std::slice::from_ref(entry)).await
     }
 
-    /// Store mappings and, when reporting is enabled, return the owner
-    /// changes the write made. Backends that can read owners inside the
-    /// write transaction or lock override this so the diff is atomic and a
-    /// failed owner read fails the write; the default probes around
-    /// `put_lid_mappings` and suppresses only undecidable changes.
-    async fn put_lid_mappings_reporting(
-        &self,
-        entries: &[LidPnMappingEntry],
-        reporting: crate::store::lid_pn_changes::LidPnChangeReporting,
-    ) -> Result<Vec<crate::store::lid_pn_changes::LidPnStoredChange>> {
-        crate::store::lid_pn_changes::put_lid_mappings_reporting_default(self, entries, reporting)
-            .await
-    }
+    /// Store LID-PN mappings atomically and return the net changes.
+    ///
+    /// The last entry for each LID wins. The first write sets its creation
+    /// time. Phone ownership is ordered by `(updated_at, lid)`, greatest
+    /// first. Unchanged associations produce
+    /// no delta. Compute the result inside the write transaction or lock so
+    /// concurrent writers cannot appear in it.
+    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<LidPnDelta>;
 
     /// Get all LID-PN mappings (for cache warm-up).
     async fn get_all_lid_mappings(&self) -> Result<Vec<LidPnMappingEntry>>;
@@ -1586,17 +1576,27 @@ pub trait ProtocolStore: Send + Sync {
     // --- Device Registry ---
 
     /// Update the device list for a user (called after usync responses).
-    async fn update_device_list(&self, record: DeviceListRecord) -> Result<()>;
+    async fn update_device_list(&self, record: DeviceListRecord) -> Result<DeviceRegistryDelta>;
 
     /// Batched variant of `update_device_list`. Backends should override with
-    /// a single transaction; the default loops for correctness. Important on
+    /// a single transaction. The default writes each row separately and
+    /// returns acknowledged changes in [`crate::store::error::StoreError::PartialDeviceRegistryWrite`]
+    /// if a later row fails. Important on
     /// usync of large groups, where the per-row commit + spawn_blocking
     /// overhead dominates wall-clock time when called once per participant.
-    async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
-        for record in records {
-            self.update_device_list(record).await?;
+    async fn update_device_lists(
+        &self,
+        records: Vec<DeviceListRecord>,
+    ) -> Result<DeviceRegistryDelta> {
+        let updates = std::iter::repeat_n(DeviceAccountTypeUpdate::Preserve, records.len());
+        let mut changes = Vec::new();
+        for (record, _) in device_registry_batch(records, updates) {
+            match self.update_device_list(record).await {
+                Ok(delta) => changes.extend(delta.into_changes()),
+                Err(error) => return Err(DeviceRegistryDelta::from(changes).with_failure(error)),
+            }
         }
-        Ok(())
+        Ok(changes.into())
     }
 
     /// Get all known devices for a user.
@@ -1693,7 +1693,7 @@ pub trait ProtocolStore: Send + Sync {
         &self,
         record: DeviceListRecord,
         _update: DeviceAccountTypeUpdate,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         self.update_device_list(record).await
     }
 
@@ -1710,7 +1710,7 @@ pub trait ProtocolStore: Send + Sync {
         &self,
         records: Vec<DeviceListRecord>,
         updates: Vec<DeviceAccountTypeUpdate>,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         if records.len() != updates.len() {
             return Err(crate::store::error::StoreError::Validation(format!(
                 "device list and account type counts differ (records: {}, updates: {})",
@@ -1723,7 +1723,7 @@ pub trait ProtocolStore: Send + Sync {
 
     /// Delete a device list record, forcing a network re-fetch on next query.
     /// Implementations that store account types clear the type with the row.
-    async fn delete_devices(&self, user: &str) -> Result<()>;
+    async fn delete_devices(&self, user: &str) -> Result<DeviceRegistryDelta>;
 
     // --- Group Metadata Cache (WA Web participant-phash re-query skip) ---
 
@@ -2361,6 +2361,33 @@ pub trait DeviceStore: Send + Sync {
     async fn initialize_mobile_device(&self, _device: &crate::store::Device) -> Result<()> {
         Err(crate::store::error::StoreError::InvalidConfig(
             "atomic mobile initialization is unsupported by this backend".into(),
+        ))
+    }
+
+    /// Store the status audience and return its committed change.
+    ///
+    /// The default loads and saves the whole device row. Backends with
+    /// field-level writes should override it to compare and update in one step.
+    async fn put_status_privacy(
+        &self,
+        action: Arc<waproto::whatsapp::sync_action_value::StatusPrivacyAction>,
+    ) -> Result<Option<crate::types::events::StatusPrivacyChanged>> {
+        crate::store::device::status_privacy_serde::validate_write(&action)?;
+        let mut device = self.load().await?.ok_or_else(|| {
+            crate::store::error::StoreError::InvalidConfig("device is not initialized".into())
+        })?;
+        if device.status_privacy.as_deref() == Some(action.as_ref()) {
+            return Ok(None);
+        }
+        super::commands::apply_command_to_device(
+            &mut device,
+            super::commands::DeviceCommand::SetStatusPrivacy(Arc::clone(&action)),
+        );
+        self.save(&device).await?;
+        Ok(Some(
+            crate::types::events::StatusPrivacyChanged::builder()
+                .action(action)
+                .build(),
         ))
     }
 

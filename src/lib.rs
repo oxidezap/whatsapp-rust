@@ -496,8 +496,7 @@ pub use client::{
 pub use client::{CallError, Voip};
 pub use client::{
     Client, ClientBuild, ClientBuilder, ClientBuilderError, ClientOptions, Connection,
-    DecryptedPayloadLease, EncDecryptFailedLease, LidPnMappingEventsLease, RawNodeLease,
-    SentFrameLease,
+    DecryptedPayloadLease, EncDecryptFailedLease, RawNodeLease, SentFrameLease,
 };
 #[cfg(feature = "client-lifecycle")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client-lifecycle")))]
@@ -721,8 +720,7 @@ pub mod prelude {
     };
     pub use crate::client::{
         Client, ClientBuilder, ClientBuilderError, ClientError, ClientOptions, Connection,
-        DecryptedPayloadLease, EncDecryptFailedLease, LidPnMappingEventsLease, RawNodeLease,
-        SentFrameLease,
+        DecryptedPayloadLease, EncDecryptFailedLease, RawNodeLease, SentFrameLease,
     };
     #[cfg(feature = "client-lifecycle")]
     #[cfg_attr(docsrs, doc(cfg(feature = "client-lifecycle")))]

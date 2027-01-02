@@ -7,6 +7,7 @@ use super::{
 use crate::lid_pn_cache::{
     LidPnMutationGuard, PersistedPairState, is_historical_mapping, is_stale_source,
 };
+use wacore::store::lid_pn_changes::phone_owner_rank;
 use wacore::store::traits::LidPnMappingSnapshot;
 
 /// Per-mapping write policy, mirroring WhatsApp Web's `createLidPnMappings`
@@ -117,10 +118,9 @@ impl Client {
                 return RecordOutcome::Skipped;
             }
         }
-        let current_lid = self.lid_pn_cache.get_current_lid(phone_number).await;
-        if kind == LearnKind::ProvenSender
-            && current_lid.as_deref().is_some_and(|current| current != lid)
-        {
+        let current_entry = self.lid_pn_cache.get_entry_by_phone(phone_number).await;
+        let current_lid = current_entry.as_ref().map(|entry| entry.lid.as_ref());
+        if kind == LearnKind::ProvenSender && current_lid.is_some_and(|current| current != lid) {
             return RecordOutcome::NeedsUsync;
         }
         if !fresh_authority
@@ -147,7 +147,7 @@ impl Client {
         let retained_conflict = self
             .lid_pn_cache
             .retained_phone_conflicts(lid, phone_number);
-        let exact = current_lid.as_deref() == Some(lid)
+        let exact = current_lid == Some(lid)
             && reverse_pn.as_deref().is_none_or(|pn| pn == phone_number)
             && !retained_conflict;
 
@@ -191,7 +191,7 @@ impl Client {
                     }
                 }
             };
-            let existing = match self.lid_pn_cache.get_entry_by_phone(phone_number).await {
+            let existing = match current_entry {
                 Some(entry) => Some(entry),
                 None => self.lid_pn_cache.get_entry_by_lid(lid).await,
             };
@@ -249,34 +249,6 @@ impl Client {
         let (write, needs_usync) = lid_pn_write_policy(source, lid_unseen, exact);
 
         if write {
-            let discovery = current_lid.is_none()
-                && !(fresh_authority && self.lid_pn_cache.phone_is_suppressed(phone_number))
-                && match self
-                    .lid_pn_cache
-                    .retired_phone_owner_checked(phone_number)
-                    .await
-                {
-                    Ok(owner) => owner.is_none(),
-                    Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
-                };
-            let migration_owed = discovery
-                || match current_lid.as_deref() {
-                    Some(current) => {
-                        self.lid_pn_cache
-                            .has_pending_migration_work(phone_number, current)
-                            .await
-                    }
-                    None => false,
-                };
-            if !migration_owed
-                && (current_lid.as_deref().is_some_and(|current| current != lid)
-                    || (current_lid.is_none() && !discovery))
-                && let Err(error) = self
-                    .drop_ambiguous_pn_token(phone_number, current_lid.as_deref())
-                    .await
-            {
-                return RecordOutcome::Failed(error);
-            }
             let wall_time = self.runtime.wall_time_secs();
             let created_at = if fresh_authority {
                 match self
@@ -289,6 +261,39 @@ impl Client {
             } else {
                 wall_time
             };
+            let wins_phone = current_entry.as_ref().is_none_or(|current| {
+                phone_owner_rank(created_at, lid)
+                    >= phone_owner_rank(current.created_at, &current.lid)
+            });
+            let discovery = current_lid.is_none()
+                && !(fresh_authority && self.lid_pn_cache.phone_is_suppressed(phone_number))
+                && match self
+                    .lid_pn_cache
+                    .retired_phone_owner_checked(phone_number)
+                    .await
+                {
+                    Ok(owner) => owner.is_none(),
+                    Err(error) => return RecordOutcome::Failed(mapping_read_error(error)),
+                };
+            let migration_owed = discovery
+                || match current_lid {
+                    Some(current) => {
+                        self.lid_pn_cache
+                            .has_pending_migration_work(phone_number, current)
+                            .await
+                    }
+                    None => false,
+                };
+            if wins_phone
+                && !migration_owed
+                && (current_lid.is_some_and(|current| current != lid)
+                    || (current_lid.is_none() && !discovery))
+                && let Err(error) = self
+                    .drop_ambiguous_pn_token(phone_number, current_lid)
+                    .await
+            {
+                return RecordOutcome::Failed(error);
+            }
             let entry = LidPnEntry::with_timestamp(lid, phone_number, created_at, source);
             if kind == LearnKind::Fresh {
                 self.lid_pn_cache.add_guarded(&entry, guard).await;
@@ -311,7 +316,9 @@ impl Client {
             }
             return RecordOutcome::Written {
                 entry,
-                work: if migration_owed {
+                work: if !wins_phone {
+                    MigrationWork::ReverseOnly
+                } else if migration_owed {
                     MigrationWork::Full
                 } else {
                     MigrationWork::None

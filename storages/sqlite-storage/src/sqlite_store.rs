@@ -27,8 +27,9 @@ use wacore_binary::Jid;
 use waproto::protobuf::Enumeration;
 use waproto::whatsapp::ADVEncryptionType;
 
+mod device_registry_write;
 mod lid_pn_lookup;
-use lid_pn_lookup::put_lid_mappings_reporting_tx;
+use lid_pn_lookup::put_lid_mappings_tx;
 use lid_pn_lookup::{LidPnLookupDirection, LidPnMappingLookup, read_lid_pn_mapping};
 
 #[derive(diesel::deserialize::FromSqlRow)]
@@ -425,26 +426,17 @@ fn account_scoped_tables(
 }
 
 /// Check the indexed account ID without materializing credential BLOBs.
-fn device_row_exists(conn: &mut SqliteConnection, device_id: i32) -> Result<bool> {
+fn device_row_exists(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+) -> std::result::Result<bool, DieselError> {
     use crate::schema::device;
 
     let count: i64 = device::table
         .filter(device::id.eq(device_id))
         .count()
-        .get_result(conn)
-        .map_err(database_error)?;
+        .get_result(conn)?;
     Ok(count > 0)
-}
-
-/// The Preserve-shape registry UPSERT on an open connection. Shared by
-/// the plain single-row write and the typed writer's Preserve branch
-/// so the statement and binds live in exactly one place. Synchronous by
-/// design: it runs inside write closures and adds no async frame.
-fn execute_preserve_registry_upsert(
-    conn: &mut SqliteConnection,
-    query: crate::upsert_queries::UpsertDeviceRegistryPreserve<'_>,
-) -> QueryResult<()> {
-    query.execute(conn).map(|_| ())
 }
 
 /// `last_insert_rowid()` on the connection that just inserted, which is why the
@@ -1637,160 +1629,6 @@ impl SqliteStore {
         .await
     }
 
-    /// Shared batch writer for plain and typed device list updates.
-    /// The plain path passes a lazy repeat of Preserve, so it allocates
-    /// no metadata vector and keeps the original single transaction.
-    async fn update_device_list_rows(
-        &self,
-        records: Vec<DeviceListRecord>,
-        updates: impl ExactSizeIterator<Item = DeviceAccountTypeUpdate>,
-        label: &'static str,
-    ) -> Result<()> {
-        let updates_count = updates.len();
-        if records.len() != updates_count {
-            return Err(StoreError::Validation(format!(
-                "device list and account type counts differ (records: {}, updates: {})",
-                records.len(),
-                updates_count
-            )));
-        }
-        if records.is_empty() {
-            return Ok(());
-        }
-        let device_id = self.device_id;
-        let now = self.wall_time_i32()?;
-
-        struct PreparedRow {
-            user: String,
-            devices_json: String,
-            timestamp: i64,
-            phash: Option<String>,
-            raw_id: Option<i32>,
-            // Outer `None` is the preserve shape. `Some(None)` is
-            // a typed clear, `Some(Some(value))` a typed store.
-            typed_account_type: Option<Option<i32>>,
-        }
-
-        let prepared: Vec<PreparedRow> = records
-            .into_iter()
-            .zip(updates)
-            .map(|(record, update)| {
-                let devices_json = serde_json::to_string(&*record.devices)
-                    .map_err(|e| StoreError::Serialization(Box::new(e)))?;
-                let typed_account_type = match update {
-                    DeviceAccountTypeUpdate::Store(value) => Some(Some(value.to_i32())),
-                    DeviceAccountTypeUpdate::Preserve => None,
-                    DeviceAccountTypeUpdate::Clear => Some(None),
-                };
-                Ok(PreparedRow {
-                    user: record.user.to_string(),
-                    devices_json,
-                    timestamp: record.timestamp,
-                    phash: record.phash.map(String::from),
-                    raw_id: record.raw_id.map(|value| value as i32),
-                    typed_account_type,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let prepared = Arc::new(prepared);
-
-        self.with_retry(label, move || {
-            let prepared = Arc::clone(&prepared);
-            Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction::<_, DieselError, _>(|conn| {
-                    // One pass in caller order, so a Clear and a Store
-                    // for the same key in one batch land in sequence
-                    // exactly as the in-memory backend applies them.
-                    for row in prepared.iter() {
-                        match row.typed_account_type {
-                            None => {
-                                execute_preserve_registry_upsert(
-                                    conn,
-                                    crate::upsert_queries::UpsertDeviceRegistryPreserve {
-                                        user_id: &row.user,
-                                        devices_json: &row.devices_json,
-                                        timestamp: row.timestamp,
-                                        phash: row.phash.as_deref(),
-                                        device_id,
-                                        updated_at: now,
-                                        raw_id: row.raw_id,
-                                    },
-                                )?;
-                            }
-                            Some(adv_account_type) => {
-                                crate::upsert_queries::UpsertDeviceRegistryTyped {
-                                    user_id: &row.user,
-                                    devices_json: &row.devices_json,
-                                    timestamp: row.timestamp,
-                                    phash: row.phash.as_deref(),
-                                    device_id,
-                                    updated_at: now,
-                                    raw_id: row.raw_id,
-                                    adv_account_type,
-                                }
-                                .execute(conn)?;
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-            })
-        })
-        .await
-    }
-
-    async fn update_device_list_inner(
-        &self,
-        record: DeviceListRecord,
-        update: DeviceAccountTypeUpdate,
-    ) -> Result<()> {
-        let device_id = self.device_id;
-        let devices_json = serde_json::to_string(&*record.devices)
-            .map_err(|e| StoreError::Serialization(Box::new(e)))?;
-        let now = self.wall_time_i32()?;
-        let typed_account_type = match update {
-            DeviceAccountTypeUpdate::Store(value) => Some(Some(value.to_i32())),
-            DeviceAccountTypeUpdate::Preserve => None,
-            DeviceAccountTypeUpdate::Clear => Some(None),
-        };
-        self.write_blocking(move |conn| {
-            let raw_id_i32 = record.raw_id.map(|r| r as i32);
-            match typed_account_type {
-                None => {
-                    execute_preserve_registry_upsert(
-                        conn,
-                        crate::upsert_queries::UpsertDeviceRegistryPreserve {
-                            user_id: record.user.as_ref(),
-                            devices_json: &devices_json,
-                            timestamp: record.timestamp,
-                            phash: record.phash.as_deref(),
-                            device_id,
-                            updated_at: now,
-                            raw_id: raw_id_i32,
-                        },
-                    )
-                    .map_err(database_error)?;
-                }
-                Some(adv_account_type) => {
-                    crate::upsert_queries::UpsertDeviceRegistryTyped {
-                        user_id: record.user.as_ref(),
-                        devices_json: &devices_json,
-                        timestamp: record.timestamp,
-                        phash: record.phash.as_deref(),
-                        device_id,
-                        updated_at: now,
-                        raw_id: raw_id_i32,
-                        adv_account_type,
-                    }
-                    .execute(conn)
-                    .map_err(database_error)?;
-                }
-            }
-            Ok(())
-        })
-        .await
-    }
-
     async fn insert_sent_message(
         &self,
         chat_jid: &str,
@@ -2885,7 +2723,7 @@ impl SqliteStore {
     }
 
     pub(crate) async fn device_exists_impl(&self, device_id: i32) -> Result<bool> {
-        self.read_query(move |conn| device_row_exists(conn, device_id))
+        self.read_query(move |conn| device_row_exists(conn, device_id).map_err(database_error))
             .await
     }
 
@@ -5428,29 +5266,16 @@ impl ProtocolStore for SqliteStore {
         self.read_erased(Box::new(read), ReadScope::Snapshot).await
     }
 
-    async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
-        self.put_lid_mappings(std::slice::from_ref(entry)).await
-    }
-    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
-        use wacore::store::lid_pn_changes::LidPnChangeReporting;
-        self.put_lid_mappings_reporting(entries, LidPnChangeReporting::Disabled)
-            .await
-            .map(|_| ())
-    }
-    async fn put_lid_mappings_reporting(
-        &self,
-        entries: &[LidPnMappingEntry],
-        reporting: wacore::store::lid_pn_changes::LidPnChangeReporting,
-    ) -> Result<Vec<wacore::store::lid_pn_changes::LidPnStoredChange>> {
+    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<LidPnDelta> {
         if entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok(LidPnDelta::default());
         }
         let device_id = self.device_id;
-        let entries: Arc<Vec<LidPnMappingEntry>> = Arc::new(entries.to_vec());
-        self.with_retry("put_lid_mappings_reporting", move || {
+        let entries = Arc::new(entries.to_vec());
+        self.with_retry("put_lid_mappings", move || {
             let entries = Arc::clone(&entries);
             Box::new(move |conn: &mut SqliteConnection| {
-                put_lid_mappings_reporting_tx(conn, device_id, &entries, reporting)
+                put_lid_mappings_tx(conn, device_id, &entries)
             })
         })
         .await
@@ -5590,43 +5415,23 @@ impl ProtocolStore for SqliteStore {
         true
     }
 
-    async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
-        // Direct Preserve write, mirroring the pre-typing single-row
-        // path: routing through the typed inner layer would grow the
-        // boxed future by a record-sized frame per call.
-        let device_id = self.device_id;
-        let devices_json = serde_json::to_string(&*record.devices)
-            .map_err(|e| StoreError::Serialization(Box::new(e)))?;
-        let now = self.wall_time_i32()?;
-        self.write_blocking(move |conn| {
-            let raw_id_i32 = record.raw_id.map(|r| r as i32);
-            execute_preserve_registry_upsert(
-                conn,
-                crate::upsert_queries::UpsertDeviceRegistryPreserve {
-                    user_id: record.user.as_ref(),
-                    devices_json: &devices_json,
-                    timestamp: record.timestamp,
-                    phash: record.phash.as_deref(),
-                    device_id,
-                    updated_at: now,
-                    raw_id: raw_id_i32,
-                },
-            )
-            .map_err(database_error)?;
-            Ok(())
-        })
-        .await
+    async fn update_device_list(&self, record: DeviceListRecord) -> Result<DeviceRegistryDelta> {
+        self.update_device_list_inner(record, DeviceAccountTypeUpdate::Preserve)
+            .await
     }
 
     async fn update_device_list_with_account_type(
         &self,
         record: DeviceListRecord,
         update: DeviceAccountTypeUpdate,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         self.update_device_list_inner(record, update).await
     }
 
-    async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
+    async fn update_device_lists(
+        &self,
+        records: Vec<DeviceListRecord>,
+    ) -> Result<DeviceRegistryDelta> {
         let updates = std::iter::repeat_n(DeviceAccountTypeUpdate::Preserve, records.len());
         self.update_device_list_rows(records, updates, "update_device_lists")
             .await
@@ -5636,7 +5441,7 @@ impl ProtocolStore for SqliteStore {
         &self,
         records: Vec<DeviceListRecord>,
         updates: Vec<DeviceAccountTypeUpdate>,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         self.update_device_list_rows(
             records,
             updates.into_iter(),
@@ -5714,18 +5519,22 @@ impl ProtocolStore for SqliteStore {
             .await
     }
 
-    async fn delete_devices(&self, user: &str) -> Result<()> {
+    async fn delete_devices(&self, user: &str) -> Result<DeviceRegistryDelta> {
         let device_id = self.device_id;
-        let user = user.to_string();
+        let user = Arc::<str>::from(user);
         self.write_blocking(move |conn| {
-            diesel::delete(
+            let removed = diesel::delete(
                 device_registry::table
-                    .filter(device_registry::user_id.eq(&user))
+                    .filter(device_registry::user_id.eq(user.as_ref()))
                     .filter(device_registry::device_id.eq(device_id)),
             )
             .execute(conn)
             .map_err(database_error)?;
-            Ok(())
+            Ok(if removed == 0 {
+                DeviceRegistryDelta::default()
+            } else {
+                vec![DeviceRegistryChange::Invalidated { user }].into()
+            })
         })
         .await
     }
@@ -6947,6 +6756,39 @@ impl DeviceStore for SqliteStore {
         SqliteStore::save_device_data_for_device(self, self.device_id, device).await
     }
 
+    async fn put_status_privacy(
+        &self,
+        action: Arc<waproto::whatsapp::sync_action_value::StatusPrivacyAction>,
+    ) -> Result<Option<wacore::types::events::StatusPrivacyChanged>> {
+        wacore::store::device::status_privacy_serde::validate_write(&action)?;
+        let bytes = wacore::store::device::status_privacy_serde::to_bytes(&action);
+        let device_id = self.device_id;
+        self.write_blocking(move |conn| {
+            use diesel::sql_types::{Binary, Integer};
+            let changed = conn.immediate_transaction(|conn| -> QueryResult<bool> {
+                let changed = diesel::sql_query(
+                    "UPDATE device SET status_privacy = ?1 WHERE id = ?2 AND status_privacy IS NOT ?1",
+                )
+                .bind::<Binary, _>(bytes)
+                .bind::<Integer, _>(device_id)
+                .execute(conn)?;
+                if changed == 0 && !device_row_exists(conn, device_id)? {
+                    return Err(DieselError::NotFound);
+                }
+                Ok(changed != 0)
+            });
+            match changed {
+                Ok(true) => Ok(Some(wacore::types::events::StatusPrivacyChanged::builder()
+                    .action(action)
+                    .build())),
+                Ok(false) => Ok(None),
+                Err(DieselError::NotFound) => Err(StoreError::InvalidConfig("device is not initialized".into())),
+                Err(error) => Err(database_error(error)),
+            }
+        })
+        .await
+    }
+
     async fn load(&self) -> Result<Option<CoreDevice>> {
         SqliteStore::load_device_data_for_device(self, self.device_id).await
     }
@@ -7298,7 +7140,7 @@ mod tests {
 
     const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
-    async fn create_test_store() -> SqliteStore {
+    pub(super) async fn create_test_store() -> SqliteStore {
         use portable_atomic::AtomicU64;
         use std::sync::atomic::Ordering;
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -11942,6 +11784,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_privacy_write_distinguishes_missing_unchanged_and_changed() {
+        let store = create_test_store().await;
+        let mut action = waproto::whatsapp::sync_action_value::StatusPrivacyAction::default();
+        action.mode = Some(waproto::protobuf::EnumValue::Unknown(91));
+        let action = Arc::new(action);
+        assert!(matches!(
+            store.put_status_privacy(Arc::clone(&action)).await,
+            Err(StoreError::InvalidConfig(_))
+        ));
+        store.create().await.unwrap();
+        let change = store
+            .put_status_privacy(Arc::clone(&action))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.action, action);
+        assert!(store.put_status_privacy(action).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn status_privacy_action_survives_device_save_load() {
         use wacore::store::commands::{DeviceCommand, apply_command_to_device};
 
@@ -11968,7 +11830,10 @@ mod tests {
             proto_.modes = vec![waproto::protobuf::EnumValue::Unknown(100)];
             proto_
         };
-        apply_command_to_device(&mut device, DeviceCommand::SetStatusPrivacy(action.clone()));
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetStatusPrivacy(Arc::new(action.clone())),
+        );
         store
             .save_device_data_for_device(91, &device)
             .await
