@@ -52,19 +52,26 @@ impl Owners {
             by_phone: phones.iter().map(|phone| (phone.clone(), None)).collect(),
             by_lid: lids.iter().map(|lid| (lid.clone(), None)).collect(),
         };
+        let mut tied: HashSet<String> = HashSet::new();
         for row in rows {
             if let Some(slot) = owners.by_lid.get_mut(&row.lid) {
                 *slot = Some(row.clone());
             }
-            if let Some(slot) = owners.by_phone.get_mut(&row.phone_number)
-                && slot
-                    .as_ref()
-                    .is_none_or(|owner| (row.updated_at, &row.lid) > (owner.updated_at, &owner.lid))
-            {
-                *slot = Some(row.clone());
+            if let Some(slot) = owners.by_phone.get_mut(&row.phone_number) {
+                match slot.as_ref() {
+                    None => *slot = Some(row.clone()),
+                    Some(owner) if row.updated_at > owner.updated_at => {
+                        *slot = Some(row.clone());
+                        tied.remove(&row.phone_number);
+                    }
+                    Some(owner) if row.updated_at == owner.updated_at && row.lid != owner.lid => {
+                        tied.insert(row.phone_number.clone());
+                    }
+                    _ => {}
+                }
             }
         }
-        owners
+        (owners, tied.into_iter().collect())
     }
 }
 
@@ -261,26 +268,31 @@ fn changed_mappings(
     writes: &[LidPnMappingEntry],
 ) -> Vec<StoredLidPnMapping> {
     let mut mappings: Vec<StoredLidPnMapping> = Vec::new();
-    let mut emit =
-        |row: &LidPnMappingEntry, previous_lid: Option<Jid>, previous_phone: Option<Jid>| {
-            if let Some(existing) = mappings
-                .iter_mut()
-                .find(|m| &*m.lid.user == row.lid && &*m.phone.user == row.phone_number)
-            {
-                existing.previous_lid = existing.previous_lid.take().or(previous_lid);
-                existing.previous_phone = existing.previous_phone.take().or(previous_phone);
-                return;
-            }
-            mappings.push(
-                StoredLidPnMapping::builder()
-                    .lid(Jid::lid(row.lid.as_str()))
-                    .phone(Jid::pn(row.phone_number.as_str()))
-                    .learning_source(row.learning_source.clone())
-                    .maybe_previous_lid(previous_lid)
-                    .maybe_previous_phone(previous_phone)
-                    .build(),
-            );
-        };
+    // One row per LID, so the LID alone indexes a pair already emitted.
+    let mut emitted: HashMap<String, usize> = HashMap::new();
+    let mut emit = |row: &LidPnMappingEntry,
+                    previous_lid: Option<Jid>,
+                    previous_phone: Option<Jid>,
+                    is_phone_owner: bool| {
+        if let Some(&index) = emitted.get(&row.lid) {
+            let existing = &mut mappings[index];
+            existing.previous_lid = existing.previous_lid.take().or(previous_lid);
+            existing.previous_phone = existing.previous_phone.take().or(previous_phone);
+            existing.is_phone_owner |= is_phone_owner;
+            return;
+        }
+        emitted.insert(row.lid.clone(), mappings.len());
+        mappings.push(
+            StoredLidPnMapping::builder()
+                .lid(Jid::lid(row.lid.as_str()))
+                .phone(Jid::pn(row.phone_number.as_str()))
+                .learning_source(row.learning_source.clone())
+                .maybe_previous_lid(previous_lid)
+                .maybe_previous_phone(previous_phone)
+                .is_phone_owner(is_phone_owner)
+                .build(),
+        );
+    };
 
     // A phone whose owner changed: a written pair taking over, or a
     // surviving pair regaining the phone when its owner moved away.
