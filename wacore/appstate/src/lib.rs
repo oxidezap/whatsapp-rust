@@ -17,14 +17,14 @@ pub use encode::encode_record;
 pub use errors::*;
 pub use hash::AppStateLtHash;
 pub use keys::{
-    AppStateIndexKey, AppStatePatchMacKey, AppStateSnapshotMacKey, AppStateValueEncryptionKey,
-    AppStateValueMacKey, ExpandedAppStateKeys, expand_app_state_keys,
+    AppStateIndexKey, AppStateKeyVersions, AppStatePatchMacKey, AppStateSnapshotMacKey,
+    AppStateValueEncryptionKey, AppStateValueMacKey, ExpandedAppStateKeys, expand_app_state_keys,
 };
 pub use lthash::{LTHash, WAPATCH_INTEGRITY};
 pub use processor::{
     AppStateIndexMac, AppStateMutationMAC, AppStateValueMac, PatchMacVerdict,
-    PatchProcessingResult, ProcessedSnapshot, process_patch, process_snapshot, validate_patch_macs,
-    validate_snapshot_mac,
+    PatchProcessingResult, ProcessedSnapshot, process_patch, process_patch_with_versions,
+    process_snapshot, process_snapshot_with_versions, validate_patch_macs, validate_snapshot_mac,
 };
 
 pub mod validation;

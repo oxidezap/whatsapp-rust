@@ -157,6 +157,13 @@ impl Client {
             );
         }
 
+        // A share can put another key under an id this process already expanded.
+        if stored_count > 0
+            && let Some(processor) = self.app_state_processor.get()
+        {
+            processor.clear_key_cache().await;
+        }
+
         // Mark that keys have arrived (idempotent) and wake every waiter. Notifying
         // on each share, not just the first, lets the app-state retry loop repair
         // multiple missing keys one share at a time.

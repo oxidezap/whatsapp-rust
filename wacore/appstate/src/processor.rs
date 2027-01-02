@@ -8,7 +8,8 @@ use subtle::ConstantTimeEq;
 
 use crate::decode::{BatchRecordDecoder, Mutation, RecordParts};
 use crate::hash::{FoldReport, HashState, generate_patch_mac, value_mac_tail};
-use crate::keys::ExpandedAppStateKeys;
+use crate::keys::{AppStateKeyVersions, ExpandedAppStateKeys};
+use crate::patch_decode::PatchSnapshot;
 use crate::{AppStateError, WAPATCH_INTEGRITY};
 use log::{Level, debug, log_enabled, trace, warn};
 use serde::{Deserialize, Serialize};
@@ -331,7 +332,7 @@ pub struct PatchProcessingResult {
 pub fn process_snapshot<F>(
     snapshot: &wa::SyncdSnapshot,
     initial_state: &mut HashState,
-    get_keys: F,
+    mut get_keys: F,
     mac_validation: crate::MacValidation,
     collection_name: &str,
 ) -> Result<ProcessedSnapshot, AppStateError>
@@ -339,14 +340,10 @@ where
     F: FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError>,
 {
     process_snapshot_parts(
-        SnapshotHeader {
-            version: snapshot.version.version.unwrap_or(0),
-            mac: snapshot.mac.as_deref(),
-            key_id: snapshot.key_id.id.as_deref(),
-        },
+        snapshot.into(),
         &snapshot.records,
         initial_state,
-        get_keys,
+        &mut |id| get_keys(id).map(Into::into),
         mac_validation,
         collection_name,
     )
@@ -355,7 +352,7 @@ where
 pub fn process_snapshot_view<F>(
     snapshot: &wa::SyncdSnapshotView<'_>,
     initial_state: &mut HashState,
-    get_keys: F,
+    mut get_keys: F,
     mac_validation: crate::MacValidation,
     collection_name: &str,
 ) -> Result<ProcessedSnapshot, AppStateError>
@@ -363,17 +360,42 @@ where
     F: FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError>,
 {
     process_snapshot_parts(
-        SnapshotHeader {
-            version: snapshot.version.version.unwrap_or(0),
-            mac: snapshot.mac,
-            key_id: snapshot.key_id.id,
-        },
+        snapshot.into(),
         &snapshot.records,
         initial_state,
-        get_keys,
+        &mut |id| get_keys(id).map(Into::into),
         mac_validation,
         collection_name,
     )
+}
+
+/// [`process_snapshot`] over either form of snapshot, for a caller that may hold
+/// more than one key per id.
+pub fn process_snapshot_with_versions(
+    snapshot: &PatchSnapshot,
+    initial_state: &mut HashState,
+    mut get_keys: impl FnMut(&[u8]) -> Result<AppStateKeyVersions, AppStateError>,
+    mac_validation: crate::MacValidation,
+    collection_name: &str,
+) -> Result<ProcessedSnapshot, AppStateError> {
+    match snapshot {
+        PatchSnapshot::Owned(snapshot) => process_snapshot_parts(
+            snapshot.into(),
+            &snapshot.records,
+            initial_state,
+            &mut get_keys,
+            mac_validation,
+            collection_name,
+        ),
+        PatchSnapshot::Downloaded(snapshot) => process_snapshot_parts(
+            snapshot.view().into(),
+            &snapshot.view().records,
+            initial_state,
+            &mut get_keys,
+            mac_validation,
+            collection_name,
+        ),
+    }
 }
 
 trait SnapshotRecord: Sized {
@@ -467,6 +489,26 @@ struct SnapshotHeader<'a> {
     key_id: Option<&'a [u8]>,
 }
 
+impl<'a> From<&'a wa::SyncdSnapshot> for SnapshotHeader<'a> {
+    fn from(snapshot: &'a wa::SyncdSnapshot) -> Self {
+        Self {
+            version: snapshot.version.version.unwrap_or(0),
+            mac: snapshot.mac.as_deref(),
+            key_id: snapshot.key_id.id.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&wa::SyncdSnapshotView<'a>> for SnapshotHeader<'a> {
+    fn from(snapshot: &wa::SyncdSnapshotView<'a>) -> Self {
+        Self {
+            version: snapshot.version.version.unwrap_or(0),
+            mac: snapshot.mac,
+            key_id: snapshot.key_id.id,
+        }
+    }
+}
+
 struct FoldedSnapshot<'a, 'iter> {
     report: FoldReport,
     count: usize,
@@ -474,20 +516,16 @@ struct FoldedSnapshot<'a, 'iter> {
     winners: &'iter mut dyn ExactSizeIterator<Item = RecordParts<'a>>,
 }
 
-type SnapshotKeyLookup<'a> =
-    dyn FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError> + 'a;
+type SnapshotKeyLookup<'a> = dyn FnMut(&[u8]) -> Result<AppStateKeyVersions, AppStateError> + 'a;
 
-fn process_snapshot_parts<F>(
+fn process_snapshot_parts(
     header: SnapshotHeader<'_>,
     records: &[impl SnapshotRecord],
     initial_state: &mut HashState,
-    mut get_keys: F,
+    get_keys: &mut SnapshotKeyLookup<'_>,
     mac_validation: crate::MacValidation,
     collection_name: &str,
-) -> Result<ProcessedSnapshot, AppStateError>
-where
-    F: FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError>,
-{
+) -> Result<ProcessedSnapshot, AppStateError> {
     initial_state.version = header.version;
     let winners = last_record_per_index(records);
     let report = fold_snapshot_winners(initial_state, records, &winners);
@@ -505,7 +543,7 @@ where
             winners: &mut winners.into_iter().map(SnapshotRecord::parts),
         },
         initial_state,
-        &mut get_keys,
+        get_keys,
         mac_validation,
         collection_name,
     )
@@ -577,9 +615,15 @@ fn process_folded_snapshot(
             return Err(AppStateError::SnapshotMACMissing);
         };
         let keys = get_keys(key_id)?;
-        let computed =
-            initial_state.generate_snapshot_mac(collection_name, keys.snapshot_mac.as_bytes());
-        if !bool::from(computed.as_slice().ct_eq(mac_expected)) {
+        let snapshot_mac = |keys: &ExpandedAppStateKeys| {
+            initial_state.generate_snapshot_mac(collection_name, keys.snapshot_mac.as_bytes())
+        };
+        let matched = keys.find(|keys| {
+            bool::from(snapshot_mac(keys).as_slice().ct_eq(mac_expected))
+                .then_some(())
+                .ok_or(AppStateError::SnapshotMACMismatch)
+        });
+        if let Err(mismatch) = matched {
             // Two things can produce this, and they need opposite fixes: the key
             // we derived is wrong, or the ltHash we folded is. They are
             // indistinguishable from the MACs alone, and the MAC is checked
@@ -603,7 +647,7 @@ fn process_folded_snapshot(
                     Some(rec) => match BatchRecordDecoder::default().decode_parts(
                         wa::syncd_mutation::SyncdOperation::SET,
                         rec,
-                        &keys,
+                        keys.current(),
                         key_id,
                         crate::MacValidation::Enabled,
                     ) {
@@ -644,7 +688,7 @@ fn process_folded_snapshot(
                  key probe says {}",
                 collection_name,
                 version,
-                hex::encode(&computed),
+                hex::encode(snapshot_mac(keys.current())),
                 hex::encode(mac_expected),
                 hex::encode(&initial_state.hash.as_slice()[120..]),
                 fold.folded,
@@ -652,7 +696,7 @@ fn process_folded_snapshot(
                 fold.unkeyed,
                 key_probe
             );
-            return Err(AppStateError::SnapshotMACMismatch);
+            return Err(mismatch);
         }
         trace!(
             target: "AppState",
@@ -677,13 +721,15 @@ fn process_folded_snapshot(
         let key_id = parts.key_id.ok_or(AppStateError::MissingKeyId)?;
         let keys = get_keys(key_id)?;
 
-        let (mutation, macs) = decoder.decode_parts(
-            wa::syncd_mutation::SyncdOperation::SET,
-            parts,
-            &keys,
-            key_id,
-            mac_validation,
-        )?;
+        let (mutation, macs) = keys.find(|keys| {
+            decoder.decode_parts(
+                wa::syncd_mutation::SyncdOperation::SET,
+                parts,
+                keys,
+                key_id,
+                mac_validation,
+            )
+        })?;
 
         mutation_macs.push(AppStateMutationMAC {
             index_mac: macs.index_mac,
@@ -733,12 +779,35 @@ pub fn process_patch<F, G>(
     patch: &wa::SyncdPatch,
     state: &mut HashState,
     mut get_keys: F,
-    mut get_prev_value_mac: G,
+    get_prev_value_mac: G,
     mac_validation: crate::MacValidation,
     collection_name: &str,
 ) -> Result<PatchProcessingResult, AppStateError>
 where
     F: FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError>,
+    G: FnMut(&[u8]) -> Result<Option<Vec<u8>>, AppStateError>,
+{
+    process_patch_with_versions(
+        patch,
+        state,
+        |id| get_keys(id).map(Into::into),
+        get_prev_value_mac,
+        mac_validation,
+        collection_name,
+    )
+}
+
+/// [`process_patch`] for a caller that may hold more than one key per id.
+pub fn process_patch_with_versions<F, G>(
+    patch: &wa::SyncdPatch,
+    state: &mut HashState,
+    mut get_keys: F,
+    mut get_prev_value_mac: G,
+    mac_validation: crate::MacValidation,
+    collection_name: &str,
+) -> Result<PatchProcessingResult, AppStateError>
+where
+    F: FnMut(&[u8]) -> Result<AppStateKeyVersions, AppStateError>,
     G: FnMut(&[u8]) -> Result<Option<Vec<u8>>, AppStateError>,
 {
     // Capture original state before modification - needed for MAC validation logic
@@ -849,7 +918,7 @@ where
         && let Some(key_id) = patch.key_id.id.as_ref()
     {
         let keys = get_keys(key_id)?;
-        let verdict = validate_patch_macs(patch, state, &keys, collection_name)?;
+        let verdict = keys.find(|keys| validate_patch_macs(patch, state, keys, collection_name))?;
         if verdict.snapshot_mac_diverged && !state.mac_trust.is_mismatch_fatal() {
             log::warn!(
                 target: "AppState",
@@ -900,7 +969,8 @@ where
                 .ok_or(AppStateError::MissingKeyId)?;
             let keys = get_keys(key_id)?;
 
-            let (mutation, macs) = decoder.decode(op, &m.record, &keys, key_id, mac_validation)?;
+            let (mutation, macs) =
+                keys.find(|keys| decoder.decode(op, &m.record, keys, key_id, mac_validation))?;
 
             match op {
                 wa::syncd_mutation::SyncdOperation::SET => {

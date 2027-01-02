@@ -548,7 +548,8 @@ struct InMemoryState {
     kyber: Option<Box<InMemoryKyberState>>,
 
     // --- AppSync ---
-    sync_keys: HashMap<AppStateKeyId, AppStateSyncKey>,
+    /// The current key, then those it replaced, most recent first.
+    sync_keys: HashMap<AppStateKeyId, (AppStateSyncKey, Vec<AppStateSyncKey>)>,
     latest_sync_key_id: Option<Box<[u8]>>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
@@ -1771,12 +1772,27 @@ impl AppSyncStore for InMemoryBackend {
         }
     }
     async fn get_sync_key(&self, key_id: &AppStateKeyId) -> Result<Option<AppStateSyncKey>> {
-        Ok(self.state.lock().await.sync_keys.get(key_id).cloned())
+        let state = self.state.lock().await;
+        Ok(state.sync_keys.get(key_id).map(|(key, _)| key.clone()))
+    }
+
+    async fn get_replaced_sync_keys(&self, key_id: &AppStateKeyId) -> Result<Vec<AppStateSyncKey>> {
+        let state = self.state.lock().await;
+        Ok(state
+            .sync_keys
+            .get(key_id)
+            .map(|(_, replaced)| replaced.clone())
+            .unwrap_or_default())
     }
 
     async fn set_sync_key(&self, key_id: &AppStateKeyId, key: AppStateSyncKey) -> Result<()> {
         let mut s = self.state.lock().await;
-        s.sync_keys.insert(key_id.clone(), key);
+        let replaced = s
+            .sync_keys
+            .remove(key_id)
+            .map(|(current, replaced)| key.replacing(current, replaced))
+            .unwrap_or_default();
+        s.sync_keys.insert(key_id.clone(), (key, replaced));
         s.latest_sync_key_id = Some(Box::from(key_id.as_slice()));
         Ok(())
     }
@@ -3142,10 +3158,16 @@ impl DeviceStore for InMemoryBackend {
         }
         account!(state.sender_keys, |k: &String, v: &Vec<u8>| k.capacity()
             + v.capacity());
-        account!(state.sync_keys, |k: &AppStateKeyId, v: &AppStateSyncKey| k
-            .capacity()
-            + v.key_data.capacity()
-            + v.fingerprint.capacity());
+        let key_bytes =
+            |key: &AppStateSyncKey| key.key_data.capacity() + key.fingerprint.capacity();
+        account!(state.sync_keys, |k: &AppStateKeyId,
+                                   (key, replaced): &(
+            AppStateSyncKey,
+            Vec<AppStateSyncKey>
+        )| k.capacity()
+            + key_bytes(key)
+            + replaced.capacity() * size_of::<AppStateSyncKey>()
+            + replaced.iter().map(key_bytes).sum::<usize>());
         account!(state.versions, |k: &String, v: &HashState| {
             k.capacity()
                 + table_bytes(&v.index_value_map)

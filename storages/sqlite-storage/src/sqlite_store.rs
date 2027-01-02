@@ -3244,7 +3244,7 @@ impl SqliteStore {
         &self,
         key_id: &[u8],
         device_id: i32,
-    ) -> Result<Option<AppStateSyncKey>> {
+    ) -> Result<Option<(AppStateSyncKey, Vec<AppStateSyncKey>)>> {
         // On the write queue: a stale absent answer is sent on the wire as an
         // orphan reply to a peer's key request, so it is not a miss the caller
         // retries.
@@ -3269,7 +3269,7 @@ impl SqliteStore {
             // treated as absent: the app-state sync path then re-requests the key,
             // the primary re-shares it, and the next set overwrites it as protobuf.
             match crate::wire::decode_app_state_sync_key(&data) {
-                Ok(key) => Ok(Some(key)),
+                Ok(keys) => Ok(Some(keys)),
                 Err(e) => {
                     warn!(
                         "app_state_sync_key blob ({} bytes) failed to decode: {e}; \
@@ -3291,20 +3291,33 @@ impl SqliteStore {
         device_id: i32,
     ) -> Result<()> {
         let key_id = key_id.to_vec();
-        let data = crate::wire::encode_app_state_sync_key(&key);
         self.write_blocking(move |conn| {
-            diesel::insert_into(app_state_keys::table)
-                .values((
-                    app_state_keys::key_id.eq(&key_id),
-                    app_state_keys::key_data.eq(&data),
-                    app_state_keys::device_id.eq(device_id),
-                ))
-                .on_conflict((app_state_keys::key_id, app_state_keys::device_id))
-                .do_update()
-                .set(app_state_keys::key_data.eq(&data))
-                .execute(conn)
-                .map_err(database_error)?;
-            Ok(())
+            conn.immediate_transaction::<_, DieselError, _>(|conn| {
+                let stored: Option<Vec<u8>> = app_state_keys::table
+                    .select(app_state_keys::key_data)
+                    .filter(app_state_keys::key_id.eq(&key_id))
+                    .filter(app_state_keys::device_id.eq(device_id))
+                    .first(conn)
+                    .optional()?;
+                // An undecodable row reads as absent, so there is nothing to keep.
+                let replaced = stored
+                    .and_then(|data| crate::wire::decode_app_state_sync_key(&data).ok())
+                    .map(|(current, replaced)| key.replacing(current, replaced))
+                    .unwrap_or_default();
+                let data = crate::wire::encode_app_state_sync_key(&key, &replaced);
+                diesel::insert_into(app_state_keys::table)
+                    .values((
+                        app_state_keys::key_id.eq(&key_id),
+                        app_state_keys::key_data.eq(&data),
+                        app_state_keys::device_id.eq(device_id),
+                    ))
+                    .on_conflict((app_state_keys::key_id, app_state_keys::device_id))
+                    .do_update()
+                    .set(app_state_keys::key_data.eq(&data))
+                    .execute(conn)?;
+                Ok(())
+            })
+            .map_err(database_error)
         })
         .await
     }
@@ -4806,8 +4819,21 @@ impl AppSyncStore for SqliteStore {
         &self,
         key_id: &wacore::types::byte_roles::AppStateKeyId,
     ) -> Result<Option<AppStateSyncKey>> {
-        self.get_app_state_sync_key_for_device(key_id.as_slice(), self.device_id)
-            .await
+        Ok(self
+            .get_app_state_sync_key_for_device(key_id.as_slice(), self.device_id)
+            .await?
+            .map(|(key, _)| key))
+    }
+
+    async fn get_replaced_sync_keys(
+        &self,
+        key_id: &wacore::types::byte_roles::AppStateKeyId,
+    ) -> Result<Vec<AppStateSyncKey>> {
+        Ok(self
+            .get_app_state_sync_key_for_device(key_id.as_slice(), self.device_id)
+            .await?
+            .map(|(_, replaced)| replaced)
+            .unwrap_or_default())
     }
 
     async fn set_sync_key(
@@ -12276,7 +12302,7 @@ mod tests {
             )
             .await
             .expect("overwrite key");
-        let healed_key = store
+        let (healed_key, _) = store
             .get_app_state_sync_key_for_device(&key_id, device_id)
             .await
             .expect("get key")

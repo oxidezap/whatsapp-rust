@@ -29,6 +29,9 @@ message AppStateSyncKeyWire {
   bytes key_data = 1;
   bytes fingerprint = 2;
   int64 timestamp = 3;
+  // Different keys this one replaced under the same id, most recently
+  // replaced first. Only the outermost message carries them.
+  repeated AppStateSyncKeyWire replaced = 4;
 }
 
 message HashStateWire {
