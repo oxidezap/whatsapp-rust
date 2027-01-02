@@ -109,7 +109,7 @@
     "src/store/persistence_manager.rs": 4667,
     "src/store/signal_adapter.rs": 1795,
     "src/test_utils.rs": 1870,
-    "src/upload.rs": 1964,
+    "src/upload.rs": 1973,
     "src/usync.rs": 22038,
     "src/usync/device_list_flights_tests.rs": 2199,
     "src/usync/device_list_flights_tests/refusals.rs": 1279,

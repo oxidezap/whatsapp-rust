@@ -466,10 +466,11 @@ struct RawUploadResponse {
 }
 
 impl RawUploadResponse {
-    /// An empty location is as useless as a missing one.
+    /// An empty path is as useless as a missing one. An empty `url` is fine:
+    /// the file is fetched by its path.
     fn parse(body: &[u8]) -> serde_json::Result<Self> {
         let raw: Self = serde_json::from_slice(body)?;
-        if raw.url.is_empty() || raw.direct_path.is_empty() {
+        if raw.direct_path.is_empty() {
             return Err(serde::de::Error::custom("upload answer without a location"));
         }
         Ok(raw)
@@ -932,7 +933,6 @@ mod tests {
                 200,
                 br#"{"url":"https://cdn1.example.com/file","direct_path":""}"#,
             ),
-            (200, br#"{"url":"","direct_path":"/lost"}"#),
             (302, b""),
         ] {
             let (result, hosts_tried) = upload_with_answers(
@@ -944,6 +944,15 @@ mod tests {
             assert_eq!(response.direct_path, "/sent");
             assert_eq!(hosts_tried, 2);
         }
+    }
+
+    #[tokio::test]
+    async fn an_upload_answer_needs_only_its_path() {
+        let unused = || ok_json("https://cdn2.example.com/file", "/second");
+        let (result, hosts_tried) = upload_with_answers(ok_json("", "/first"), unused()).await;
+        let response = result.expect("the first host stored the file");
+        assert_eq!(response.direct_path, "/first");
+        assert_eq!(hosts_tried, 1);
     }
 
     /// Once no host is left, the caller still learns what the last one did.
