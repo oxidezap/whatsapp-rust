@@ -281,11 +281,11 @@ macro_rules! forward_domains {
                 fn has_same_base_key<'s, 'a, 'b, 'c>(this: &'s Self, address: &'a str, message_id: &'b str, current_base_key: &'c [u8]) -> Result<bool>;
                 fn delete_base_key<'s, 'a, 'b>(this: &'s Self, address: &'a str, message_id: &'b str) -> Result<()>;
                 fn delete_expired_base_keys<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
-                fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<()>;
-                fn update_device_lists<'s>(this: &'s Self, records: Vec<DeviceListRecord>) -> Result<()>;
+                fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<DeviceRegistryDelta>;
+                fn update_device_lists<'s>(this: &'s Self, records: Vec<DeviceListRecord>) -> Result<DeviceRegistryDelta>;
                 fn get_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<DeviceListRecord>>;
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
-                fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<()>;
+                fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<DeviceRegistryDelta>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
                 fn put_group_metadata<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, blob: &'b [u8]) -> Result<()>;
                 fn delete_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;

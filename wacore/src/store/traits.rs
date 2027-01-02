@@ -13,6 +13,9 @@ use crate::types::byte_roles::{
 
 use crate::appstate::hash::HashState;
 use crate::store::error::Result;
+pub use crate::store::device_registry_changes::{
+    DeviceRegistryChange, DeviceRegistryDelta, device_registry_batch,
+};
 pub use crate::store::lid_pn_changes::{LidPnDelta, LidPnMappingEntry, LidPnMappingSnapshot};
 use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
@@ -718,7 +721,7 @@ mod msg_secret_entry_tests {
 /// compact fields directly would stamp a second set of `Box<[T]>` and
 /// `Option<Box<str>>` codecs into every crate that persists a record, for a
 /// blob that is byte-for-byte the same either way.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "DeviceListRecordDe", into = "DeviceListRecordDe")]
 pub struct DeviceListRecord {
     /// The user part of the JID (phone number or LID)
@@ -1573,17 +1576,22 @@ pub trait ProtocolStore: Send + Sync {
     // --- Device Registry ---
 
     /// Update the device list for a user (called after usync responses).
-    async fn update_device_list(&self, record: DeviceListRecord) -> Result<()>;
+    async fn update_device_list(&self, record: DeviceListRecord) -> Result<DeviceRegistryDelta>;
 
     /// Batched variant of `update_device_list`. Backends should override with
     /// a single transaction; the default loops for correctness. Important on
     /// usync of large groups, where the per-row commit + spawn_blocking
     /// overhead dominates wall-clock time when called once per participant.
-    async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
-        for record in records {
-            self.update_device_list(record).await?;
+    async fn update_device_lists(
+        &self,
+        records: Vec<DeviceListRecord>,
+    ) -> Result<DeviceRegistryDelta> {
+        let updates = std::iter::repeat_n(DeviceAccountTypeUpdate::Preserve, records.len());
+        let mut changes = Vec::new();
+        for (record, _) in device_registry_batch(records, updates) {
+            changes.extend(self.update_device_list(record).await?.into_changes());
         }
-        Ok(())
+        Ok(changes.into())
     }
 
     /// Get all known devices for a user.
@@ -1680,7 +1688,7 @@ pub trait ProtocolStore: Send + Sync {
         &self,
         record: DeviceListRecord,
         _update: DeviceAccountTypeUpdate,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         self.update_device_list(record).await
     }
 
@@ -1697,7 +1705,7 @@ pub trait ProtocolStore: Send + Sync {
         &self,
         records: Vec<DeviceListRecord>,
         updates: Vec<DeviceAccountTypeUpdate>,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         if records.len() != updates.len() {
             return Err(crate::store::error::StoreError::Validation(format!(
                 "device list and account type counts differ (records: {}, updates: {})",
@@ -1710,7 +1718,7 @@ pub trait ProtocolStore: Send + Sync {
 
     /// Delete a device list record, forcing a network re-fetch on next query.
     /// Implementations that store account types clear the type with the row.
-    async fn delete_devices(&self, user: &str) -> Result<()>;
+    async fn delete_devices(&self, user: &str) -> Result<DeviceRegistryDelta>;
 
     // --- Group Metadata Cache (WA Web participant-phash re-query skip) ---
 
@@ -2348,6 +2356,33 @@ pub trait DeviceStore: Send + Sync {
     async fn initialize_mobile_device(&self, _device: &crate::store::Device) -> Result<()> {
         Err(crate::store::error::StoreError::InvalidConfig(
             "atomic mobile initialization is unsupported by this backend".into(),
+        ))
+    }
+
+    /// Store the status audience and return its committed change.
+    ///
+    /// The default loads and saves the whole device row. Backends with
+    /// field-level writes should override it to compare and update in one step.
+    async fn put_status_privacy(
+        &self,
+        action: Arc<waproto::whatsapp::sync_action_value::StatusPrivacyAction>,
+    ) -> Result<Option<crate::types::events::StatusPrivacyChanged>> {
+        crate::store::device::status_privacy_serde::validate_write(&action)?;
+        let mut device = self.load().await?.ok_or_else(|| {
+            crate::store::error::StoreError::InvalidConfig("device is not initialized".into())
+        })?;
+        if device.status_privacy.as_deref() == Some(action.as_ref()) {
+            return Ok(None);
+        }
+        super::commands::apply_command_to_device(
+            &mut device,
+            super::commands::DeviceCommand::SetStatusPrivacy(Arc::clone(&action)),
+        );
+        self.save(&device).await?;
+        Ok(Some(
+            crate::types::events::StatusPrivacyChanged::builder()
+                .action(action)
+                .build(),
         ))
     }
 

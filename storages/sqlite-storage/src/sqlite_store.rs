@@ -27,6 +27,7 @@ use wacore_binary::Jid;
 use waproto::protobuf::Enumeration;
 use waproto::whatsapp::ADVEncryptionType;
 
+mod device_registry_write;
 mod lid_pn_lookup;
 use lid_pn_lookup::put_lid_mappings_tx;
 use lid_pn_lookup::{LidPnLookupDirection, LidPnMappingLookup, read_lid_pn_mapping};
@@ -434,17 +435,6 @@ fn device_row_exists(conn: &mut SqliteConnection, device_id: i32) -> Result<bool
         .get_result(conn)
         .map_err(database_error)?;
     Ok(count > 0)
-}
-
-/// The Preserve-shape registry UPSERT on an open connection. Shared by
-/// the plain single-row write and the typed writer's Preserve branch
-/// so the statement and binds live in exactly one place. Synchronous by
-/// design: it runs inside write closures and adds no async frame.
-fn execute_preserve_registry_upsert(
-    conn: &mut SqliteConnection,
-    query: crate::upsert_queries::UpsertDeviceRegistryPreserve<'_>,
-) -> QueryResult<()> {
-    query.execute(conn).map(|_| ())
 }
 
 /// `last_insert_rowid()` on the connection that just inserted, which is why the
@@ -1633,160 +1623,6 @@ impl SqliteStore {
                         .and_then(ADVEncryptionType::from_i32)
                 })
                 .collect())
-        })
-        .await
-    }
-
-    /// Shared batch writer for plain and typed device list updates.
-    /// The plain path passes a lazy repeat of Preserve, so it allocates
-    /// no metadata vector and keeps the original single transaction.
-    async fn update_device_list_rows(
-        &self,
-        records: Vec<DeviceListRecord>,
-        updates: impl ExactSizeIterator<Item = DeviceAccountTypeUpdate>,
-        label: &'static str,
-    ) -> Result<()> {
-        let updates_count = updates.len();
-        if records.len() != updates_count {
-            return Err(StoreError::Validation(format!(
-                "device list and account type counts differ (records: {}, updates: {})",
-                records.len(),
-                updates_count
-            )));
-        }
-        if records.is_empty() {
-            return Ok(());
-        }
-        let device_id = self.device_id;
-        let now = self.wall_time_i32()?;
-
-        struct PreparedRow {
-            user: String,
-            devices_json: String,
-            timestamp: i64,
-            phash: Option<String>,
-            raw_id: Option<i32>,
-            // Outer `None` is the preserve shape. `Some(None)` is
-            // a typed clear, `Some(Some(value))` a typed store.
-            typed_account_type: Option<Option<i32>>,
-        }
-
-        let prepared: Vec<PreparedRow> = records
-            .into_iter()
-            .zip(updates)
-            .map(|(record, update)| {
-                let devices_json = serde_json::to_string(&*record.devices)
-                    .map_err(|e| StoreError::Serialization(Box::new(e)))?;
-                let typed_account_type = match update {
-                    DeviceAccountTypeUpdate::Store(value) => Some(Some(value.to_i32())),
-                    DeviceAccountTypeUpdate::Preserve => None,
-                    DeviceAccountTypeUpdate::Clear => Some(None),
-                };
-                Ok(PreparedRow {
-                    user: record.user.to_string(),
-                    devices_json,
-                    timestamp: record.timestamp,
-                    phash: record.phash.map(String::from),
-                    raw_id: record.raw_id.map(|value| value as i32),
-                    typed_account_type,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let prepared = Arc::new(prepared);
-
-        self.with_retry(label, move || {
-            let prepared = Arc::clone(&prepared);
-            Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction::<_, DieselError, _>(|conn| {
-                    // One pass in caller order, so a Clear and a Store
-                    // for the same key in one batch land in sequence
-                    // exactly as the in-memory backend applies them.
-                    for row in prepared.iter() {
-                        match row.typed_account_type {
-                            None => {
-                                execute_preserve_registry_upsert(
-                                    conn,
-                                    crate::upsert_queries::UpsertDeviceRegistryPreserve {
-                                        user_id: &row.user,
-                                        devices_json: &row.devices_json,
-                                        timestamp: row.timestamp,
-                                        phash: row.phash.as_deref(),
-                                        device_id,
-                                        updated_at: now,
-                                        raw_id: row.raw_id,
-                                    },
-                                )?;
-                            }
-                            Some(adv_account_type) => {
-                                crate::upsert_queries::UpsertDeviceRegistryTyped {
-                                    user_id: &row.user,
-                                    devices_json: &row.devices_json,
-                                    timestamp: row.timestamp,
-                                    phash: row.phash.as_deref(),
-                                    device_id,
-                                    updated_at: now,
-                                    raw_id: row.raw_id,
-                                    adv_account_type,
-                                }
-                                .execute(conn)?;
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-            })
-        })
-        .await
-    }
-
-    async fn update_device_list_inner(
-        &self,
-        record: DeviceListRecord,
-        update: DeviceAccountTypeUpdate,
-    ) -> Result<()> {
-        let device_id = self.device_id;
-        let devices_json = serde_json::to_string(&*record.devices)
-            .map_err(|e| StoreError::Serialization(Box::new(e)))?;
-        let now = self.wall_time_i32()?;
-        let typed_account_type = match update {
-            DeviceAccountTypeUpdate::Store(value) => Some(Some(value.to_i32())),
-            DeviceAccountTypeUpdate::Preserve => None,
-            DeviceAccountTypeUpdate::Clear => Some(None),
-        };
-        self.write_blocking(move |conn| {
-            let raw_id_i32 = record.raw_id.map(|r| r as i32);
-            match typed_account_type {
-                None => {
-                    execute_preserve_registry_upsert(
-                        conn,
-                        crate::upsert_queries::UpsertDeviceRegistryPreserve {
-                            user_id: record.user.as_ref(),
-                            devices_json: &devices_json,
-                            timestamp: record.timestamp,
-                            phash: record.phash.as_deref(),
-                            device_id,
-                            updated_at: now,
-                            raw_id: raw_id_i32,
-                        },
-                    )
-                    .map_err(database_error)?;
-                }
-                Some(adv_account_type) => {
-                    crate::upsert_queries::UpsertDeviceRegistryTyped {
-                        user_id: record.user.as_ref(),
-                        devices_json: &devices_json,
-                        timestamp: record.timestamp,
-                        phash: record.phash.as_deref(),
-                        device_id,
-                        updated_at: now,
-                        raw_id: raw_id_i32,
-                        adv_account_type,
-                    }
-                    .execute(conn)
-                    .map_err(database_error)?;
-                }
-            }
-            Ok(())
         })
         .await
     }
@@ -5577,43 +5413,23 @@ impl ProtocolStore for SqliteStore {
         true
     }
 
-    async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
-        // Direct Preserve write, mirroring the pre-typing single-row
-        // path: routing through the typed inner layer would grow the
-        // boxed future by a record-sized frame per call.
-        let device_id = self.device_id;
-        let devices_json = serde_json::to_string(&*record.devices)
-            .map_err(|e| StoreError::Serialization(Box::new(e)))?;
-        let now = self.wall_time_i32()?;
-        self.write_blocking(move |conn| {
-            let raw_id_i32 = record.raw_id.map(|r| r as i32);
-            execute_preserve_registry_upsert(
-                conn,
-                crate::upsert_queries::UpsertDeviceRegistryPreserve {
-                    user_id: record.user.as_ref(),
-                    devices_json: &devices_json,
-                    timestamp: record.timestamp,
-                    phash: record.phash.as_deref(),
-                    device_id,
-                    updated_at: now,
-                    raw_id: raw_id_i32,
-                },
-            )
-            .map_err(database_error)?;
-            Ok(())
-        })
-        .await
+    async fn update_device_list(&self, record: DeviceListRecord) -> Result<DeviceRegistryDelta> {
+        self.update_device_list_inner(record, DeviceAccountTypeUpdate::Preserve)
+            .await
     }
 
     async fn update_device_list_with_account_type(
         &self,
         record: DeviceListRecord,
         update: DeviceAccountTypeUpdate,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         self.update_device_list_inner(record, update).await
     }
 
-    async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
+    async fn update_device_lists(
+        &self,
+        records: Vec<DeviceListRecord>,
+    ) -> Result<DeviceRegistryDelta> {
         let updates = std::iter::repeat_n(DeviceAccountTypeUpdate::Preserve, records.len());
         self.update_device_list_rows(records, updates, "update_device_lists")
             .await
@@ -5623,7 +5439,7 @@ impl ProtocolStore for SqliteStore {
         &self,
         records: Vec<DeviceListRecord>,
         updates: Vec<DeviceAccountTypeUpdate>,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         self.update_device_list_rows(
             records,
             updates.into_iter(),
@@ -5701,18 +5517,22 @@ impl ProtocolStore for SqliteStore {
             .await
     }
 
-    async fn delete_devices(&self, user: &str) -> Result<()> {
+    async fn delete_devices(&self, user: &str) -> Result<DeviceRegistryDelta> {
         let device_id = self.device_id;
-        let user = user.to_string();
+        let user = Arc::<str>::from(user);
         self.write_blocking(move |conn| {
-            diesel::delete(
+            let removed = diesel::delete(
                 device_registry::table
-                    .filter(device_registry::user_id.eq(&user))
+                    .filter(device_registry::user_id.eq(user.as_ref()))
                     .filter(device_registry::device_id.eq(device_id)),
             )
             .execute(conn)
             .map_err(database_error)?;
-            Ok(())
+            Ok(if removed == 0 {
+                DeviceRegistryDelta::default()
+            } else {
+                vec![DeviceRegistryChange::Invalidated { user }].into()
+            })
         })
         .await
     }
@@ -6934,6 +6754,31 @@ impl DeviceStore for SqliteStore {
         SqliteStore::save_device_data_for_device(self, self.device_id, device).await
     }
 
+    async fn put_status_privacy(
+        &self,
+        action: Arc<waproto::whatsapp::sync_action_value::StatusPrivacyAction>,
+    ) -> Result<Option<wacore::types::events::StatusPrivacyChanged>> {
+        wacore::store::device::status_privacy_serde::validate_write(&action)?;
+        let bytes = wacore::store::device::status_privacy_serde::to_bytes(&action);
+        let device_id = self.device_id;
+        self.write_blocking(move |conn| {
+            use diesel::sql_types::{Binary, Integer};
+            let changed = diesel::sql_query(
+                "UPDATE device SET status_privacy = ?1 WHERE id = ?2 AND status_privacy IS NOT ?1",
+            )
+            .bind::<Binary, _>(bytes)
+            .bind::<Integer, _>(device_id)
+            .execute(conn)
+            .map_err(database_error)?;
+            Ok((changed != 0).then(|| {
+                wacore::types::events::StatusPrivacyChanged::builder()
+                    .action(action)
+                    .build()
+            }))
+        })
+        .await
+    }
+
     async fn load(&self) -> Result<Option<CoreDevice>> {
         SqliteStore::load_device_data_for_device(self, self.device_id).await
     }
@@ -7285,7 +7130,7 @@ mod tests {
 
     const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
-    async fn create_test_store() -> SqliteStore {
+    pub(super) async fn create_test_store() -> SqliteStore {
         use portable_atomic::AtomicU64;
         use std::sync::atomic::Ordering;
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -7866,126 +7711,6 @@ mod tests {
         assert_eq!(sibling_mapping.created_at, initial.created_at);
         assert_eq!(sibling_mapping.updated_at, initial.updated_at);
         assert_eq!(sibling_mapping.learning_source, initial.learning_source);
-    }
-
-    fn lid_pn_fixture(lid: &str, phone: &str, rank: i64) -> LidPnMappingEntry {
-        LidPnMappingEntry {
-            lid: lid.into(),
-            phone_number: phone.into(),
-            created_at: rank,
-            updated_at: rank,
-            learning_source: "usync".into(),
-        }
-    }
-
-    #[tokio::test]
-    async fn lid_pn_write_delta_matches_in_memory_on_each_takeover_and_regain() {
-        use wacore::store::InMemoryBackend;
-        use wacore::types::events::{LidPnMappingChangeKind, LidPnPhoneOwnership};
-
-        let sqlite = create_test_store().await;
-        sqlite.create().await.unwrap();
-        let memory = InMemoryBackend::new();
-        let first = lid_pn_fixture("1001", "12025550101", 1);
-        let second = lid_pn_fixture("1002", "12025550101", 1);
-        let moved = lid_pn_fixture("1002", "12025550102", 2);
-        let third = lid_pn_fixture("1003", "12025550103", 1);
-
-        let seed = [second.clone(), first.clone()];
-        let changes = sqlite.put_lid_mappings(&seed).await.unwrap();
-        assert_eq!(changes, memory.put_lid_mappings(&seed).await.unwrap());
-        assert!(changes.changes()[0].is_phone_owner());
-        assert!(matches!(
-            &changes.changes()[1].kind,
-            LidPnMappingChangeKind::Learned {
-                ownership: LidPnPhoneOwnership::Historical { current_owner_lid },
-                ..
-            } if current_owner_lid == &Jid::lid(&*second.lid)
-        ));
-
-        for expected_changes in [3, 2] {
-            let batch = [second.clone(), third.clone(), moved.clone()];
-            let changes = sqlite.put_lid_mappings(&batch).await.unwrap();
-            assert_eq!(changes, memory.put_lid_mappings(&batch).await.unwrap());
-            assert_eq!(changes.changes().len(), expected_changes);
-            let changed = &changes.changes()[changes.changes().len() - 2];
-            assert_eq!(changed.lid, Jid::lid(&*moved.lid));
-            assert_eq!(
-                changed.previous_phone(),
-                Some(&Jid::pn(&*first.phone_number))
-            );
-            assert!(matches!(
-                &changes.changes().last().unwrap().kind,
-                LidPnMappingChangeKind::Regained { previous_lid }
-                    if previous_lid == &Jid::lid(&*second.lid)
-            ));
-
-            let replay = [third.clone(), second.clone(), moved.clone()];
-            assert!(sqlite.put_lid_mappings(&replay).await.unwrap().is_empty());
-            assert!(memory.put_lid_mappings(&replay).await.unwrap().is_empty());
-
-            let changes = sqlite.put_lid_mapping(&second).await.unwrap();
-            assert_eq!(changes, memory.put_lid_mapping(&second).await.unwrap());
-            assert_eq!(changes.changes().len(), 1);
-            assert_eq!(
-                changes.changes()[0].previous_lid(),
-                Some(&Jid::lid(&*first.lid))
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn lid_pn_write_delta_uses_one_statement_per_distinct_lid_and_rolls_back() {
-        use diesel::connection::{InstrumentationEvent, SimpleConnection};
-        use std::sync::Mutex;
-
-        let store = create_test_store().await;
-        store.create().await.unwrap();
-        let first = lid_pn_fixture("1001", "12025550101", 1);
-        let second = lid_pn_fixture("1002", "12025550101", 2);
-        let statements = Arc::new(Mutex::new(Vec::new()));
-        {
-            let mut conn = store.pool.get().unwrap();
-            conn.batch_execute(
-                "CREATE TRIGGER test_lid_pn_fail BEFORE INSERT ON lid_pn_mapping
-                  WHEN NEW.lid = '1002' BEGIN SELECT RAISE(ABORT, 'test'); END",
-            )
-            .unwrap();
-            let observed = statements.clone();
-            conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
-                if let InstrumentationEvent::StartQuery { query, .. } = event {
-                    observed.lock().unwrap().push(query.to_string());
-                }
-            });
-        }
-        let batch = [first.clone(), first.clone(), second.clone()];
-        assert!(store.put_lid_mappings(&batch).await.is_err());
-        assert!(store.get_all_lid_mappings().await.unwrap().is_empty());
-        {
-            let mut conn = store.pool.get().unwrap();
-            conn.batch_execute(
-                "DROP TRIGGER test_lid_pn_fail;
-                 CREATE TRIGGER test_lid_pn_no_rewrite BEFORE UPDATE ON lid_pn_mapping
-                  BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END",
-            )
-            .unwrap();
-        }
-        for expected_changes in [2, 0] {
-            statements.lock().unwrap().clear();
-            let delta = store.put_lid_mappings(&batch).await.unwrap();
-            assert_eq!(delta.changes().len(), expected_changes);
-            let statements = statements.lock().unwrap();
-            let data_statements: Vec<_> = statements
-                .iter()
-                .filter(|sql| sql.contains("lid_pn_mapping"))
-                .collect();
-            assert_eq!(data_statements.len(), 2, "{statements:?}");
-            assert!(
-                data_statements
-                    .iter()
-                    .all(|sql| sql.starts_with("WITH incoming"))
-            );
-        }
     }
 
     /// Hosted recovery must never enumerate another account in the same database.
@@ -12075,7 +11800,10 @@ mod tests {
             proto_.modes = vec![waproto::protobuf::EnumValue::Unknown(100)];
             proto_
         };
-        apply_command_to_device(&mut device, DeviceCommand::SetStatusPrivacy(action.clone()));
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetStatusPrivacy(Arc::new(action.clone())),
+        );
         store
             .save_device_data_for_device(91, &device)
             .await

@@ -232,6 +232,19 @@ impl DeviceStore for ProbeBackend {
         }
         result
     }
+    async fn put_status_privacy(
+        &self,
+        action: Arc<waproto::whatsapp::sync_action_value::StatusPrivacyAction>,
+    ) -> Result<Option<wacore::types::events::StatusPrivacyChanged>> {
+        self.before_call("put_status_privacy").await;
+        if self.fail_save || self.should_fail_before("put_status_privacy") {
+            return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                "synthetic status privacy failure",
+            )));
+        }
+        self.backend.put_status_privacy(action).await
+    }
+
     async fn initialize_mobile_device(&self, device: &wacore::store::Device) -> Result<()> {
         self.backend.initialize_mobile_device(device).await
     }

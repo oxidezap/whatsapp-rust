@@ -62,6 +62,16 @@ pub mod status_privacy_serde {
         MissingMode,
     }
 
+    #[doc(hidden)]
+    pub fn validate_write(action: &StatusPrivacyAction) -> crate::store::error::Result<()> {
+        if action.mode.is_none() {
+            return Err(crate::store::error::StoreError::Validation(
+                DecodeError::MissingMode.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn to_bytes(action: &StatusPrivacyAction) -> Vec<u8> {
         waproto::codec::status_privacy_action_to_vec(action)
     }

@@ -2016,6 +2016,17 @@ impl Client {
         self.update_device_list_guarded(record, &guard).await
     }
 
+    fn dispatch_device_registry_delta(&self, delta: wacore::store::traits::DeviceRegistryDelta) {
+        use wacore::types::events::{DeviceRegistryChanged, Event};
+
+        let changes = delta.into_changes();
+        if !changes.is_empty() {
+            self.core.event_bus.dispatch(Event::DeviceRegistryChanged(
+                DeviceRegistryChanged::builder().changes(changes).build(),
+            ));
+        }
+    }
+
     /// Evict every lookup alias of a row whose cache write failed.
     /// `skip_original` is set when the canonical flip cleanup already
     /// evicted the original key physically, so it is not deleted twice.
@@ -2291,7 +2302,7 @@ impl Client {
                     .await
             }
         };
-        write_result?;
+        self.dispatch_device_registry_delta(write_result?);
 
         if *canonical_key != *original_user {
             if cache_published {
@@ -2304,7 +2315,10 @@ impl Client {
                     .invalidate(guard, original_user)
                     .await;
             }
-            let delete_result = backend.delete_devices(original_user).await;
+            let delete_result = backend
+                .delete_devices(original_user)
+                .await
+                .map(|delta| self.dispatch_device_registry_delta(delta));
             if cache_published {
                 self.device_registry_cache
                     .invalidate(guard, original_user)
@@ -2602,11 +2616,14 @@ impl Client {
             }
             _ => backend.update_device_lists(prepared).await,
         };
-        if let Err(error) = write_result {
-            let all_positions: Vec<usize> = (0..lookups.len()).collect();
-            self.reconcile_failed_cache_positions(&lookups, &all_positions, guard)
-                .await;
-            return Err(error);
+        match write_result {
+            Ok(delta) => self.dispatch_device_registry_delta(delta),
+            Err(error) => {
+                let all_positions: Vec<usize> = (0..lookups.len()).collect();
+                self.reconcile_failed_cache_positions(&lookups, &all_positions, guard)
+                    .await;
+                return Err(error);
+            }
         }
 
         // Canonical-flip cleanup is rare and per-row; keep the original
@@ -2627,7 +2644,11 @@ impl Client {
             }) {
                 continue;
             }
-            if let Err(e) = backend.delete_devices(original_user).await {
+            if let Err(e) = backend
+                .delete_devices(original_user)
+                .await
+                .map(|delta| self.dispatch_device_registry_delta(delta))
+            {
                 warn!(
                     "Failed to delete stale device row under {} after canonical flip: {e}",
                     wacore_binary::jid::ObservedJid::from(&original_user)
@@ -2777,7 +2798,10 @@ impl Client {
             // Also delete from DB so get_devices_from_registry doesn't
             // fall back to stale persisted data — forces a network re-fetch
             let deleted = match self.persistence_manager.backend().delete_devices(key).await {
-                Ok(()) => true,
+                Ok(delta) => {
+                    self.dispatch_device_registry_delta(delta);
+                    true
+                }
                 Err(e) => {
                     warn!(
                         "Failed to delete device registry from DB for {}",
@@ -3167,7 +3191,8 @@ impl Client {
             {
                 let backend = self.persistence_manager.backend();
                 match backend.delete_devices(key).await {
-                    Ok(()) => {
+                    Ok(delta) => {
+                        self.dispatch_device_registry_delta(delta);
                         self.device_registry_cache.invalidate(&guard, key).await;
                         return true;
                     }
@@ -3355,7 +3380,8 @@ impl Client {
             && key.as_ref() != resolved.original_user.as_ref()
         {
             match backend.delete_devices(key).await {
-                Ok(()) => {
+                Ok(delta) => {
+                    self.dispatch_device_registry_delta(delta);
                     self.device_topology.record_registry(&guard, [key.as_ref()]);
                 }
                 Err(error) => {
@@ -5455,6 +5481,8 @@ impl Client {
                             .await
                     }
                 };
+                let write_result =
+                    write_result.map(|delta| self.dispatch_device_registry_delta(delta));
                 if write_result.is_err() || !self.cold_lid_scope_valid(scope) {
                     if let Err(e) = &write_result {
                         warn!("Failed to migrate device registry to LID: {}", e);
@@ -5495,7 +5523,11 @@ impl Client {
                             }),
                         );
                     }
-                    let delete_failed = if let Err(e) = backend.delete_devices(pn).await {
+                    let delete_failed = if let Err(e) = backend
+                        .delete_devices(pn)
+                        .await
+                        .map(|delta| self.dispatch_device_registry_delta(delta))
+                    {
                         warn!("Failed to delete PN-keyed device row during LID migration: {e}");
                         true
                     } else {
@@ -5539,7 +5571,11 @@ impl Client {
                 if !self.cold_lid_scope_valid(scope) {
                     return (false, None);
                 }
-                let delete_failed = if let Err(e) = backend.delete_devices(pn).await {
+                let delete_failed = if let Err(e) = backend
+                    .delete_devices(pn)
+                    .await
+                    .map(|delta| self.dispatch_device_registry_delta(delta))
+                {
                     warn!("Failed to delete PN-keyed device row during LID migration: {e}");
                     true
                 } else {

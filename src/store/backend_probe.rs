@@ -343,12 +343,12 @@ macro_rules! forward_domains {
                 fn has_same_base_key<'s, 'a, 'b, 'c>(this: &'s Self, address: &'a str, message_id: &'b str, current_base_key: &'c [u8]) -> Result<bool>;
                 fn delete_base_key<'s, 'a, 'b>(this: &'s Self, address: &'a str, message_id: &'b str) -> Result<()>;
                 fn delete_expired_base_keys<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
-                fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<()>;
+                fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<DeviceRegistryDelta>;
                 fn get_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<DeviceListRecord>>;
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
                 fn get_device_account_type<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<waproto::whatsapp::ADVEncryptionType>>;
                 fn get_device_account_types<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<Option<waproto::whatsapp::ADVEncryptionType>>>;
-                fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<()>;
+                fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<DeviceRegistryDelta>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
                 fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b GroupRetirementToken) -> Result<()>;
                 fn group_retirement_intent<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<GroupRetirementToken>>;
@@ -446,7 +446,7 @@ macro_rules! forward_domains {
             fn delete_devices<'s, 'a, 'async_trait>(
                 &'s self,
                 user: &'a str,
-            ) -> BoxFuture<'async_trait, Result<()>>
+            ) -> BoxFuture<'async_trait, Result<DeviceRegistryDelta>>
             where
                 's: 'async_trait,
                 'a: 'async_trait,
@@ -480,7 +480,7 @@ macro_rules! forward_domains {
             fn update_device_lists<'s, 'async_trait>(
                 &'s self,
                 records: Vec<DeviceListRecord>,
-            ) -> BoxFuture<'async_trait, Result<()>>
+            ) -> BoxFuture<'async_trait, Result<DeviceRegistryDelta>>
             where
                 's: 'async_trait,
                 Self: 'async_trait,
@@ -506,7 +506,8 @@ macro_rules! forward_domains {
                         )));
                     }
                     let result = if let Some(after) = after {
-                        let mut result = Ok(());
+                        let mut result = Ok(DeviceRegistryDelta::default());
+                        let mut changes = Vec::new();
                         for (index, record) in records.into_iter().enumerate() {
                             if index == after {
                                 result = Err(wacore::store::error::StoreError::Io(
@@ -514,12 +515,15 @@ macro_rules! forward_domains {
                                 ));
                                 break;
                             }
-                            if let Err(error) = self.backend.update_device_list(record).await {
-                                result = Err(error);
-                                break;
+                            match self.backend.update_device_list(record).await {
+                                Ok(delta) => changes.extend(delta.into_changes()),
+                                Err(error) => {
+                                    result = Err(error);
+                                    break;
+                                }
                             }
                         }
-                        result
+                        result.map(|_| changes.into())
                     } else {
                         self.backend.update_device_lists(records).await
                     };
@@ -539,7 +543,7 @@ macro_rules! forward_domains {
                 &'s self,
                 records: Vec<DeviceListRecord>,
                 updates: Vec<DeviceAccountTypeUpdate>,
-            ) -> BoxFuture<'async_trait, Result<()>>
+            ) -> BoxFuture<'async_trait, Result<DeviceRegistryDelta>>
             where
                 's: 'async_trait,
                 Self: 'async_trait,
@@ -570,7 +574,8 @@ macro_rules! forward_domains {
                         .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
                         .or(self.fail_device_lists_after);
                     let result = if let Some(after) = after {
-                        let mut result = Ok(());
+                        let mut result = Ok(DeviceRegistryDelta::default());
+                        let mut changes = Vec::new();
                         for (index, (record, update)) in records.into_iter().zip(updates).enumerate() {
                             if index == after {
                                 result = Err(wacore::store::error::StoreError::Io(std::io::Error::other(
@@ -578,12 +583,15 @@ macro_rules! forward_domains {
                                 )));
                                 break;
                             }
-                            if let Err(error) = self.backend.update_device_list_with_account_type(record, update).await {
-                                result = Err(error);
-                                break;
+                            match self.backend.update_device_list_with_account_type(record, update).await {
+                                Ok(delta) => changes.extend(delta.into_changes()),
+                                Err(error) => {
+                                    result = Err(error);
+                                    break;
+                                }
                             }
                         }
-                        result
+                        result.map(|_| changes.into())
                     } else {
                         self.backend.update_device_lists_with_account_types(records, updates).await
                     };

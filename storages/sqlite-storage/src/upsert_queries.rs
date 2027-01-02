@@ -634,6 +634,10 @@ impl<'a> QueryId for UpsertDeviceRegistryTyped<'a> {
     const HAS_STATIC_QUERY_ID: bool = true;
 }
 
+impl Query for UpsertDeviceRegistryTyped<'_> {
+    type SqlType = Nullable<Integer>;
+}
+
 impl<Conn> RunQueryDsl<Conn> for UpsertDeviceRegistryTyped<'_> {}
 
 impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistryTyped<'a> {
@@ -665,7 +669,10 @@ impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistryTyped<'a> {
              \"phash\" = excluded.\"phash\", \
              \"updated_at\" = excluded.\"updated_at\", \
              \"raw_id\" = excluded.\"raw_id\", \
-             \"adv_account_type\" = excluded.\"adv_account_type\"",
+             \"adv_account_type\" = excluded.\"adv_account_type\" \
+             WHERE devices_json IS NOT excluded.devices_json OR timestamp IS NOT excluded.timestamp \
+                   OR phash IS NOT excluded.phash OR raw_id IS NOT excluded.raw_id \
+                   OR adv_account_type IS NOT excluded.adv_account_type RETURNING adv_account_type",
         );
         Ok(())
     }
@@ -699,6 +706,10 @@ impl<'a> QueryId for UpsertDeviceRegistryPreserve<'a> {
     const HAS_STATIC_QUERY_ID: bool = true;
 }
 
+impl Query for UpsertDeviceRegistryPreserve<'_> {
+    type SqlType = Nullable<Integer>;
+}
+
 impl<Conn> RunQueryDsl<Conn> for UpsertDeviceRegistryPreserve<'_> {}
 
 impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistryPreserve<'a> {
@@ -727,7 +738,10 @@ impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistryPreserve<'a> {
              \"timestamp\" = excluded.\"timestamp\", \
              \"phash\" = excluded.\"phash\", \
              \"updated_at\" = excluded.\"updated_at\", \
-             \"raw_id\" = excluded.\"raw_id\"",
+             \"raw_id\" = excluded.\"raw_id\" \
+             WHERE devices_json IS NOT excluded.devices_json OR timestamp IS NOT excluded.timestamp \
+                   OR phash IS NOT excluded.phash OR raw_id IS NOT excluded.raw_id \
+             RETURNING adv_account_type",
         );
         Ok(())
     }

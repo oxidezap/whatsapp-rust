@@ -13,11 +13,13 @@ use std::time::Duration;
 use wacore::appstate_sync::AppStateMutationPersistence;
 use wacore::runtime::{AbortHandle, Runtime, ShutdownSignal, wait_for_shutdown};
 
+type DeviceSaveResult = Result<Option<wacore::types::events::StatusPrivacyChanged>, StoreError>;
+
 #[cfg(not(target_arch = "wasm32"))]
-type PendingDeviceSave = wacore::runtime::BoxFuture<'static, Result<(), StoreError>>;
+type PendingDeviceSave = wacore::runtime::BoxFuture<'static, DeviceSaveResult>;
 #[cfg(target_arch = "wasm32")]
 type PendingDeviceSave =
-    send_wrapper::SendWrapper<wacore::runtime::BoxFuture<'static, Result<(), StoreError>>>;
+    send_wrapper::SendWrapper<wacore::runtime::BoxFuture<'static, DeviceSaveResult>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 type PendingSettingsSave = wacore::runtime::BoxFuture<'static, Result<(), StoreError>>;
@@ -39,7 +41,7 @@ fn pending_settings_save(
 }
 
 fn pending_device_save(
-    future: wacore::runtime::BoxFuture<'static, Result<(), StoreError>>,
+    future: wacore::runtime::BoxFuture<'static, DeviceSaveResult>,
 ) -> PendingDeviceSave {
     #[cfg(target_arch = "wasm32")]
     {
@@ -613,12 +615,17 @@ impl Drop for DeviceMutation<'_> {
         // waits for publication before consuming the dirty flag.
         self.manager
             .store_save_state(DeviceSaveState::Dirty, Ordering::Relaxed);
-        let snapshot = Arc::new(self.device.clone());
+        self.manager.publish_device_snapshot(&self.device);
+    }
+}
+
+impl PersistenceManager {
+    fn publish_device_snapshot(&self, device: &Device) {
+        let snapshot = Arc::new(device.clone());
         // Allocation and destruction stay outside this lock. Its only mutation
         // swaps prepared Arcs, so a modifier panic cannot poison publication.
         let previous = {
             let mut published = self
-                .manager
                 .device_snapshot
                 .write()
                 .expect("snapshot publication only swaps prepared Arcs");
@@ -640,14 +647,10 @@ impl Drop for DeviceMutation<'_> {
                     snapshot.lid.as_ref(),
                 )
             {
-                self.manager
-                    .account_revision
-                    .fetch_add(1, Ordering::Relaxed);
+                self.account_revision.fetch_add(1, Ordering::Relaxed);
             }
             if account_changed || published.pn != snapshot.pn || published.lid != snapshot.lid {
-                self.manager
-                    .group_sender_revision
-                    .fetch_add(1, Ordering::Release);
+                self.group_sender_revision.fetch_add(1, Ordering::Release);
             }
             // Retained companion cleanup is addressed by account and
             // survives corrections to the local device suffix.
@@ -655,9 +658,7 @@ impl Drop for DeviceMutation<'_> {
                 || !same_paired_address(published.pn.as_ref(), snapshot.pn.as_ref())
                 || !same_paired_address(published.lid.as_ref(), snapshot.lid.as_ref())
             {
-                self.manager
-                    .cleanup_pair_revision
-                    .fetch_add(1, Ordering::Release);
+                self.cleanup_pair_revision.fetch_add(1, Ordering::Release);
             }
             std::mem::replace(&mut *published, snapshot)
         };
@@ -665,7 +666,7 @@ impl Drop for DeviceMutation<'_> {
         // Broadcast, not a single permit: the background saver and any
         // registered identity watchers all wake on a publication, and the
         // saver's loop rechecks the dirty flag after every wake.
-        self.manager.save_notify.notify(usize::MAX);
+        self.save_notify.notify(usize::MAX);
     }
 }
 
@@ -677,8 +678,8 @@ struct DeviceSave {
 }
 
 impl DeviceSave {
-    async fn run(&self) -> Result<(), StoreError> {
-        self.backend.save(&self.snapshot.core).await
+    async fn run(&self) -> DeviceSaveResult {
+        self.backend.save(&self.snapshot.core).await.map(|()| None)
     }
 }
 
@@ -1266,20 +1267,20 @@ impl PersistenceManager {
         *pending = Some(pending_device_save(Box::pin(
             async move { save.run().await },
         )));
-        self.finish_device_save(&mut pending).await
+        self.finish_device_save(&mut pending).await.map(|_| ())
     }
 
     async fn finish_device_save(
         &self,
         pending: &mut Option<PendingDeviceSave>,
-    ) -> Result<(), StoreError> {
+    ) -> DeviceSaveResult {
         let Some(save) = pending.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         let result = save.await;
         *pending = None;
-        match result {
-            Ok(()) => {
+        match &result {
+            Ok(_) => {
                 // A mutation during the save re-marked dirty; only a
                 // still-in-flight state settles back to clean.
                 let _ = self.save_state.compare_exchange(
@@ -1408,13 +1409,14 @@ impl PersistenceManager {
 
 use super::commands::{DeviceCommand, apply_command_to_device, apply_command_to_device_at};
 
-// Exhaustive so a new command cannot silently acquire ownership-changing
-// behavior without choosing its serialization boundary.
-fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
+// Commands that must serialize with device saves hold the same ownership
+// fence as specialized field writes.
+fn command_needs_save_fence(command: &DeviceCommand) -> bool {
     match command {
         DeviceCommand::SetId(_)
         | DeviceCommand::SetLid(_)
         | DeviceCommand::SetAccount(_)
+        | DeviceCommand::SetStatusPrivacy(_)
         | DeviceCommand::SetMobileSessionBinding(_)
         | DeviceCommand::CompleteMobileRegistration { .. } => true,
         DeviceCommand::SetPushName(_)
@@ -1426,7 +1428,6 @@ fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
         | DeviceCommand::SetAdvSecretKey(_)
         | DeviceCommand::SetNctSalt(_)
         | DeviceCommand::SetNctSaltFromHistorySync(_)
-        | DeviceCommand::SetStatusPrivacy(_)
         | DeviceCommand::SetServerCertChain(_)
         | DeviceCommand::ClearServerCertChain
         | DeviceCommand::IncrementLoginCounter
@@ -2140,7 +2141,7 @@ impl PersistenceManager {
         ) {
             return Box::pin(self.process_mobile_command(command)).await;
         }
-        let _ownership = if command_changes_paired_identity(&command) {
+        let _ownership = if command_needs_save_fence(&command) {
             Some(self.pending_save.lock().await)
         } else {
             None
@@ -2169,7 +2170,7 @@ impl PersistenceManager {
         ) {
             return Box::pin(self.process_mobile_command(command)).await;
         }
-        let _ownership = if command_changes_paired_identity(&command) {
+        let _ownership = if command_needs_save_fence(&command) {
             Some(self.pending_save.lock().await)
         } else {
             None
@@ -2233,10 +2234,34 @@ impl PersistenceManager {
     pub(crate) async fn persist_status_privacy(
         &self,
         action: &waproto::whatsapp::sync_action_value::StatusPrivacyAction,
-    ) -> Result<(), StoreError> {
-        self.process_command(DeviceCommand::SetStatusPrivacy(action.clone()))
-            .await;
-        self.flush().await
+    ) -> DeviceSaveResult {
+        wacore::store::device::status_privacy_serde::validate_write(action)?;
+        let mut pending = self.pending_save.lock().await;
+        self.finish_device_save(&mut pending).await?;
+        let action = {
+            let mut device = self.device.write().await;
+            if self.device_save_state() == DeviceSaveState::Clean {
+                self.store_save_state(DeviceSaveState::SaveInFlight, Ordering::Release);
+            }
+            if let Some(saved) = &device.status_privacy
+                && saved.as_ref() == action
+            {
+                Arc::clone(saved)
+            } else {
+                let action = Arc::new(action.clone());
+                apply_command_to_device(
+                    &mut device,
+                    DeviceCommand::SetStatusPrivacy(Arc::clone(&action)),
+                );
+                self.publish_device_snapshot(&device);
+                action
+            }
+        };
+        let backend = self.backend_lease();
+        *pending = Some(pending_device_save(Box::pin(async move {
+            backend.put_status_privacy(action).await
+        })));
+        self.finish_device_save(&mut pending).await
     }
 
     async fn load_link_preview_settings(&mut self) -> Result<(), StoreError> {
@@ -2389,7 +2414,7 @@ impl AppStateMutationPersistence for PersistenceManager {
         &self,
         action: &waproto::whatsapp::sync_action_value::StatusPrivacyAction,
     ) -> Result<(), StoreError> {
-        self.persist_status_privacy(action).await
+        self.persist_status_privacy(action).await.map(|_| ())
     }
 
     async fn persist_link_previews_disabled(
@@ -2477,6 +2502,12 @@ mod tests {
     use crate::runtime_impl::TokioRuntime;
     use wacore::store::traits::DeviceStore;
     use wacore::time::Instant;
+
+    fn pending_snapshot_save(
+        future: wacore::runtime::BoxFuture<'static, Result<(), StoreError>>,
+    ) -> PendingDeviceSave {
+        pending_device_save(Box::pin(async move { future.await.map(|()| None) }))
+    }
 
     #[test]
     fn only_the_clean_state_can_skip_a_device_save() {
@@ -3046,7 +3077,7 @@ mod tests {
             .await;
         let resumed = Arc::new(AtomicBool::new(false));
         let flag = resumed.clone();
-        *pm.pending_save.lock().await = Some(pending_device_save(Box::pin(async move {
+        *pm.pending_save.lock().await = Some(pending_snapshot_save(Box::pin(async move {
             flag.store(true, Ordering::Release);
             Ok(())
         })));
@@ -3767,7 +3798,7 @@ mod tests {
         let saved = backend.clone();
         let (entered_tx, entered_rx) = async_channel::bounded(1);
         let (release_tx, release_rx) = async_channel::bounded(1);
-        *pm.pending_save.lock().await = Some(pending_device_save(Box::pin(async move {
+        *pm.pending_save.lock().await = Some(pending_snapshot_save(Box::pin(async move {
             entered_tx.send(()).await.unwrap();
             release_rx.recv().await.unwrap();
             saved.save(&snapshot.core).await
@@ -3799,7 +3830,7 @@ mod tests {
         let pm = PersistenceManager::new(backend.clone()).await.unwrap();
         pm.process_command(DeviceCommand::SetPushName("after".into()))
             .await;
-        *pm.pending_save.lock().await = Some(pending_device_save(Box::pin(async {
+        *pm.pending_save.lock().await = Some(pending_snapshot_save(Box::pin(async {
             Err(StoreError::Io(std::io::Error::other(
                 "injected save failure",
             )))
@@ -4356,7 +4387,7 @@ mod tests {
 
         let (entered_tx, entered_rx) = async_channel::bounded(1);
         let (release_tx, release_rx) = async_channel::bounded(1);
-        *pm.pending_save.lock().await = Some(pending_device_save(Box::pin(async move {
+        *pm.pending_save.lock().await = Some(pending_snapshot_save(Box::pin(async move {
             entered_tx.send(()).await.unwrap();
             release_rx.recv().await.unwrap();
             Err(StoreError::Io(std::io::Error::other(
@@ -4431,7 +4462,7 @@ mod tests {
 
         let (entered_tx, entered_rx) = async_channel::bounded(1);
         let (release_tx, release_rx) = async_channel::bounded(1);
-        *pm.pending_save.lock().await = Some(pending_device_save(Box::pin(async move {
+        *pm.pending_save.lock().await = Some(pending_snapshot_save(Box::pin(async move {
             entered_tx.send(()).await.unwrap();
             release_rx.recv().await.unwrap();
             Err(StoreError::Io(std::io::Error::other(

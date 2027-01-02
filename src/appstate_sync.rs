@@ -21,8 +21,8 @@ pub(crate) mod tests {
     use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
     use wacore::store::error::Result as StoreResult;
     use wacore::store::traits::{
-        AppStateSyncKey, AppSyncStore, DeviceListRecord, DeviceStore, LidPnDelta,
-        LidPnMappingEntry, MsgSecretStore, ProtocolStore, SignalStore,
+        AppStateSyncKey, AppSyncStore, DeviceListRecord, DeviceRegistryDelta, DeviceStore,
+        LidPnDelta, LidPnMappingEntry, MsgSecretStore, ProtocolStore, SignalStore,
     };
     use waproto::protobuf::Message;
     use waproto::whatsapp as wa;
@@ -335,14 +335,17 @@ pub(crate) mod tests {
         async fn delete_base_key(&self, _: &str, _: &str) -> StoreResult<()> {
             Ok(())
         }
-        async fn update_device_list(&self, _: DeviceListRecord) -> StoreResult<()> {
-            Ok(())
+        async fn update_device_list(
+            &self,
+            _: DeviceListRecord,
+        ) -> StoreResult<DeviceRegistryDelta> {
+            Ok(DeviceRegistryDelta::default())
         }
         async fn get_devices(&self, _: &str) -> StoreResult<Option<DeviceListRecord>> {
             Ok(None)
         }
-        async fn delete_devices(&self, _: &str) -> StoreResult<()> {
-            Ok(())
+        async fn delete_devices(&self, _: &str) -> StoreResult<DeviceRegistryDelta> {
+            Ok(DeviceRegistryDelta::default())
         }
         async fn get_tc_token(
             &self,

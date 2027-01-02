@@ -4,6 +4,9 @@
 pub(crate) mod prefetch_bench;
 
 #[cfg(test)]
+mod status_privacy_change_tests;
+
+#[cfg(test)]
 mod guarded_labels_tests;
 #[cfg(test)]
 mod reused_key_id_tests;
@@ -557,7 +560,16 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         &self,
         action: &wa::sync_action_value::StatusPrivacyAction,
     ) -> wacore::store::error::Result<()> {
-        self.persistence.persist_status_privacy(action).await
+        let change = self.persistence.persist_status_privacy(action).await?;
+        if let Some(change) = change
+            && let Some(client) = self.client.upgrade()
+        {
+            client
+                .core
+                .event_bus
+                .dispatch(Event::StatusPrivacyChanged(change));
+        }
+        Ok(())
     }
 
     async fn persist_link_previews_disabled(

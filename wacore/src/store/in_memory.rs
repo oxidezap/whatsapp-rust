@@ -835,22 +835,29 @@ impl InMemoryBackend {
         state: &mut InMemoryState,
         record: DeviceListRecord,
         update: DeviceAccountTypeUpdate,
-    ) {
+    ) -> Option<DeviceRegistryChange> {
+        let slot = state.device_lists.entry(Arc::clone(&record.user));
+        let old = match &slot {
+            std::collections::hash_map::Entry::Occupied(row) => Some(row.get()),
+            std::collections::hash_map::Entry::Vacant(_) => None,
+        };
         let account_type = match update {
-            DeviceAccountTypeUpdate::Preserve => state
-                .device_lists
-                .get(record.user.as_ref())
-                .and_then(|stored| stored.account_type),
+            DeviceAccountTypeUpdate::Preserve => old.and_then(|row| row.account_type),
             DeviceAccountTypeUpdate::Store(value) => Some(value),
             DeviceAccountTypeUpdate::Clear => None,
         };
-        state.device_lists.insert(
-            Arc::clone(&record.user),
-            StoredDeviceList {
-                record,
-                account_type,
-            },
-        );
+        if old.is_some_and(|old| old.record == record && old.account_type == account_type) {
+            return None;
+        }
+        let change = DeviceRegistryChange::Stored {
+            record: record.clone(),
+            account_type,
+        };
+        slot.insert_entry(StoredDeviceList {
+            record,
+            account_type,
+        });
+        Some(change)
     }
 
     async fn insert_sent_message(
@@ -2165,18 +2172,23 @@ impl ProtocolStore for InMemoryBackend {
         true
     }
 
-    async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
-        let mut state = self.state.lock().await;
-        Self::apply_device_list(&mut state, record, DeviceAccountTypeUpdate::Preserve);
-        Ok(())
+    async fn update_device_list(&self, record: DeviceListRecord) -> Result<DeviceRegistryDelta> {
+        self.update_device_list_with_account_type(record, DeviceAccountTypeUpdate::Preserve)
+            .await
     }
 
-    async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
+    async fn update_device_lists(
+        &self,
+        records: Vec<DeviceListRecord>,
+    ) -> Result<DeviceRegistryDelta> {
+        let updates = std::iter::repeat_n(DeviceAccountTypeUpdate::Preserve, records.len());
+        let batch = device_registry_batch(records, updates);
         let mut state = self.state.lock().await;
-        for record in records {
-            Self::apply_device_list(&mut state, record, DeviceAccountTypeUpdate::Preserve);
-        }
-        Ok(())
+        Ok(batch
+            .into_iter()
+            .filter_map(|(record, update)| Self::apply_device_list(&mut state, record, update))
+            .collect::<Vec<_>>()
+            .into())
     }
 
     async fn get_devices(&self, user: &str) -> Result<Option<DeviceListRecord>> {
@@ -2232,17 +2244,19 @@ impl ProtocolStore for InMemoryBackend {
         &self,
         record: DeviceListRecord,
         update: DeviceAccountTypeUpdate,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         let mut state = self.state.lock().await;
-        Self::apply_device_list(&mut state, record, update);
-        Ok(())
+        Ok(Self::apply_device_list(&mut state, record, update)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into())
     }
 
     async fn update_device_lists_with_account_types(
         &self,
         records: Vec<DeviceListRecord>,
         updates: Vec<DeviceAccountTypeUpdate>,
-    ) -> Result<()> {
+    ) -> Result<DeviceRegistryDelta> {
         if records.len() != updates.len() {
             return Err(crate::store::error::StoreError::Validation(format!(
                 "device list and account type counts differ (records: {}, updates: {})",
@@ -2250,16 +2264,24 @@ impl ProtocolStore for InMemoryBackend {
                 updates.len()
             )));
         }
+        let batch = device_registry_batch(records, updates.into_iter());
         let mut state = self.state.lock().await;
-        for (record, update) in records.into_iter().zip(updates) {
-            Self::apply_device_list(&mut state, record, update);
-        }
-        Ok(())
+        Ok(batch
+            .into_iter()
+            .filter_map(|(record, update)| Self::apply_device_list(&mut state, record, update))
+            .collect::<Vec<_>>()
+            .into())
     }
 
-    async fn delete_devices(&self, user: &str) -> Result<()> {
-        self.state.lock().await.device_lists.remove(user);
-        Ok(())
+    async fn delete_devices(&self, user: &str) -> Result<DeviceRegistryDelta> {
+        let removed = self.state.lock().await.device_lists.remove(user);
+        Ok(removed
+            .into_iter()
+            .map(|row| DeviceRegistryChange::Invalidated {
+                user: row.record.user,
+            })
+            .collect::<Vec<_>>()
+            .into())
     }
 
     async fn get_group_metadata(&self, group_jid: &str) -> Result<Option<Vec<u8>>> {
@@ -3020,6 +3042,29 @@ impl DeviceStore for InMemoryBackend {
     async fn save(&self, device: &Device) -> Result<()> {
         self.state.lock().await.device = Some(device.clone());
         Ok(())
+    }
+
+    async fn put_status_privacy(
+        &self,
+        action: Arc<waproto::whatsapp::sync_action_value::StatusPrivacyAction>,
+    ) -> Result<Option<crate::types::events::StatusPrivacyChanged>> {
+        crate::store::device::status_privacy_serde::validate_write(&action)?;
+        let mut state = self.state.lock().await;
+        let device = state.device.as_mut().ok_or_else(|| {
+            crate::store::error::StoreError::InvalidConfig("device is not initialized".into())
+        })?;
+        if device.status_privacy.as_deref() == Some(action.as_ref()) {
+            return Ok(None);
+        }
+        super::commands::apply_command_to_device(
+            device,
+            super::commands::DeviceCommand::SetStatusPrivacy(Arc::clone(&action)),
+        );
+        Ok(Some(
+            crate::types::events::StatusPrivacyChanged::builder()
+                .action(action)
+                .build(),
+        ))
     }
 
     async fn load(&self) -> Result<Option<Device>> {
