@@ -756,6 +756,7 @@ pub const WATCHED: &[abprops::AbProp] = &[
     abprops::web::WEB_E2E_BACKFILL_EXPIRE_TIME,
     abprops::web::ENABLE_SPAM_REPORT_IQ_WITH_PRIVACY_TOKEN,
     abprops::web::PROFILE_SCRAPING_PRIVACY_TOKEN_IN_ABOUT_USYNC,
+    abprops::web::WEB_USYNC_PRIVACY_HINTS,
     abprops::web::ENABLE_PEER_SNAPSHOT_RECOVERY,
     abprops::web::SNAPSHOT_RECOVERY_MAX_MUTATIONS_COUNT_ALLOWED,
     abprops::web::USERNAME_CONTACT_DISPLAY,

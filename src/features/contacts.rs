@@ -142,6 +142,28 @@ impl<'a> Contacts<'a> {
         }
     }
 
+    /// The live trusted-contact token held for each of `jids`, keyed by non-AD
+    /// JID string; empty while the server leaves `gate` off.
+    async fn gated_tc_tokens(
+        &self,
+        gate: wacore::iq::abprops::AbProp,
+        jids: &[Jid],
+    ) -> HashMap<String, wacore::types::byte_roles::TcToken> {
+        if !self.client.ab_props().is_enabled(gate).await {
+            return HashMap::new();
+        }
+        futures::future::join_all(jids.iter().map(|jid| async move {
+            (
+                jid.to_non_ad().to_string(),
+                self.client.lookup_tc_token_for_jid(jid).await,
+            )
+        }))
+        .await
+        .into_iter()
+        .filter_map(|(key, token)| token.map(|t| (key, t)))
+        .collect()
+    }
+
     /// Check if JIDs are registered on WhatsApp.
     ///
     /// Accepts both PN JIDs (`Jid::pn("1234567890")`) and LID JIDs (`Jid::lid("100000001")`).
@@ -181,6 +203,12 @@ impl<'a> Contacts<'a> {
             }
         }
 
+        // The server may withhold an account from a stranger's lookup, so show it
+        // the token of a contact who trusts us (WAWebContactSyncPrivacyHints).
+        let tc_tokens = self
+            .gated_tc_tokens(wacore::iq::abprops::web::WEB_USYNC_PRIVACY_HINTS, jids)
+            .await;
+
         // PN and LID existence use different protocols (two independent IQs), so
         // when a mixed input produces both, run them concurrently.
         let pn_fut = async {
@@ -189,11 +217,10 @@ impl<'a> Contacts<'a> {
             } else {
                 let sid = self.client.generate_request_id();
                 self.client
-                    .execute(IsOnWhatsAppSpec::new(
-                        pn_users,
-                        sid,
-                        IsOnWhatsAppQueryType::Pn,
-                    ))
+                    .execute(
+                        IsOnWhatsAppSpec::new(pn_users, sid, IsOnWhatsAppQueryType::Pn)
+                            .with_tc_tokens(tc_tokens.clone()),
+                    )
                     .await
             }
         };
@@ -203,11 +230,10 @@ impl<'a> Contacts<'a> {
             } else {
                 let sid = self.client.generate_request_id();
                 self.client
-                    .execute(IsOnWhatsAppSpec::new(
-                        lid_users,
-                        sid,
-                        IsOnWhatsAppQueryType::Lid,
-                    ))
+                    .execute(
+                        IsOnWhatsAppSpec::new(lid_users, sid, IsOnWhatsAppQueryType::Lid)
+                            .with_tc_tokens(tc_tokens.clone()),
+                    )
                     .await
             }
         };
@@ -244,25 +270,12 @@ impl<'a> Contacts<'a> {
 
         // Attach per-user tctokens so the status/about of privacy-restricted
         // contacts is returned, matching WA Web's USyncStatusProtocol.getUserElement.
-        let mut tc_tokens: HashMap<String, wacore::types::byte_roles::TcToken> = HashMap::new();
-        if self
-            .client
-            .ab_props()
-            .is_enabled(wacore::iq::abprops::web::PROFILE_SCRAPING_PRIVACY_TOKEN_IN_ABOUT_USYNC)
-            .await
-        {
-            let lookups = futures::future::join_all(queried.iter().map(|jid| async move {
-                (
-                    jid.to_non_ad().to_string(),
-                    self.client.lookup_tc_token_for_jid(jid).await,
-                )
-            }))
+        let tc_tokens = self
+            .gated_tc_tokens(
+                wacore::iq::abprops::web::PROFILE_SCRAPING_PRIVACY_TOKEN_IN_ABOUT_USYNC,
+                &queried,
+            )
             .await;
-            tc_tokens = lookups
-                .into_iter()
-                .filter_map(|(key, token)| token.map(|t| (key, t)))
-                .collect();
-        }
 
         let mut spec = UserInfoSpec::new(queried, request_id);
         if !tc_tokens.is_empty() {
@@ -449,6 +462,68 @@ mod tests {
                 .await
                 .unwrap();
             assert!(persisted.is_some());
+        }
+    }
+
+    /// A token we hold goes with the lookup of that contact, by number or LID,
+    /// but only once the server turns the hints on.
+    #[tokio::test]
+    async fn existence_lookup_shows_held_tctoken_when_hints_are_enabled() {
+        use crate::test_utils::{create_iq_test_client, decode_sent_iq};
+        use wacore::types::byte_roles::TcToken;
+
+        for (enabled, queried) in [
+            (true, Jid::pn("12025550111")),
+            (true, Jid::lid("100000001")),
+            (false, Jid::pn("12025550111")),
+        ] {
+            let (client, transport) = create_iq_test_client().await;
+            client
+                .add_lid_pn_mapping(
+                    "100000001",
+                    "12025550111",
+                    crate::lid_pn_cache::LearningSource::Other,
+                )
+                .await
+                .unwrap();
+            client
+                .persistence_manager
+                .backend()
+                .put_tc_token(
+                    "100000001",
+                    &wacore::store::traits::TcTokenEntry {
+                        token: TcToken::from_vec(vec![1, 2, 3]),
+                        token_timestamp: wacore::time::now_secs(),
+                        sender_timestamp: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let gate = wacore::iq::abprops::web::WEB_USYNC_PRIVACY_HINTS.code;
+            client
+                .ab_props()
+                .apply_props(
+                    wacore::store::ab_props::PropsUpdate::Full,
+                    enabled.then(|| (gate, "1".into())).into_iter(),
+                )
+                .await;
+
+            let caller = client.clone();
+            let task = tokio::spawn(async move {
+                let _ = caller.contacts().is_on_whatsapp(&[queried]).await;
+            });
+            let sent = decode_sent_iq(&transport, 0).await;
+            let user = sent
+                .get()
+                .get_optional_child("usync")
+                .and_then(|usync| usync.get_optional_child("list"))
+                .and_then(|list| list.get_optional_child("user"))
+                .unwrap();
+            let token = user
+                .get_optional_child("tctoken")
+                .map(|token| token.content_bytes().unwrap().to_vec());
+            assert_eq!(token, enabled.then(|| vec![1, 2, 3]));
+            task.abort();
         }
     }
 

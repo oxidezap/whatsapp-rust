@@ -229,6 +229,40 @@ impl IsOnWhatsAppSpec {
             query_type,
         }
     }
+
+    /// Attach per-user trusted-contact tokens, keyed like
+    /// [`UserInfoSpec::tc_tokens`] by the query JID's non-ad string form.
+    pub fn with_tc_tokens(
+        self,
+        tc_tokens: HashMap<String, crate::types::byte_roles::TcToken>,
+    ) -> IsOnWhatsAppWithTokensSpec {
+        IsOnWhatsAppWithTokensSpec {
+            spec: self,
+            tc_tokens,
+        }
+    }
+}
+
+/// An [`IsOnWhatsAppSpec`] whose users carry the trusted-contact token we hold
+/// for them, as WA Web's `WAWebContactSyncPrivacyHints` attaches it. Separate
+/// from that spec because its fields are public and not extensible.
+#[derive(Debug, Clone)]
+pub struct IsOnWhatsAppWithTokensSpec {
+    spec: IsOnWhatsAppSpec,
+    tc_tokens: HashMap<String, crate::types::byte_roles::TcToken>,
+}
+
+impl IqSpec for IsOnWhatsAppWithTokensSpec {
+    type Response = Vec<IsOnWhatsAppResult>;
+    type Error = UsyncResponseError;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        is_on_whatsapp_query(&self.spec, &self.tc_tokens).build_info_query(&self.spec.sid)
+    }
+
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        self.spec.parse_response(response)
+    }
 }
 
 const LEGACY_RESULT_PROTOCOLS: &[UsyncProtocolKind] = &[
@@ -458,7 +492,10 @@ fn device_list_identity_matches(
     })
 }
 
-fn is_on_whatsapp_query(spec: &IsOnWhatsAppSpec) -> UsyncQuery {
+fn is_on_whatsapp_query(
+    spec: &IsOnWhatsAppSpec,
+    tc_tokens: &HashMap<String, crate::types::byte_roles::TcToken>,
+) -> UsyncQuery {
     let mut protocols = Vec::with_capacity(4);
     if spec.query_type == IsOnWhatsAppQueryType::Pn {
         protocols.push(UsyncProtocol::Contact {
@@ -478,7 +515,7 @@ fn is_on_whatsapp_query(spec: &IsOnWhatsAppSpec) -> UsyncQuery {
         .users
         .iter()
         .map(|user| {
-            if user.jid.is_pn() {
+            let mut typed = if user.jid.is_pn() {
                 let mut typed = UsyncUser::from_phone(user.jid.user.clone());
                 if let Some(lid) = &user.known_lid {
                     typed = typed.with_known_lid(Jid::lid(lid.as_str()));
@@ -486,7 +523,13 @@ fn is_on_whatsapp_query(spec: &IsOnWhatsAppSpec) -> UsyncQuery {
                 typed
             } else {
                 UsyncUser::from_jid(user.jid.to_non_ad())
+            };
+            if !tc_tokens.is_empty()
+                && let Some(token) = tc_tokens.get(&user.jid.to_non_ad_string())
+            {
+                typed = typed.with_tc_token(token.clone());
             }
+            typed
         })
         .collect();
 
@@ -505,7 +548,7 @@ impl IqSpec for IsOnWhatsAppSpec {
     type Error = UsyncResponseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
-        is_on_whatsapp_query(self).build_info_query(&self.sid)
+        is_on_whatsapp_query(self, &HashMap::new()).build_info_query(&self.sid)
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
@@ -1691,6 +1734,48 @@ mod tests {
         assert_eq!(info.devices_error.as_ref().unwrap().code, Some(500));
         assert!(!info.is_business);
         assert_eq!(info.business_error.as_ref().unwrap().code, Some(406));
+    }
+
+    /// `<tctoken>` is the first child of `<user>`, ahead of the protocol
+    /// elements, for phone and LID lookups alike, and only on the user it
+    /// belongs to.
+    #[test]
+    fn existence_lookup_puts_each_tctoken_first_in_its_user() {
+        let pn = Jid::pn("12025550111");
+        let lid = Jid::lid("100000001");
+        for (jid, query_type, rest) in [
+            (pn, IsOnWhatsAppQueryType::Pn, &["contact"][..]),
+            (lid, IsOnWhatsAppQueryType::Lid, &[][..]),
+        ] {
+            let user = |jid: Jid| IsOnWhatsAppUser {
+                jid,
+                known_lid: None,
+            };
+            let other = Jid::new("12025550112", jid.server);
+            let tokens = HashMap::from([(
+                jid.to_string(),
+                crate::types::byte_roles::TcToken::from_vec(vec![0xDE, 0xAD]),
+            )]);
+            let iq = IsOnWhatsAppSpec::new(vec![user(jid), user(other)], "sid", query_type)
+                .with_tc_tokens(tokens)
+                .build_iq();
+            let Some(NodeContent::Nodes(nodes)) = &iq.content else {
+                panic!("expected usync nodes");
+            };
+            let list = nodes[0].get_optional_child("list").unwrap();
+            let users: Vec<_> = list.get_children_by_tag("user").collect();
+            let tags = |user: &Node| -> Vec<String> {
+                user.children()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|child| child.tag.to_string())
+                    .collect()
+            };
+            assert_eq!(tags(users[0]), [&["tctoken"], rest].concat());
+            assert_eq!(tags(users[1]), rest);
+            let token = users[0].get_optional_child("tctoken").unwrap();
+            assert!(matches!(&token.content, Some(NodeContent::Bytes(b)) if b == &[0xDE, 0xAD]));
+        }
     }
 
     #[test]
