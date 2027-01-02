@@ -68,6 +68,23 @@ pub enum LearningSource {
 }
 
 impl LearningSource {
+    /// Every variant, kept exhaustive by the wildcard-free match in this
+    /// crate's tests — downstream crates cannot match exhaustively on a
+    /// `#[non_exhaustive]` enum, so the list lives with the definition.
+    pub const ALL: [Self; 11] = [
+        Self::Usync,
+        Self::PeerPnMessage,
+        Self::PeerLidMessage,
+        Self::RecipientLatestLid,
+        Self::MigrationSyncLatest,
+        Self::MigrationSyncOld,
+        Self::BlocklistActive,
+        Self::BlocklistInactive,
+        Self::Pairing,
+        Self::DeviceNotification,
+        Self::Other,
+    ];
+
     /// Parse from database string (unknown values map to Other)
     pub fn parse(s: &str) -> Self {
         Self::try_from(s).unwrap_or(Self::Other)
@@ -277,6 +294,34 @@ mod tests {
 
         // Unknown string should map to Other
         assert_eq!(LearningSource::parse("unknown"), LearningSource::Other);
+    }
+
+    #[test]
+    fn all_is_exhaustive() {
+        // Wildcard-free on purpose — a new variant breaks compilation here
+        // until it is appended to `ALL` (and the count below).
+        fn arm_count(s: LearningSource) -> usize {
+            match s {
+                LearningSource::Usync
+                | LearningSource::PeerPnMessage
+                | LearningSource::PeerLidMessage
+                | LearningSource::RecipientLatestLid
+                | LearningSource::MigrationSyncLatest
+                | LearningSource::MigrationSyncOld
+                | LearningSource::BlocklistActive
+                | LearningSource::BlocklistInactive
+                | LearningSource::Pairing
+                | LearningSource::DeviceNotification
+                | LearningSource::Other => 11,
+            }
+        }
+        assert_eq!(LearningSource::ALL.len(), arm_count(LearningSource::Other));
+        for (idx, src) in LearningSource::ALL.iter().enumerate() {
+            assert!(
+                !LearningSource::ALL[..idx].contains(src),
+                "duplicate {src:?}"
+            );
+        }
     }
 
     #[test]

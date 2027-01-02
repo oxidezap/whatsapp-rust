@@ -2933,20 +2933,9 @@ mod tests {
 
     // ── WA Web `createLidPnMappings` switch(learningSource) parity ─────────
 
-    /// Every non-default `LearningSource`, for the pure decision table below.
-    const ALL_SOURCES: [LearningSource; 11] = [
-        LearningSource::Usync,
-        LearningSource::PeerPnMessage,
-        LearningSource::PeerLidMessage,
-        LearningSource::RecipientLatestLid,
-        LearningSource::MigrationSyncLatest,
-        LearningSource::MigrationSyncOld,
-        LearningSource::BlocklistActive,
-        LearningSource::BlocklistInactive,
-        LearningSource::Pairing,
-        LearningSource::DeviceNotification,
-        LearningSource::Other,
-    ];
+    /// Every `LearningSource`, for the pure decision table below. The list
+    /// lives with the enum in wacore, where an exhaustive match can pin it.
+    const ALL_SOURCES: [LearningSource; 11] = LearningSource::ALL;
 
     /// Pure decision table for [`lid_pn_write_policy`], mirroring WA Web's
     /// `createLidPnMappings` `switch (learningSource)`. Columns are
@@ -3022,43 +3011,6 @@ mod tests {
                 continue;
             }
             assert!(!is_stale_source(src), "{src:?} is not stale");
-        }
-    }
-
-    /// Keeps `ALL_SOURCES` (a hand-written array the policy tests iterate) in
-    /// sync with the enum: the wildcard-free match below fails to compile when
-    /// a `LearningSource` variant is added, and its arm count is asserted equal
-    /// to `ALL_SOURCES.len()`, so a new variant must be appended to both.
-    #[test]
-    fn all_sources_is_exhaustive() {
-        fn arm_count(s: LearningSource) -> usize {
-            // Wildcard-free on purpose — a new variant breaks compilation here.
-            match s {
-                LearningSource::Usync
-                | LearningSource::PeerPnMessage
-                | LearningSource::PeerLidMessage
-                | LearningSource::RecipientLatestLid
-                | LearningSource::MigrationSyncLatest
-                | LearningSource::MigrationSyncOld
-                | LearningSource::BlocklistActive
-                | LearningSource::BlocklistInactive
-                | LearningSource::Pairing
-                | LearningSource::DeviceNotification
-                | LearningSource::Other => 11,
-            }
-        }
-        assert_eq!(
-            ALL_SOURCES.len(),
-            arm_count(LearningSource::Other),
-            "add the new LearningSource variant to ALL_SOURCES (and the match above)"
-        );
-        // Reject duplicates: a repeated entry could pad the length back to the
-        // arm count while a variant is silently missing.
-        for (idx, src) in ALL_SOURCES.iter().enumerate() {
-            assert!(
-                !ALL_SOURCES[..idx].contains(src),
-                "ALL_SOURCES contains duplicate {src:?}"
-            );
         }
     }
 
