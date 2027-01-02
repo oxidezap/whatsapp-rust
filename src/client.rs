@@ -39,7 +39,7 @@ pub mod interceptor;
 mod iq_ops;
 mod lid_pn;
 pub(crate) use lid_pn::{DurablePhoneMatch, GuardedBatch, PairVerdict, ScopedLearnError};
-pub use lid_pn::{LidPnMappingEventsLease, MappingLearningError, MappingStoreError};
+pub use lid_pn::{MappingLearningError, MappingStoreError};
 mod lifecycle;
 pub(crate) mod member_index;
 mod messaging;
@@ -118,7 +118,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use wacore::stanza::wire_tags::{NotificationType, StanzaTag};
 
-/// One opt-in event stream gated by a consumer lease count. The four
+/// One opt-in event stream gated by a consumer lease count. The
 /// counts share one atomic word as 16-bit lanes (over 65,535 leases of one
 /// stream panics, like the counter overflow it replaces).
 #[derive(Debug, Clone, Copy)]
@@ -126,7 +126,6 @@ pub(crate) enum OptInLease {
     RawNode,
     DecryptedPayload,
     EncDecryptFailed,
-    LidPnMappingEvents,
 }
 
 impl OptInLease {

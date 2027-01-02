@@ -2214,7 +2214,7 @@ pub enum Event {
     /// [`Event::MexNotification`] is also delivered.
     OwnUsernameUpdate(OwnUsernameUpdate),
 
-    /// LID-PN pairs whose durable ownership changed; opt-in, once per batch.
+    /// LID-PN associations changed by one committed mapping batch.
     LidPnMappingsChanged(LidPnMappingsChanged),
 }
 

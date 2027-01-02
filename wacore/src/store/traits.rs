@@ -13,7 +13,7 @@ use crate::types::byte_roles::{
 
 use crate::appstate::hash::HashState;
 use crate::store::error::Result;
-pub use crate::store::lid_pn_changes::{LidPnMappingEntry, LidPnMappingSnapshot};
+pub use crate::store::lid_pn_changes::{LidPnDelta, LidPnMappingEntry, LidPnMappingSnapshot};
 use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -1527,32 +1527,19 @@ pub trait ProtocolStore: Send + Sync {
         Ok(LidPnMappingSnapshot { by_phone, by_lid })
     }
 
-    /// Store or update a LID-PN mapping.
-    async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()>;
-
-    /// Batched variant of `put_lid_mapping`. Backends should override with a
-    /// single transaction; the default loops for correctness. Mirrors WA Web's
-    /// `WAWebDBCreateLidPnMappings.createLidPnMappings({ mappings, … })`.
-    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
-        for entry in entries {
-            self.put_lid_mapping(entry).await?;
-        }
-        Ok(())
+    /// Store or update one LID-PN mapping and return its committed changes.
+    async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<LidPnDelta> {
+        self.put_lid_mappings(std::slice::from_ref(entry)).await
     }
 
-    /// Store mappings and, when reporting is enabled, return the owner
-    /// changes the write made. Backends that can read owners inside the
-    /// write transaction or lock override this so the diff is atomic and a
-    /// failed owner read fails the write; the default probes around
-    /// `put_lid_mappings` and suppresses only undecidable changes.
-    async fn put_lid_mappings_reporting(
-        &self,
-        entries: &[LidPnMappingEntry],
-        reporting: crate::store::lid_pn_changes::LidPnChangeReporting,
-    ) -> Result<Vec<crate::store::lid_pn_changes::LidPnStoredChange>> {
-        crate::store::lid_pn_changes::put_lid_mappings_reporting_default(self, entries, reporting)
-            .await
-    }
+    /// Store LID-PN mappings atomically and return the net changes.
+    ///
+    /// The last entry for each LID wins. The first write sets its creation
+    /// time. Phone ownership is ordered by `(updated_at, lid)`, greatest
+    /// first. Unchanged associations produce
+    /// no delta. Compute the result inside the write transaction or lock so
+    /// concurrent writers cannot appear in it.
+    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<LidPnDelta>;
 
     /// Get all LID-PN mappings (for cache warm-up).
     async fn get_all_lid_mappings(&self) -> Result<Vec<LidPnMappingEntry>>;

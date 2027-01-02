@@ -21,8 +21,8 @@ pub(crate) mod tests {
     use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
     use wacore::store::error::Result as StoreResult;
     use wacore::store::traits::{
-        AppStateSyncKey, AppSyncStore, DeviceListRecord, DeviceStore, LidPnMappingEntry,
-        MsgSecretStore, ProtocolStore, SignalStore,
+        AppStateSyncKey, AppSyncStore, DeviceListRecord, DeviceStore, LidPnDelta,
+        LidPnMappingEntry, MsgSecretStore, ProtocolStore, SignalStore,
     };
     use waproto::protobuf::Message;
     use waproto::whatsapp as wa;
@@ -306,10 +306,10 @@ pub(crate) mod tests {
         async fn get_pn_mapping(&self, pn: &str) -> StoreResult<Option<LidPnMappingEntry>> {
             self.token_store.get_pn_mapping(pn).await
         }
-        async fn put_lid_mapping(&self, mapping: &LidPnMappingEntry) -> StoreResult<()> {
-            self.put_lid_mappings(std::slice::from_ref(mapping)).await
-        }
-        async fn put_lid_mappings(&self, mappings: &[LidPnMappingEntry]) -> StoreResult<()> {
+        async fn put_lid_mappings(
+            &self,
+            mappings: &[LidPnMappingEntry],
+        ) -> StoreResult<LidPnDelta> {
             let collection = self.lid_mapping_collection.unwrap_or(WAPatchName::Regular);
             let version = self
                 .get_version(collection.as_str())

@@ -2699,7 +2699,7 @@ async fn adv_review_round8_busy_after_mapping_ack_keeps_the_original_generation(
     let backend = probe.backend.clone();
     let (entered, arrived) = async_channel::unbounded();
     let (release, gate) = async_channel::unbounded();
-    probe.gate_method = "after:put_lid_mappings_reporting";
+    probe.gate_method = "after:put_lid_mappings";
     probe.gate_once = true;
     probe.entered = Some(entered);
     probe.gate = Some(gate);
@@ -9558,7 +9558,7 @@ async fn adv_review_pending_mapping_write_fences_cold_alias_recovery() {
     let (mut probe, _) = ProbeBackend::new();
     let (release, gate) = async_channel::unbounded();
     let (entered, arrived) = async_channel::unbounded();
-    probe.gate_method = "put_lid_mappings_reporting";
+    probe.gate_method = "put_lid_mappings";
     probe.gate = Some(gate);
     probe.entered = Some(entered);
     let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
@@ -9639,7 +9639,7 @@ async fn adv_review_mapping_workers_keep_ack_order_after_finish_or_cancellation(
         let raw = probe.backend.clone();
         let (release, gate) = async_channel::unbounded();
         let (entered, arrived) = async_channel::unbounded();
-        probe.gate_method = "put_lid_mappings_reporting";
+        probe.gate_method = "put_lid_mappings";
         probe.gate = Some(gate);
         probe.entered = Some(entered);
         let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
@@ -9768,7 +9768,7 @@ async fn adv_review_mapped_publication_retains_its_store_write_after_cancellatio
     let raw = probe.backend.clone();
     let (release, gate) = async_channel::unbounded();
     let (entered, arrived) = async_channel::unbounded();
-    probe.gate_method = "put_lid_mappings_reporting";
+    probe.gate_method = "put_lid_mappings";
     probe.gate = Some(gate);
     probe.entered = Some(entered);
     let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
@@ -9847,7 +9847,7 @@ async fn adv_review_owned_mapping_batch_persists_entries_without_cache_residency
         let raw = probe.backend.clone();
         let (release, gate) = async_channel::unbounded();
         let (entered, arrived) = async_channel::unbounded();
-        probe.gate_method = "put_lid_mappings_reporting";
+        probe.gate_method = "put_lid_mappings";
         probe.gate = Some(gate);
         probe.entered = Some(entered);
         let pm = Arc::new(PersistenceManager::new(Arc::new(probe)).await.unwrap());
@@ -10873,7 +10873,7 @@ async fn adv_review_mapping_store_failure_leaves_the_pair_retryable() {
         let (mut probe, _) = ProbeBackend::new();
         let raw = probe.backend.clone();
         let failing = Arc::new(AtomicBool::new(true));
-        probe.fail_before_method = Some(("put_lid_mappings_reporting", failing.clone()));
+        probe.fail_before_method = Some(("put_lid_mappings", failing.clone()));
         let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
         let phone = "12025550151";
         let lid = "100000000000251";

@@ -206,7 +206,7 @@ mod tests {
     async fn retry_live_confirmation(mode: ReplayCache) {
         let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
         let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        probe.fail_before_method = Some(("put_lid_mappings_reporting", failing.clone()));
+        probe.fail_before_method = Some(("put_lid_mappings", failing.clone()));
         let store = Arc::new(crate::test_utils::FailingCacheStore::default());
         let config = if matches!(mode, ReplayCache::Local) {
             crate::cache_config::CacheConfig::default()

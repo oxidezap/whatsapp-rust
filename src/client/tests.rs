@@ -3794,7 +3794,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     if cfg!(feature = "ureq-client") {
         expected += size_of::<crate::http::AnyHttpClient>();
     }
-    // Four opt-in lease counters share one atomic word, not a word each.
+    // The remaining lease counters share one atomic word.
     expected = expected + size_of::<AtomicU64>() - 3 * size_of::<AtomicUsize>();
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",

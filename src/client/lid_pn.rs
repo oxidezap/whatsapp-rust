@@ -14,7 +14,8 @@ use std::sync::atomic::Ordering;
 
 use log::debug;
 use wacore::iq::usync::LidQuerySpec;
-use wacore::store::traits::{LidPnMappingEntry, SignalStore};
+use wacore::store::traits::{LidPnDelta, LidPnMappingEntry, SignalStore};
+use wacore::types::events::{Event, LidPnMappingsChanged};
 use wacore_binary::Jid;
 
 use super::Client;
@@ -22,11 +23,11 @@ use crate::lid_pn_cache::{LearningSource, LidPnEntry, is_stale_source};
 
 mod cache_lookup;
 mod errors;
-mod events;
+#[cfg(test)]
+mod events_tests;
 pub(crate) use cache_lookup::DurablePhoneMatch;
 pub(crate) use errors::ScopedLearnError;
 pub use errors::{MappingLearningError, MappingStoreError};
-pub use events::LidPnMappingEventsLease;
 mod learning_policy;
 #[cfg(test)]
 use learning_policy::lid_pn_write_policy;
@@ -611,21 +612,17 @@ impl Client {
         }
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
-        let mut notification = None;
-        let storage = self
+        let (storage, delta) = self
             .persist_lid_pn_batch_guarded(
                 entries.clone(),
                 &migration_work,
                 MappingCardinality::Batch,
                 None,
-                &mut notification,
                 guard,
             )
             .await?;
         drop(publication);
-        if let Some(event) = notification {
-            self.core.event_bus.dispatch(event);
-        }
+        self.dispatch_lid_pn_delta(delta);
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
@@ -1061,21 +1058,17 @@ impl Client {
             let _ = recorded.send(());
         }
         // Pending migration survives a failed persist.
-        let mut notification = None;
-        let storage = self
+        let (storage, delta) = self
             .persist_lid_pn_batch_guarded(
                 entries.clone(),
                 &migration_work,
                 mode.cardinality,
                 adopted_at,
-                &mut notification,
                 &guard,
             )
             .await?;
         drop(publication);
-        if let Some(event) = notification {
-            self.core.event_bus.dispatch(event);
-        }
+        self.dispatch_lid_pn_delta(delta);
         let mut token_complete = vec![true; storage.len()];
         if let Some(scope) = &scope {
             // Token repair inside the ownership reservation, so
@@ -1160,9 +1153,8 @@ impl Client {
         migration_work: &[MigrationWork],
         cardinality: MappingCardinality,
         adopted_at: Option<i64>,
-        notification: &mut Option<wacore::types::events::Event>,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
-    ) -> Result<Vec<LidPnMappingEntry>, MappingLearningError> {
+    ) -> Result<(Vec<LidPnMappingEntry>, LidPnDelta), MappingLearningError> {
         // The storage row copies `lid`/`phone_number` into `String`s because
         // `LidPnMappingEntry` is a `String` type; the cache's persisted marker
         // keeps sharing the entry's `Arc<str>` pair instead.
@@ -1195,14 +1187,14 @@ impl Client {
                     .mark_persisted(&entry.phone_number, &entry.lid)
                     .await;
             }
-            return Ok(storage);
+            return Ok((storage, LidPnDelta::default()));
         }
         if cardinality == MappingCardinality::Single && writes.len() != 1 {
             return Err(MappingLearningError::InvalidSingleBatch);
         }
         let backend = self.persistence_manager.backend();
-        let changes = backend
-            .put_lid_mappings_reporting(&writes, self.mapping_change_reporting())
+        let delta = backend
+            .put_lid_mappings(&writes)
             .await
             .map_err(|error| match cardinality {
                 MappingCardinality::Single => {
@@ -1221,8 +1213,17 @@ impl Client {
                 .mark_persisted(&entry.phone_number, &entry.lid)
                 .await;
         }
-        *notification = events::changed_event(changes);
-        Ok(storage)
+        Ok((storage, delta))
+    }
+
+    fn dispatch_lid_pn_delta(&self, delta: LidPnDelta) {
+        if !delta.is_empty() {
+            self.core.event_bus.dispatch(Event::LidPnMappingsChanged(
+                LidPnMappingsChanged::builder()
+                    .changes(delta.into_changes())
+                    .build(),
+            ));
+        }
     }
 
     /// Registry/Signal/token migrations after releasing mapping,
@@ -2457,11 +2458,11 @@ mod tests {
             let raw = probe.backend.clone();
             let (release, gate) = async_channel::unbounded();
             let (entered, arrived) = async_channel::unbounded();
-            probe.gate_method = "after:put_lid_mappings_reporting";
+            probe.gate_method = "after:put_lid_mappings";
             probe.gate = Some(gate);
             probe.entered = Some(entered);
             if fail_after_ack {
-                probe.fail_after_method = Some("put_lid_mappings_reporting");
+                probe.fail_after_method = Some("put_lid_mappings");
             }
             let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
             let phone = "12025550174";
@@ -2549,7 +2550,7 @@ mod tests {
         let raw = probe.backend.clone();
         let (release, gate) = async_channel::unbounded();
         let (entered, arrived) = async_channel::unbounded();
-        probe.gate_method = "after:put_lid_mappings_reporting";
+        probe.gate_method = "after:put_lid_mappings";
         probe.gate = Some(gate);
         probe.entered = Some(entered);
         let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;

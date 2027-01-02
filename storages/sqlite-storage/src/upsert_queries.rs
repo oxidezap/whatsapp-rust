@@ -384,44 +384,73 @@ impl<'a> QueryFragment<Sqlite> for UpsertSession<'a> {
     }
 }
 
-/// Static query identifier for `UpsertLidPnMapping`.
-#[derive(Debug, Clone, Copy)]
-pub struct UpsertLidPnMappingQuery;
-
-impl QueryId for UpsertLidPnMappingQuery {
-    type QueryId = Self;
-    const HAS_STATIC_QUERY_ID: bool = true;
-}
-
-/// Fixed SQL and bind order let the connection reuse the prepared statement.
-#[derive(Debug)]
-pub struct UpsertLidPnMapping<'a> {
+/// Captures the old row and competing owners in the UPSERT itself.
+#[derive(Debug, QueryId)]
+pub(crate) struct UpsertLidPnMapping<'a> {
     pub entry: &'a wacore::store::traits::LidPnMappingEntry,
+    pub created_at: i64,
     pub device_id: i32,
 }
 
-impl QueryId for UpsertLidPnMapping<'_> {
-    type QueryId = UpsertLidPnMappingQuery;
-    const HAS_STATIC_QUERY_ID: bool = true;
+impl Query for UpsertLidPnMapping<'_> {
+    type SqlType = (
+        Nullable<Text>,
+        Nullable<BigInt>,
+        Nullable<Text>,
+        Nullable<BigInt>,
+        Nullable<Text>,
+        Nullable<BigInt>,
+    );
 }
 
 impl<Conn> RunQueryDsl<Conn> for UpsertLidPnMapping<'_> {}
 
 impl QueryFragment<Sqlite> for UpsertLidPnMapping<'_> {
     fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
-        out.push_sql("INSERT INTO \"lid_pn_mapping\" (\"lid\", \"phone_number\", \"created_at\", \"learning_source\", \"updated_at\", \"device_id\") VALUES (");
+        out.push_sql("WITH incoming(lid, phone, created_at, source, rank, device_id) AS (VALUES (");
         out.push_bind_param::<Text, _>(&self.entry.lid)?;
         out.push_sql(", ");
         out.push_bind_param::<Text, _>(&self.entry.phone_number)?;
         out.push_sql(", ");
-        out.push_bind_param::<BigInt, _>(&self.entry.created_at)?;
+        out.push_bind_param::<BigInt, _>(&self.created_at)?;
         out.push_sql(", ");
         out.push_bind_param::<Text, _>(&self.entry.learning_source)?;
         out.push_sql(", ");
         out.push_bind_param::<BigInt, _>(&self.entry.updated_at)?;
         out.push_sql(", ");
         out.push_bind_param::<Integer, _>(&self.device_id)?;
-        out.push_sql(") ON CONFLICT (\"lid\", \"device_id\") DO UPDATE SET \"phone_number\" = excluded.\"phone_number\", \"learning_source\" = excluded.\"learning_source\", \"updated_at\" = excluded.\"updated_at\"");
+        // Making the INSERT consume prior forces materialization before any
+        // row changes. RETURNING must read that snapshot, not the live table.
+        out.push_sql(
+            ")), prior AS MATERIALIZED (
+                SELECT old.phone_number AS old_phone, old.updated_at AS old_rank,
+                       target.lid AS target_lid, target.updated_at AS target_rank,
+                       fallback.lid AS fallback_lid, fallback.updated_at AS fallback_rank
+                FROM incoming AS i
+                LEFT JOIN lid_pn_mapping AS old ON old.lid = i.lid AND old.device_id = i.device_id
+                LEFT JOIN lid_pn_mapping AS target ON target.rowid = (
+                    SELECT rowid FROM lid_pn_mapping
+                    WHERE phone_number = i.phone AND device_id = i.device_id AND lid <> i.lid
+                    ORDER BY updated_at DESC, lid DESC LIMIT 1
+                )
+                LEFT JOIN lid_pn_mapping AS fallback ON fallback.rowid = (
+                    SELECT rowid FROM lid_pn_mapping
+                    WHERE phone_number = old.phone_number AND old.phone_number <> i.phone
+                          AND device_id = i.device_id AND lid <> i.lid
+                    ORDER BY updated_at DESC, lid DESC LIMIT 1
+                )
+                WHERE old.lid IS NULL OR old.phone_number <> i.phone
+                   OR old.learning_source <> i.source OR old.updated_at <> i.rank
+            )
+            INSERT INTO lid_pn_mapping (lid, phone_number, created_at, learning_source, updated_at, device_id)
+            SELECT lid, phone, created_at, source, rank, device_id FROM incoming CROSS JOIN prior
+            WHERE true
+            ON CONFLICT (lid, device_id) DO UPDATE SET phone_number = excluded.phone_number,
+                learning_source = excluded.learning_source, updated_at = excluded.updated_at
+            RETURNING (SELECT old_phone FROM prior), (SELECT old_rank FROM prior),
+                      (SELECT target_lid FROM prior), (SELECT target_rank FROM prior),
+                      (SELECT fallback_lid FROM prior), (SELECT fallback_rank FROM prior)",
+        );
         Ok(())
     }
 }

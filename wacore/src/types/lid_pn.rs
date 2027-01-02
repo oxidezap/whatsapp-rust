@@ -156,14 +156,24 @@ impl LidPnEntry {
 /// emit an event. Apply the batch as a set: rows describe the state after
 /// the whole batch, not a sequence of intermediate states.
 ///
-/// Delivery is best-effort, like every bus event: a handler that refuses
-/// can drop it, so this is a change notification, not a durable log or a
-/// complete mirror feed.
+/// The client emits one event per nonempty delta. Subscribe before connecting
+/// to receive pairing changes. Delivery is best-effort.
+///
+/// ```
+/// use wacore::types::events::Event;
+///
+/// fn changed_pair_count(event: &Event) -> usize {
+///     match event {
+///         Event::LidPnMappingsChanged(batch) => batch.changes.len(),
+///         _ => 0,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct LidPnMappingsChanged {
-    /// Changed pairs, in write order, then fallback order for regained
-    /// pairs. Read after the storage write acknowledged the batch.
+    /// Changed pairs in order of their last write, followed by regained pairs
+    /// ordered by phone number.
     pub changes: Vec<LidPnMappingChange>,
 }
 
@@ -232,8 +242,7 @@ impl LidPnMappingChange {
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum LidPnMappingChangeKind {
-    /// The pair was learned in this batch and its stored association is
-    /// new or moved.
+    /// The pair was written in this batch and its association or ownership changed.
     Learned {
         /// Source that taught the client this mapping.
         source: LearningSource,
@@ -243,8 +252,8 @@ pub enum LidPnMappingChangeKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         previous_phone: Option<Jid>,
     },
-    /// The pair was not learned in this batch; it regained its phone when
-    /// the previous owner moved to another number.
+    /// A surviving pair regained its phone after the previous owner moved
+    /// to another number or fell behind it in rank.
     Regained {
         /// LID that owned the phone before the batch.
         previous_lid: Jid,

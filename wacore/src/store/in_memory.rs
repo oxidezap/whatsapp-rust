@@ -2101,28 +2101,8 @@ impl ProtocolStore for InMemoryBackend {
         Ok(self.state.lock().await.pn_mapping(phone))
     }
 
-    async fn put_lid_mapping(&self, entry: &LidPnMappingEntry) -> Result<()> {
-        self.state.lock().await.store_lid_mapping(entry);
-        Ok(())
-    }
-
-    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<()> {
-        use crate::store::lid_pn_changes::LidPnChangeReporting;
-        self.put_lid_mappings_reporting(entries, LidPnChangeReporting::Disabled)
-            .await
-            .map(|_| ())
-    }
-
-    async fn put_lid_mappings_reporting(
-        &self,
-        entries: &[LidPnMappingEntry],
-        reporting: crate::store::lid_pn_changes::LidPnChangeReporting,
-    ) -> Result<Vec<crate::store::lid_pn_changes::LidPnStoredChange>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .put_lid_mappings_reporting(entries, reporting))
+    async fn put_lid_mappings(&self, entries: &[LidPnMappingEntry]) -> Result<LidPnDelta> {
+        Ok(self.state.lock().await.put_lid_mappings(entries))
     }
 
     async fn get_all_lid_mappings(&self) -> Result<Vec<LidPnMappingEntry>> {

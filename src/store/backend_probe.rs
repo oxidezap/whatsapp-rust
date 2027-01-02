@@ -336,9 +336,8 @@ macro_rules! forward_domains {
                 fn clear_all_sender_key_devices<'s>(this: &'s Self) -> Result<()>;
                 fn get_lid_mapping<'s, 'a>(this: &'s Self, lid: &'a str) -> Result<Option<LidPnMappingEntry>>;
                 fn get_pn_mapping<'s, 'a>(this: &'s Self, phone: &'a str) -> Result<Option<LidPnMappingEntry>>;
-                fn put_lid_mapping<'s, 'a>(this: &'s Self, entry: &'a LidPnMappingEntry) -> Result<()>;
-                fn put_lid_mappings<'s, 'a>(this: &'s Self, entries: &'a [LidPnMappingEntry]) -> Result<()>;
-        fn put_lid_mappings_reporting<'s, 'a>(this: &'s Self, entries: &'a [LidPnMappingEntry], reporting: wacore::store::lid_pn_changes::LidPnChangeReporting) -> Result<Vec<wacore::store::lid_pn_changes::LidPnStoredChange>>;
+                fn put_lid_mapping<'s, 'a>(this: &'s Self, entry: &'a LidPnMappingEntry) -> Result<LidPnDelta>;
+                fn put_lid_mappings<'s, 'a>(this: &'s Self, entries: &'a [LidPnMappingEntry]) -> Result<LidPnDelta>;
                 fn get_all_lid_mappings<'s>(this: &'s Self) -> Result<Vec<LidPnMappingEntry>>;
                 fn save_base_key<'s, 'a, 'b, 'c>(this: &'s Self, address: &'a str, message_id: &'b str, base_key: &'c [u8]) -> Result<()>;
                 fn has_same_base_key<'s, 'a, 'b, 'c>(this: &'s Self, address: &'a str, message_id: &'b str, current_base_key: &'c [u8]) -> Result<bool>;

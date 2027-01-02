@@ -2411,7 +2411,7 @@ async fn admitted_lid_put_serializes_identity_change_until_persist_lands() {
     let raw = probe.backend.clone();
     let (release, gate) = async_channel::unbounded();
     let (entered, arrived) = async_channel::unbounded();
-    probe.gate_method = "put_lid_mappings_reporting";
+    probe.gate_method = "put_lid_mappings";
     probe.gate_once = true;
     probe.gate = Some(gate);
     probe.entered = Some(entered);
@@ -3731,7 +3731,7 @@ async fn lid_leader_and_joiner_stop_on_retirement_during_parked_put() {
     let raw = probe.backend.clone();
     let (release, gate) = async_channel::unbounded();
     let (entered, arrived) = async_channel::unbounded();
-    probe.gate_method = "put_lid_mappings_reporting";
+    probe.gate_method = "put_lid_mappings";
     probe.gate_once = true;
     probe.gate = Some(gate);
     probe.entered = Some(entered);
@@ -3855,7 +3855,7 @@ async fn parked_first_learn_setup_inner(
     let raw = probe.backend.clone();
     let (release, gate) = async_channel::unbounded();
     let (entered, arrived) = async_channel::unbounded();
-    probe.gate_method = "put_lid_mappings_reporting";
+    probe.gate_method = "put_lid_mappings";
     probe.gate_once = true;
     probe.gate = Some(gate);
     probe.entered = Some(entered);
